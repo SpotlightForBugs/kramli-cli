@@ -53,6 +53,8 @@ cli-item-toggled = 항목 상태를 전환했습니다.
 cli-item-upvoted = 항목 #{ $id }에 추천을 추가했습니다({ $count }표).
 cli-item-vote-removed = 항목 #{ $id }의 투표를 제거했습니다({ $count }표).
 cli-item-deleted = 항목이 삭제되었습니다.
+cli-item-reordered = 항목을 이동했습니다.
+cli-reorder-target-exactly-one = --before, --after, --index(0 이상) 중 하나만 지정하세요.
 cli-no-completed-items = 완료된 항목이 없습니다.
 cli-comment-added = 댓글이 추가되었습니다.
 cli-check-all-done = 모든 항목을 완료로 표시했습니다.
@@ -228,6 +230,7 @@ mcp-tool-create-item = Kramli 목록에 항목을 만듭니다.
 mcp-tool-update-item = 기존 Kramli 항목의 필드를 업데이트합니다.
 mcp-tool-toggle-item = Kramli 항목을 열림과 완료 사이에서 전환합니다.
 mcp-tool-delete-item = Kramli 항목을 삭제합니다.
+mcp-tool-reorder-item = Kramli 항목을 같은 단계의 다른 위치로 이동합니다.
 
 models-search-object-shape-unsupported = 지원되지 않는 검색 응답 객체 형식
 models-search-array-shape-unsupported = 지원되지 않는 검색 응답 배열 형식

@@ -53,6 +53,8 @@ cli-item-toggled = Toggled item status.
 cli-item-upvoted = Upvoted item #{ $id } ({ $count } votes).
 cli-item-vote-removed = Removed vote on item #{ $id } ({ $count } votes).
 cli-item-deleted = Item deleted.
+cli-item-reordered = Item moved.
+cli-reorder-target-exactly-one = Pass exactly one of --before, --after, or --index (0 or higher).
 cli-no-completed-items = No completed items.
 cli-comment-added = Comment added.
 cli-check-all-done = Marked all items as done.
@@ -228,6 +230,7 @@ mcp-tool-create-item = Create an item in a Kramli list.
 mcp-tool-update-item = Update fields on an existing Kramli item.
 mcp-tool-toggle-item = Toggle a Kramli item between open and done.
 mcp-tool-delete-item = Delete a Kramli item.
+mcp-tool-reorder-item = Move a Kramli item to a new position among its siblings.
 
 models-search-object-shape-unsupported = Unsupported search response object shape
 models-search-array-shape-unsupported = Unsupported search response array shape

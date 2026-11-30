@@ -53,6 +53,8 @@ cli-item-toggled = アイテムの状態を切り替えました。
 cli-item-upvoted = アイテム #{ $id } に賛成票を追加しました（{ $count } 票）。
 cli-item-vote-removed = アイテム #{ $id } の投票を取り消しました（{ $count } 票）。
 cli-item-deleted = アイテムを削除しました。
+cli-item-reordered = アイテムを移動しました。
+cli-reorder-target-exactly-one = --before、--after、--index（0以上）のうち1つだけを指定してください。
 cli-no-completed-items = 完了済みアイテムはありません。
 cli-comment-added = コメントを追加しました。
 cli-check-all-done = すべてのアイテムを完了にしました。
@@ -228,6 +230,7 @@ mcp-tool-create-item = Kramli リストにアイテムを作成します。
 mcp-tool-update-item = 既存の Kramli アイテムのフィールドを更新します。
 mcp-tool-toggle-item = Kramli アイテムを未完了と完了の間で切り替えます。
 mcp-tool-delete-item = Kramli アイテムを削除します。
+mcp-tool-reorder-item = Kramli アイテムを同じ階層内の別の位置へ移動します。
 
 models-search-object-shape-unsupported = 検索レスポンスのオブジェクト形式は未対応です
 models-search-array-shape-unsupported = 検索レスポンスの配列形式は未対応です

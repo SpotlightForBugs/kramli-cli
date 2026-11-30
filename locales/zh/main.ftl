@@ -53,6 +53,8 @@ cli-item-toggled = 已切换条目状态。
 cli-item-upvoted = 已给条目 #{ $id } 点赞（{ $count } 票）。
 cli-item-vote-removed = 已移除条目 #{ $id } 的投票（{ $count } 票）。
 cli-item-deleted = 条目已删除。
+cli-item-reordered = 条目已移动。
+cli-reorder-target-exactly-one = 请只传入 --before、--after 或 --index（0 或更大）中的一个。
 cli-no-completed-items = 没有已完成条目。
 cli-comment-added = 已添加评论。
 cli-check-all-done = 已将所有条目标记为完成。
@@ -228,6 +230,7 @@ mcp-tool-create-item = 在 Kramli 列表中创建条目。
 mcp-tool-update-item = 更新现有 Kramli 条目的字段。
 mcp-tool-toggle-item = 在打开和完成之间切换 Kramli 条目。
 mcp-tool-delete-item = 删除 Kramli 条目。
+mcp-tool-reorder-item = 将 Kramli 条目移动到同级条目中的新位置。
 
 models-search-object-shape-unsupported = 不支持的搜索响应对象结构
 models-search-array-shape-unsupported = 不支持的搜索响应数组结构

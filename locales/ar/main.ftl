@@ -53,6 +53,8 @@ cli-item-toggled = تم تبديل حالة العنصر.
 cli-item-upvoted = تم التصويت إيجابيا للعنصر #{ $id } ({ $count } أصوات).
 cli-item-vote-removed = تمت إزالة التصويت عن العنصر #{ $id } ({ $count } أصوات).
 cli-item-deleted = تم حذف العنصر.
+cli-item-reordered = تم نقل العنصر.
+cli-reorder-target-exactly-one = مرّر خيارًا واحدًا فقط من --before أو --after أو --index (0 أو أكثر).
 cli-no-completed-items = لا توجد عناصر مكتملة.
 cli-comment-added = تمت إضافة تعليق.
 cli-check-all-done = تم وضع علامة "تم" على كل العناصر.
@@ -228,6 +230,7 @@ mcp-tool-create-item = أنشئ عنصرا في قائمة Kramli.
 mcp-tool-update-item = حدّث حقول عنصر Kramli موجود.
 mcp-tool-toggle-item = بدّل عنصر Kramli بين مفتوح ومكتمل.
 mcp-tool-delete-item = احذف عنصر Kramli.
+mcp-tool-reorder-item = انقل عنصر Kramli إلى موضع جديد بين العناصر المجاورة له.
 
 models-search-object-shape-unsupported = شكل كائن استجابة البحث غير مدعوم
 models-search-array-shape-unsupported = شكل مصفوفة استجابة البحث غير مدعوم

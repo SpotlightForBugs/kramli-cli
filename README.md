@@ -65,6 +65,8 @@ kramli login
 kramli lists list
 kramli items list <LIST_ID> --open
 kramli items list <LIST_ID> --open --newest --limit 11
+kramli items list <LIST_ID> --open --offset 20 --limit 10
+kramli items reorder <ITEM_ID> --after <SIBLING_ID>
 kramli items add <LIST_ID> "Milk" --priority high
 kramli items attach <ITEM_ID> photo.jpg receipt.png --sensitive
 kramli lists create "Notizzettel" --type note --note-content "# Ideen\n- [ ] Termin"
@@ -143,6 +145,8 @@ The API key and the server URL are stored together in one OS keychain entry, so 
 ## Item filters and references
 
 - `items list` accepts `--tag`, `--untagged`, `--parent <ITEM_ID>`, `--top-level`, `--assignee <ID|@handle|email|name>` and `--priority <high|medium|low|none>` next to `--open`, `--state` and `--contains`. The MCP `list_items` tool takes the same filters.
+- `items list --offset <N>` skips the first N matches after filtering and sorting, so `--offset` with `--limit` pages through a list. The MCP `list_items` tool takes `offset` and `limit` the same way.
+- `items reorder <ITEM_ID>` moves an item among its siblings with exactly one of `--before <ITEM_ID>`, `--after <ITEM_ID>` or `--index <N>` (0-based). It keeps the item under its current parent. The MCP tool `reorder_item` takes `id` plus one of `before_id`, `after_id` or `index`.
 - `--assign` and the MCP `assigned_to` argument accept user IDs, `@handles`, emails and display names. Names are matched against the list members; unknown or ambiguous names fail instead of being skipped.
 - `items update <ID> --parent <ITEM_ID>` moves an item under another item; `--no-parent` moves it back to the top level.
 - `--priority` accepts `high`, `medium` and `low`; `items update` also accepts `none` to clear it. Other values are rejected before any request.
