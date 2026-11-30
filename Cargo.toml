@@ -1,11 +1,11 @@
 [package]
 name = "kramli"
-version = "0.1.21"
+version = "0.1.22"
 edition = "2021"
 description = "CLI client for the Kramli shopping & todo list app"
 license = "MIT"
 repository = "https://github.com/SpotlightForBugs/kramli-cli"
-homepage = "https://github.com/SpotlightForBugs/kramli-cli"
+homepage = "https://kram.li/cli"
 readme = "README.md"
 keywords = ["kramli", "todo", "shopping-list", "cli"]
 categories = ["command-line-utilities"]
