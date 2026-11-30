@@ -78,7 +78,7 @@ impl ApiClient {
         if !crate::test_env::env_access_allowed() {
             return Err("test environment belongs to another test".to_string());
         }
-        let credentials = config.credentials().map_err(|message| {
+        let credentials = config.credentials().inspect_err(|message| {
             let code = if config.has_api_key() {
                 "credential_error"
             } else {
@@ -89,17 +89,15 @@ impl ApiClient {
                 rendered: message.clone(),
                 ..ErrorInfo::default()
             });
-            message
         })?;
         let api_key = credentials.api_key;
         let base_url = credentials.base_url.trim_end_matches('/').to_string();
-        Self::ensure_secure_base_url(&base_url).map_err(|message| {
+        Self::ensure_secure_base_url(&base_url).inspect_err(|message| {
             error_report::record(ErrorInfo {
                 code: "insecure_url".to_string(),
                 rendered: message.clone(),
                 ..ErrorInfo::default()
             });
-            message
         })?;
         let client = Self::build_http_client(&base_url)?;
         Ok(Self {
