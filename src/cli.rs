@@ -1024,6 +1024,8 @@ mod tests {
             image_url: None,
             image_filename: None,
             attachments: None,
+            user_id: None,
+            last_edited_by: None,
             is_habit: None,
             health_goal: None,
             health_last_value: None,
@@ -1562,6 +1564,8 @@ mod tests {
                 health_threshold: None,
                 health_workout_type: None,
                 clear_health_goal: false,
+                parent: None,
+                no_parent: false,
             }),
         };
 
@@ -1648,7 +1652,7 @@ mod tests {
                 name: None,
                 icon: None,
                 color: None,
-                note_content: Some(String::new()),
+                note_content: Some(String::default()),
                 states: None,
             },
         };
@@ -1934,6 +1938,140 @@ mod tests {
         .await;
     }
 
+    #[kramli_test_macros::test]
+    fn parse_priority_normalizes_clears_and_rejects_values() {
+        assert_eq!(parse_priority(" HIGH "), Ok("high".to_string()));
+        assert_eq!(parse_priority("Medium"), Ok("medium".to_string()));
+        assert_eq!(parse_priority("low"), Ok("low".to_string()));
+        assert_eq!(parse_priority("none"), Ok(String::default()));
+        assert_eq!(parse_priority(""), Ok(String::default()));
+        let error = parse_priority("urgent").expect_err("unknown priority must be rejected");
+        assert!(
+            error.contains("urgent") && error.contains("high"),
+            "{error}"
+        );
+        assert!(
+            Cli::try_parse_from(["kramli", "items", "add", "5", "Milk", "--priority", "max"])
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["kramli", "items", "update", "5", "--priority", "none"]).is_ok()
+        );
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn items_update_sends_parent_and_clears_it_with_no_parent() {
+        let preview = |args: &[&str]| {
+            let mut argv = vec!["kramli", "--dry-run", "items", "update", "9"];
+            argv.extend_from_slice(args);
+            let cli = Cli::try_parse_from(argv).expect("update flags should parse");
+            async move {
+                dry_run_requests_for_command(&cli.command.expect("command"))
+                    .await
+                    .expect("preview should succeed")
+                    .expect("items update has a preview")
+            }
+        };
+        let reparent = preview(&["--parent", "3"]).await;
+        assert_eq!(reparent[0].method, "PUT");
+        assert_eq!(reparent[0].path, "/api/items/9");
+        assert_eq!(
+            reparent[0]
+                .body
+                .as_ref()
+                .and_then(|body| body.get("parent_item_id")),
+            Some(&json!(3))
+        );
+        let detach = preview(&["--no-parent"]).await;
+        assert_eq!(
+            detach[0]
+                .body
+                .as_ref()
+                .and_then(|body| body.get("parent_item_id")),
+            Some(&Value::Null)
+        );
+        assert!(Cli::try_parse_from([
+            "kramli",
+            "items",
+            "update",
+            "9",
+            "--parent",
+            "3",
+            "--no-parent"
+        ])
+        .is_err());
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn resolve_user_refs_skips_the_network_for_numeric_ids_and_resolves_names() {
+        let closed = ApiClient::for_tests("http://127.0.0.1:9");
+        assert_eq!(
+            resolve_user_refs(
+                &closed,
+                Scope::List(7),
+                &["4".to_string(), " 5 ".to_string(), String::default()]
+            )
+            .await,
+            Ok(vec![4, 5])
+        );
+
+        let members = json!([
+            {"user_id": 4, "display_name": "Ada", "email": "ada@example.test", "kramli_id": "ada"},
+            {"user_id": 6, "display_name": "Bob", "email": "bob@example.test"},
+            {"user_id": 7, "display_name": "Bob", "email": "bob2@example.test"}
+        ])
+        .to_string();
+        let (api, requests) = api_with_responses(vec![members.clone()]).await;
+        assert_eq!(
+            resolve_user_refs(
+                &api,
+                Scope::List(7),
+                &[
+                    "@ada".to_string(),
+                    "bob2@example.test".to_string(),
+                    "3".to_string()
+                ]
+            )
+            .await,
+            Ok(vec![4, 7, 3])
+        );
+        assert_eq!(
+            requests.await.expect("server should finish"),
+            vec!["GET /api/lists/7/members HTTP/1.1"]
+        );
+
+        let (api, requests) = api_with_responses(vec![members.clone()]).await;
+        let ambiguous = resolve_user_refs(&api, Scope::List(7), &["Bob".to_string()])
+            .await
+            .expect_err("two Bobs must be ambiguous");
+        assert!(ambiguous.contains("Bob"), "{ambiguous}");
+        requests.await.expect("server should finish");
+
+        let (api, requests) = api_with_responses(vec![members]).await;
+        let missing = resolve_user_refs(&api, Scope::List(7), &["Zed".to_string()])
+            .await
+            .expect_err("unknown member must fail instead of being dropped");
+        assert!(missing.contains("Zed"), "{missing}");
+        requests.await.expect("server should finish");
+
+        let (api, requests) = api_with_responses(vec![
+            json!({"id": 9, "list_id": 7, "text": "Milk"}).to_string(),
+            json!([{"user_id": 4, "display_name": "Ada", "kramli_id": "ada"}]).to_string(),
+        ])
+        .await;
+        assert_eq!(
+            resolve_user_refs(&api, Scope::Item(9), &["ada".to_string()]).await,
+            Ok(vec![4])
+        );
+        assert_eq!(
+            requests.await.expect("server should finish"),
+            vec![
+                "GET /api/items/9 HTTP/1.1",
+                "GET /api/lists/7/members HTTP/1.1"
+            ]
+        );
+    }
+
     #[kramli_test_macros::tokio_test]
     async fn explicit_invite_inspection_propagates_server_failures() {
         let (base_url, requests) = server_with_status(410, r#"{"error":"expired"}"#).await;
@@ -2005,6 +2143,7 @@ mod tests {
                 newest: true,
                 oldest: false,
                 limit: Some(1),
+                filters: ItemFilterArgs::default(),
             },
         )
         .await
@@ -2028,7 +2167,7 @@ mod tests {
                 tags: Some("fresh, dairy".to_string()),
                 notes: Some("remember".to_string()),
                 parent: Some(3),
-                assign: Some("1, nope, 2".to_string()),
+                assign: Some("1, 2".to_string()),
                 color: Some("#ffffff".to_string()),
                 progress: Some("Open".to_string()),
                 habit: None,
@@ -2065,6 +2204,8 @@ mod tests {
                 health_threshold: None,
                 health_workout_type: None,
                 clear_health_goal: false,
+                parent: None,
+                no_parent: false,
             },
         )
         .await
@@ -2117,6 +2258,8 @@ mod tests {
                 health_threshold: None,
                 health_workout_type: None,
                 clear_health_goal: false,
+                parent: None,
+                no_parent: false,
             },
         )
         .await
@@ -2224,6 +2367,8 @@ mod tests {
                     health_threshold: None,
                     health_workout_type: None,
                     clear_health_goal: false,
+                    parent: None,
+                    no_parent: false,
                 },
             )
             .await
@@ -2284,6 +2429,8 @@ mod tests {
                 image_url: None,
                 image_filename: None,
                 attachments: None,
+                user_id: None,
+                last_edited_by: None,
                 is_habit: None,
                 health_goal: None,
                 health_last_value: None,
@@ -2342,6 +2489,7 @@ mod tests {
                     newest: false,
                     oldest: false,
                     limit: None,
+                    filters: ItemFilterArgs::default(),
                 },
             )
             .await
@@ -2431,6 +2579,7 @@ mod tests {
                         newest: false,
                         oldest: false,
                         limit: None,
+                        filters: ItemFilterArgs::default(),
                     },
                     true,
                 )
@@ -2492,6 +2641,8 @@ mod tests {
                         health_threshold: None,
                         health_workout_type: None,
                         clear_health_goal: false,
+                        parent: None,
+                        no_parent: false,
                     },
                     true,
                 )
@@ -2959,6 +3110,7 @@ mod tests {
                             newest: false,
                             oldest: true,
                             limit: None,
+                            filters: ItemFilterArgs::default(),
                         }),
                     },
                     true,
@@ -4021,6 +4173,7 @@ mod tests {
                         newest: false,
                         oldest: false,
                         limit: None,
+                        filters: ItemFilterArgs::default(),
                     },
                     false,
                 )
@@ -4063,6 +4216,7 @@ mod tests {
                         newest: false,
                         oldest: false,
                         limit: None,
+                        filters: ItemFilterArgs::default(),
                     },
                     true,
                 )
@@ -4288,6 +4442,7 @@ mod tests {
                 newest: false,
                 oldest: false,
                 limit: None,
+                filters: ItemFilterArgs::default(),
             }),
         })
         .await
@@ -4429,6 +4584,7 @@ mod tests {
                             newest: false,
                             oldest: false,
                             limit: None,
+                            filters: ItemFilterArgs::default(),
                         }),
                     },
                     CommandContext {
@@ -4467,19 +4623,15 @@ mod tests {
     }
 
     #[kramli_test_macros::tokio_test]
-    async fn dry_run_item_attach_has_no_preview_and_executes_upload() {
+    async fn dry_run_item_attach_previews_validated_files_without_uploading() {
         let png = temp_attachment_png("dry-run-attach");
-        let upload_response =
-            json!({"attachment": {"id": 12, "filename": "photo.png"}}).to_string();
-        let (base_url, requests) = server_with_base_url(vec![upload_response]).await;
-
-        with_env_vars_async(
+        let result = with_env_vars_async(
             &[
-                ("KRAMLI_URL", base_url.as_str()),
+                ("KRAMLI_URL", "http://127.0.0.1:9"),
                 (TEST_KRAMLI_API_KEY_ENV, "kramli_test"),
             ],
             || async {
-                assert!(dry_run_requests_for_command(&Commands::Items {
+                let requests = dry_run_requests_for_command(&Commands::Items {
                     action: Box::new(ItemCmd::Attach {
                         id: 9,
                         files: vec![png.clone()],
@@ -4487,14 +4639,20 @@ mod tests {
                     }),
                 })
                 .await
-                .unwrap()
-                .is_none());
+                .expect("valid attachment should preview")
+                .expect("attach should have a dry-run preview");
+                assert_eq!(requests.len(), 1);
+                assert_eq!(requests[0].method, "POST");
+                assert_eq!(requests[0].path, "/api/items/9/attachments");
+                let body = requests[0].body.as_ref().expect("preview body");
+                assert_eq!(body["sensitive"], json!(true));
+                assert_eq!(body["mime_type"], json!("image/png"));
 
                 run_command_with_context(
                     Commands::Items {
                         action: Box::new(ItemCmd::Attach {
                             id: 9,
-                            files: vec![png],
+                            files: vec![png.clone()],
                             sensitive: true,
                         }),
                     },
@@ -4504,18 +4662,138 @@ mod tests {
                     },
                 )
                 .await
-                .expect("attach dry-run should fall through to upload");
             },
         )
         .await;
+        assert!(result.is_ok(), "attach dry-run must not touch the network");
 
-        let request = requests.await.expect("test server should finish");
-        assert_eq!(request.len(), 1);
-        assert!(
-            request[0].starts_with("POST /api/items/9/attachments"),
-            "unexpected request: {}",
-            request[0]
+        let missing = dry_run_requests_for_command(&Commands::Items {
+            action: Box::new(ItemCmd::Attach {
+                id: 9,
+                files: vec![PathBuf::from("/definitely/missing.png")],
+                sensitive: false,
+            }),
+        })
+        .await;
+        assert!(missing.is_err(), "dry-run must validate attachment paths");
+    }
+
+    #[kramli_test_macros::test]
+    fn action_result_json_merges_fields_with_ok_and_action() {
+        let out = action_result_json("member_removed", &json!({"list_id": 4, "user_id": 9}));
+        assert_eq!(
+            out,
+            json!({"ok": true, "action": "member_removed", "list_id": 4, "user_id": 9})
         );
+        assert_eq!(
+            action_result_json("undo", &Value::Null),
+            json!({"ok": true, "action": "undo"})
+        );
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn json_output_scope_is_active_only_inside_json_commands() {
+        assert!(!json_output_active());
+        let seen = JSON_OUTPUT_ACTIVE
+            .scope(true, async { json_output_active() })
+            .await;
+        assert!(seen);
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn dry_run_login_previews_without_prompting_or_storing_credentials() {
+        let requests = dry_run_requests_for_command(&Commands::Login {
+            url: Some("https://example.test".to_string()),
+        })
+        .await
+        .expect("login should preview")
+        .expect("login should have a dry-run preview");
+        assert_eq!(requests[0].method, "LOCAL");
+        assert_eq!(requests[0].path, "config://login");
+        assert_eq!(
+            requests[0].body.as_ref().expect("body")["server"],
+            json!("https://example.test")
+        );
+        assert_eq!(requests[1].path, "/api/profile");
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn dry_run_rejects_interactive_and_mcp_modes() {
+        let mcp = run_command_with_context(
+            Commands::Mcp,
+            CommandContext {
+                as_json: false,
+                dry_run: true,
+            },
+        )
+        .await;
+        assert_eq!(mcp, Err(tr("cli-dry-run-unsupported-mcp")));
+
+        let interactive = run(Cli {
+            command: None,
+            interactive: true,
+            json: false,
+            dry_run: true,
+            ..Cli::parse_from(["kramli"])
+        })
+        .await;
+        assert_eq!(interactive, Err(tr("cli-dry-run-unsupported-interactive")));
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn dry_run_suppresses_auto_handoff_but_normal_runs_send_it() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let base_url = format!("http://{}", listener.local_addr().expect("addr"));
+        let api = ApiClient::for_tests(&base_url);
+
+        with_env_vars_async(&[(TEST_KRAMLI_AUTO_HANDOFF_ENV, "true")], || async {
+            DRY_RUN_ACTIVE
+                .scope(true, maybe_auto_handoff(&api, 7, Some("Groceries"), false))
+                .await;
+            let idle = tokio::time::timeout(Duration::from_millis(300), listener.accept()).await;
+            assert!(idle.is_err(), "dry-run must not post a handoff event");
+
+            let accepted = tokio::select! {
+                _ = maybe_auto_handoff(&api, 7, Some("Groceries"), false) => false,
+                result = tokio::time::timeout(Duration::from_secs(5), listener.accept()) => {
+                    result.is_ok()
+                }
+            };
+            assert!(accepted, "normal runs still send the handoff event");
+        })
+        .await;
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn dry_run_batch_applies_to_every_line_and_nested_scope() {
+        let file = temp_batch_file("dry-run-batch", "items add 2 FromBatch\nitems done 20\n");
+        let result = with_env_vars_async(
+            &[
+                ("KRAMLI_URL", "http://127.0.0.1:9"),
+                (TEST_KRAMLI_API_KEY_ENV, "kramli_test"),
+            ],
+            || async {
+                run_command_with_context(
+                    Commands::Batch {
+                        file,
+                        keep_going: false,
+                    },
+                    CommandContext {
+                        as_json: false,
+                        dry_run: true,
+                    },
+                )
+                .await
+            },
+        )
+        .await;
+        assert!(
+            result.is_ok(),
+            "batch under --dry-run must not execute lines"
+        );
+        assert!(!dry_run_active(), "scope must not leak past the command");
     }
 
     #[kramli_test_macros::tokio_test]
@@ -5323,6 +5601,8 @@ mod tests {
             health_threshold: None,
             health_workout_type: None,
             clear_health_goal: false,
+            parent: None,
+            no_parent: false,
         })
         .expect("item update dry-run should build")
         .expect("item update should be dry-runnable");
@@ -6839,6 +7119,209 @@ mod tests {
     }
 
     #[kramli_test_macros::tokio_test]
+    async fn dispatchers_refuse_commands_that_belong_to_another_dispatcher() {
+        let keys = Commands::Keys {
+            action: KeyCmd::List,
+        };
+        assert!(run_session_command(keys, false).await.is_err());
+
+        let parsed = <Cli as clap::Parser>::try_parse_from(["kramli", "items", "list", "7"])
+            .expect("items list should parse");
+        assert!(matches!(parsed.command, Some(Commands::Items { .. })));
+        if let Some(Commands::Items { action }) = parsed.command {
+            let api = ApiClient::for_tests("http://127.0.0.1:9");
+            let error = run_items_mutate(&api, *action, false)
+                .await
+                .expect_err("query commands are not mutations");
+            assert!(error.contains("query command"), "{error}");
+        }
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn login_prints_json_or_text_profile_depending_on_output_mode() {
+        let profile = serde_json::to_string(&sample_profile(Some("en"))).unwrap();
+        let (base_url, requests) =
+            server_with_base_url(vec![profile.clone(), profile.clone(), profile]).await;
+        let dir = std::env::temp_dir().join(format!(
+            "kramli-cli-login-modes-{}-{}",
+            std::process::id(),
+            unix_timestamp_secs()
+        ));
+        std::fs::create_dir_all(&dir).expect("config dir");
+        let config_path = dir.join("config.json");
+        with_env_vars_async(
+            &[
+                ("KRAMLI_URL", base_url.as_str()),
+                (TEST_KRAMLI_API_KEY_ENV, "kramli_test"),
+                (
+                    "KRAMLI_CONFIG_PATH",
+                    config_path.to_str().expect("utf-8 path"),
+                ),
+            ],
+            || async {
+                JSON_OUTPUT_ACTIVE
+                    .scope(true, async {
+                        run_login_with(
+                            None,
+                            || Ok("kramli_test".to_string()),
+                            |_, _| Ok(()),
+                            noop_delete,
+                        )
+                        .await
+                        .expect("json login should succeed");
+                    })
+                    .await;
+                run_login_with(
+                    None,
+                    || Ok("kramli_test".to_string()),
+                    |_, _| Ok(()),
+                    noop_delete,
+                )
+                .await
+                .expect("text login should succeed");
+                std::fs::write(dir.join("credentials.json"), "{}").expect("credentials file");
+                run_login_with(
+                    None,
+                    || Ok("kramli_test".to_string()),
+                    |_, _| Ok(()),
+                    noop_delete,
+                )
+                .await
+                .expect("login with a credentials file should succeed");
+            },
+        )
+        .await;
+        requests.await.expect("server should finish");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn status_labels_a_key_stored_in_the_credentials_file() {
+        let profile = serde_json::to_string(&sample_profile(Some("en"))).unwrap();
+        let (base_url, requests) = server_with_base_url(vec![profile]).await;
+        let dir = std::env::temp_dir().join(format!(
+            "kramli-cli-status-file-key-{}-{}",
+            std::process::id(),
+            unix_timestamp_secs()
+        ));
+        std::fs::create_dir_all(&dir).expect("config dir");
+        let config_path = dir.join("config.json");
+        let stored = json!({"v": 1, "url": base_url, "key": "kramli_file"}).to_string();
+        std::fs::write(dir.join("credentials.json"), stored).expect("credentials file");
+        with_env_vars_async(
+            &[
+                ("KRAMLI_URL", base_url.as_str()),
+                (TEST_KRAMLI_API_KEY_ENV, ""),
+                (
+                    "KRAMLI_CONFIG_PATH",
+                    config_path.to_str().expect("utf-8 path"),
+                ),
+            ],
+            || async {
+                crate::config::set_test_keychain_api_key(Ok(None));
+                run_status(false)
+                    .await
+                    .expect("status should work with a file-stored key");
+                crate::config::reset_test_keychain_api_key();
+            },
+        )
+        .await;
+        requests.await.expect("server should finish");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn assignee_filters_and_assign_previews_resolve_member_names() {
+        let members =
+            json!([{"user_id": 4, "display_name": "Ada", "kramli_id": "ada"}]).to_string();
+        let (base_url, requests) = server_with_base_url(vec![members.clone(), members]).await;
+        let api = ApiClient::for_tests(&base_url);
+        let filter = ItemFilterArgs {
+            assignee: Some("@ada".to_string()),
+            ..ItemFilterArgs::default()
+        }
+        .into_filter(&api, 7)
+        .await
+        .expect("assignee should resolve");
+        assert_eq!(filter.assignee, Some(4));
+
+        let preview = with_env_vars_async(
+            &[
+                ("KRAMLI_URL", base_url.as_str()),
+                (TEST_KRAMLI_API_KEY_ENV, "kramli_test"),
+            ],
+            || async { preview_assign_arg(Scope::List(7), Some("@ada".to_string())).await },
+        )
+        .await;
+        assert_eq!(preview, Ok(Some("4".to_string())));
+        requests.await.expect("server should finish");
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn resolving_names_for_an_item_without_a_list_reports_item_not_found() {
+        let (base_url, requests) =
+            server_with_base_url(vec![json!({"id": 5, "text": "Orphan"}).to_string()]).await;
+        let api = ApiClient::for_tests(&base_url);
+        let error = resolve_user_refs(&api, Scope::Item(5), &["ada".to_string()])
+            .await
+            .expect_err("an item without a list cannot resolve names");
+        assert!(error.contains('5'), "{error}");
+        requests.await.expect("server should finish");
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn dry_run_batch_children_receive_the_dry_run_flag() {
+        let batch_file = temp_batch_file("dry-run-child-flag", "status\n");
+        let script = temp_batch_executable(
+            "dry-run-child-flag-script",
+            "#!/bin/sh\ncase \"$*\" in *--dry-run*) printf '{\"ok\":true}\\n';; *) printf 'missing flag\\n' >&2; exit 1;; esac\n",
+        );
+        with_env_vars_async(
+            &[(KRAMLI_BATCH_EXECUTABLE_ENV, script.as_str())],
+            || async {
+                DRY_RUN_ACTIVE
+                    .scope(true, async {
+                        run_batch_json(&batch_file, false)
+                            .await
+                            .expect("child must be launched with --dry-run");
+                    })
+                    .await;
+            },
+        )
+        .await;
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn api_client_reports_unusable_credentials_with_their_own_error_code() {
+        with_env_vars_async(
+            &[
+                (TEST_KRAMLI_API_KEY_ENV, ""),
+                ("KRAMLI_URL", "https://other.example"),
+            ],
+            || async {
+                crate::config::set_test_keychain_api_key(Ok(Some(
+                    r#"{"v":1,"url":"https://kramli.de","key":"kramli_bound"}"#.to_string(),
+                )));
+                let cfg = Config::load();
+                let message = ApiClient::new(&cfg)
+                    .err()
+                    .expect("mismatched server must be refused");
+                let error = crate::error_report::json_error(&message);
+                assert_eq!(error["error"]["code"], "credential_error");
+
+                crate::config::set_test_keychain_api_key(Ok(None));
+                let message = ApiClient::new(&cfg)
+                    .err()
+                    .expect("missing key must be refused");
+                let error = crate::error_report::json_error(&message);
+                assert_eq!(error["error"]["code"], "not_authenticated");
+                crate::config::reset_test_keychain_api_key();
+            },
+        )
+        .await;
+    }
+
+    #[kramli_test_macros::tokio_test]
     async fn run_status_reports_credential_problems_in_json_and_text() {
         tokio::time::timeout(Duration::from_secs(20), async {
             with_env_vars_async(&[(TEST_KRAMLI_API_KEY_ENV, "")], || async {
@@ -7009,7 +7492,7 @@ mod tests {
     }
 }
 
-#[derive(Subcommand)]
+#[derive(Subcommand, Clone)]
 /// Item management subcommands.
 pub(crate) enum ItemCmd {
     /// List all items in a list
@@ -7038,6 +7521,8 @@ pub(crate) enum ItemCmd {
         /// Limit number of returned items after filtering/sorting
         #[arg(long)]
         limit: Option<usize>,
+        #[command(flatten)]
+        filters: ItemFilterArgs,
     },
     /// Show item details (notes, images, comments)
     Show { id: i64 },
@@ -7067,7 +7552,8 @@ pub(crate) enum ItemCmd {
         /// Travel time in minutes (independent from reminders)
         #[arg(long, alias = "travel-time", alias = "wegzeit")]
         travel_time_minutes: Option<i64>,
-        #[arg(short, long)]
+        /// Priority: high, medium, low (update: none clears it)
+        #[arg(short, long, value_parser = parse_priority)]
         priority: Option<String>,
         #[arg(short, long)]
         tags: Option<String>,
@@ -7123,7 +7609,8 @@ pub(crate) enum ItemCmd {
         /// Travel time in minutes (independent from reminders)
         #[arg(long, alias = "travel-time", alias = "wegzeit")]
         travel_time_minutes: Option<i64>,
-        #[arg(short, long)]
+        /// Priority: high, medium, low (none clears it)
+        #[arg(short, long, value_parser = parse_priority)]
         priority: Option<String>,
         #[arg(long)]
         tags: Option<String>,
@@ -7153,6 +7640,12 @@ pub(crate) enum ItemCmd {
         /// Clear any Health goal on the item
         #[arg(long)]
         clear_health_goal: bool,
+        /// Move the item under this parent item (same list)
+        #[arg(long, conflicts_with = "no_parent")]
+        parent: Option<i64>,
+        /// Move the item back to the top level
+        #[arg(long)]
+        no_parent: bool,
     },
     /// Toggle an item between done and not done
     #[command(alias = "check")]
@@ -7393,6 +7886,9 @@ async fn run_inner(cli: Cli) -> Result<(), String> {
         if cli.json {
             return Err(tr("cli-interactive-json-conflict"));
         }
+        if cli.dry_run {
+            return Err(tr("cli-dry-run-unsupported-interactive"));
+        }
         if cli.command.is_some() {
             return Err(tr("cli-interactive-subcommand-conflict"));
         }
@@ -7417,7 +7913,7 @@ async fn run_inner(cli: Cli) -> Result<(), String> {
 
     let context = CommandContext {
         as_json: cli.json,
-        dry_run: cli.dry_run,
+        dry_run: cli.dry_run || dry_run_active(),
     };
     let result = run_command_with_context(command, context).await;
     if result.is_ok() && should_auto_update_check {
@@ -7461,6 +7957,40 @@ struct CommandContext {
     dry_run: bool,
 }
 
+tokio::task_local! {
+    static DRY_RUN_ACTIVE: bool;
+    static JSON_OUTPUT_ACTIVE: bool;
+}
+
+fn json_output_active() -> bool {
+    JSON_OUTPUT_ACTIVE
+        .try_with(|active| *active)
+        .unwrap_or(false)
+}
+
+/// Print a machine-readable success object (`--json`) or the human `✓` line.
+fn action_result_json(action: &str, fields: &Value) -> Value {
+    let mut out = json!({"ok": true, "action": action});
+    if let (Some(target), Some(extra)) = (out.as_object_mut(), fields.as_object()) {
+        target.extend(extra.clone());
+    }
+    out
+}
+
+fn print_action_result(as_json: bool, action: &str, fields: Value, human: String) {
+    if as_json {
+        let out = action_result_json(action, &fields);
+        println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+    } else {
+        println!("{} {}", "✓".green(), human);
+    }
+}
+
+/// True while the current command (or a batch line it spawned) runs under `--dry-run`.
+pub(crate) fn dry_run_active() -> bool {
+    DRY_RUN_ACTIVE.try_with(|active| *active).unwrap_or(false)
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 struct DryRunRequest {
     method: String,
@@ -7485,18 +8015,46 @@ async fn run_command_with_context(
     command: Commands,
     context: CommandContext,
 ) -> Result<(), String> {
-    if context.dry_run {
-        if let Some(requests) = dry_run_requests_for_command(&command).await? {
-            print_dry_run_preview(command_trace_name(&command), &requests, context.as_json);
-            return Ok(());
-        }
-    }
+    JSON_OUTPUT_ACTIVE
+        .scope(
+            context.as_json,
+            DRY_RUN_ACTIVE.scope(context.dry_run, run_command_scoped(command, context)),
+        )
+        .await
+}
 
-    let as_json = context.as_json;
+/// Print the dry-run preview when one applies; returns true when the command is fully handled.
+async fn try_dry_run_preview(command: &Commands, context: CommandContext) -> Result<bool, String> {
+    if !context.dry_run {
+        return Ok(false);
+    }
+    if matches!(command, Commands::Mcp) {
+        return Err(tr("cli-dry-run-unsupported-mcp"));
+    }
+    let Some(requests) = dry_run_requests_for_command(command).await? else {
+        return Ok(false);
+    };
+    print_dry_run_preview(command_trace_name(command), &requests, context.as_json);
+    Ok(true)
+}
+
+async fn run_command_scoped(command: Commands, context: CommandContext) -> Result<(), String> {
+    if try_dry_run_preview(&command, context).await? {
+        return Ok(());
+    }
+    match run_resource_command(command, context.as_json).await? {
+        None => Ok(()),
+        Some(other) => run_session_command(other, context.as_json).await,
+    }
+}
+
+/// Commands on lists, items, folders, members and keys. Returns `Ok(Some(command))`
+/// when the command belongs to `run_session_command` instead.
+async fn run_resource_command(
+    command: Commands,
+    as_json: bool,
+) -> Result<Option<Commands>, String> {
     match command {
-        Commands::Login { url } => run_login_command(url).await,
-        Commands::Logout => run_logout_command(),
-        Commands::Status => run_status(as_json).await,
         Commands::Lists { action } => run_lists(action, as_json).await,
         Commands::Items { action } => run_items(*action, as_json).await,
         Commands::Folders { action } => run_folders(action, as_json).await,
@@ -7507,6 +8065,17 @@ async fn run_command_with_context(
         Commands::Invite { action } => run_invite(action, as_json).await,
         Commands::Undo { list_id } => run_undo(list_id).await,
         Commands::Redo { list_id } => run_redo(list_id).await,
+        other => return Ok(Some(other)),
+    }?;
+    Ok(None)
+}
+
+/// Account, session, tooling and batch commands.
+async fn run_session_command(command: Commands, as_json: bool) -> Result<(), String> {
+    match command {
+        Commands::Login { url } => run_login_command(url).await,
+        Commands::Logout => run_logout_command(),
+        Commands::Status => run_status(as_json).await,
         Commands::Profile => run_profile(as_json).await,
         Commands::Security { action } => run_security(action, as_json).await,
         Commands::AcceptTerms { docs } => run_accept_terms(docs, as_json).await,
@@ -7521,6 +8090,18 @@ async fn run_command_with_context(
             let mut cmd = Cli::command();
             generate(shell, &mut cmd, "kramli", &mut std::io::stdout());
             Ok(())
+        }
+        Commands::Lists { .. }
+        | Commands::Items { .. }
+        | Commands::Folders { .. }
+        | Commands::Members { .. }
+        | Commands::Keys { .. }
+        | Commands::Search { .. }
+        | Commands::Activity { .. }
+        | Commands::Invite { .. }
+        | Commands::Undo { .. }
+        | Commands::Redo { .. } => {
+            Err("resource command routed to the session dispatcher".to_string())
         }
     }
 }
@@ -7564,7 +8145,21 @@ async fn dry_run_requests_for_command(
 ) -> Result<Option<Vec<DryRunRequest>>, String> {
     match command {
         Commands::Lists { action } => dry_run_requests_for_list_cmd(action).await,
-        Commands::Items { action } => dry_run_requests_for_item_cmd(action),
+        Commands::Items { action } => {
+            let mut resolved = (**action).clone();
+            match &mut resolved {
+                ItemCmd::Add {
+                    list_id, assign, ..
+                } => {
+                    *assign = preview_assign_arg(Scope::List(*list_id), assign.take()).await?;
+                }
+                ItemCmd::Update { id, assign, .. } => {
+                    *assign = preview_assign_arg(Scope::Item(*id), assign.take()).await?;
+                }
+                _ => {}
+            }
+            dry_run_requests_for_item_cmd(&resolved)
+        }
         Commands::Folders { action } => dry_run_requests_for_folder_cmd(action),
         Commands::Members { action } => Ok(dry_run_requests_for_member_cmd(action)),
         Commands::Keys { action } => Ok(dry_run_requests_for_key_cmd(action)),
@@ -7625,6 +8220,20 @@ async fn dry_run_requests_for_command(
             "config://logout",
             None,
         )])),
+        Commands::Login { url } => {
+            let mut cfg = Config::load();
+            if let Some(url) = url {
+                cfg.set_base_url(Some(url.clone()));
+            }
+            Ok(Some(vec![
+                dry_run_request(
+                    "LOCAL",
+                    "config://login",
+                    Some(json!({ "server": cfg.base_url() })),
+                ),
+                dry_run_request("GET", "/api/profile", None),
+            ]))
+        }
         _ => Ok(None),
     }
 }
@@ -7781,6 +8390,8 @@ fn dry_run_requests_for_item_cmd(cmd: &ItemCmd) -> Result<Option<Vec<DryRunReque
             health_threshold,
             health_workout_type,
             clear_health_goal,
+            parent,
+            no_parent,
         } => {
             let body = build_item_update_payload(ItemUpdateArgs {
                 id: *id,
@@ -7805,6 +8416,8 @@ fn dry_run_requests_for_item_cmd(cmd: &ItemCmd) -> Result<Option<Vec<DryRunReque
                 health_threshold: *health_threshold,
                 health_workout_type: health_workout_type.clone(),
                 clear_health_goal: *clear_health_goal,
+                parent: *parent,
+                no_parent: *no_parent,
             })?;
             Ok(Some(vec![dry_run_request(
                 "PUT",
@@ -7832,6 +8445,27 @@ fn dry_run_requests_for_item_cmd(cmd: &ItemCmd) -> Result<Option<Vec<DryRunReque
             format!("/api/items/{id}/comments"),
             Some(json!({ "text": text })),
         )])),
+        ItemCmd::Attach {
+            id,
+            files,
+            sensitive,
+        } => {
+            let mut requests = Vec::with_capacity(files.len());
+            for path in files {
+                let image = validate_image_path(path)?;
+                requests.push(dry_run_request(
+                    "POST",
+                    format!("/api/items/{id}/attachments"),
+                    Some(json!({
+                        "file_name": image.file_name,
+                        "mime_type": image.mime_type,
+                        "bytes": image.bytes.len(),
+                        "sensitive": sensitive,
+                    })),
+                ));
+            }
+            Ok(Some(requests))
+        }
         ItemCmd::CheckAll { list_id } => Ok(Some(vec![dry_run_request(
             "POST",
             format!("/api/lists/{list_id}/check-all"),
@@ -8205,6 +8839,14 @@ async fn run_login(url: Option<String>) -> Result<(), String> {
 
 #[cfg(not(test))]
 fn prompt_api_key() -> Result<String, String> {
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() {
+        let mut line = String::default();
+        std::io::stdin()
+            .read_line(&mut line)
+            .map_err(|e| tr_args("cli-input-error", &[("error", e.to_string())]))?;
+        return Ok(line.trim().to_string());
+    }
     dialoguer::Password::new()
         .with_prompt(tr("cli-api-key-label"))
         .interact()
@@ -8237,16 +8879,18 @@ where
         cfg.set_base_url(Some(u.clone()));
     }
 
-    println!(
-        "{}",
-        tr_args(
-            "cli-login-generate-api-key",
-            &[(
-                "url",
-                format!("{}/settings#api-keys", cfg.base_url().trim_end_matches('/')),
-            )],
-        )
+    let instructions = tr_args(
+        "cli-login-generate-api-key",
+        &[(
+            "url",
+            format!("{}/settings#api-keys", cfg.base_url().trim_end_matches('/')),
+        )],
     );
+    if json_output_active() {
+        eprintln!("{instructions}");
+    } else {
+        println!("{instructions}");
+    }
 
     let key: String = prompt_key()?;
 
@@ -8273,8 +8917,21 @@ where
                 .clone()
                 .or_else(|| p.email.clone())
                 .unwrap_or_else(|| tr("common-unknown"));
-            println!("{} {} {}", "✓".green(), tr("cli-logged-in-as"), name.bold());
-            println!("  {}", tr("cli-api-key-stored"));
+            if json_output_active() {
+                let out = json!({
+                    "ok": true,
+                    "action": "login",
+                    "server": cfg.base_url(),
+                    "logged_in": true,
+                    "profile": profile_json_with_lang(&p),
+                });
+                println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+            } else {
+                println!("{} {} {}", "✓".green(), tr("cli-logged-in-as"), name.bold());
+                if !Config::credentials_file_path().exists() {
+                    println!("  {}", tr("cli-api-key-stored"));
+                }
+            }
         }
         Err(e) => {
             delete_api_key(&cfg)?;
@@ -8294,7 +8951,12 @@ where
     DeleteKey: FnOnce(&Config) -> Result<(), String>,
 {
     delete_api_key(cfg)?;
-    println!("{} {}", "✓".green(), tr("cli-logged-out"));
+    print_action_result(
+        json_output_active(),
+        "logout",
+        json!({"server": cfg.base_url(), "logged_in": false}),
+        tr("cli-logged-out"),
+    );
     Ok(())
 }
 
@@ -8322,6 +8984,8 @@ async fn run_status(as_json: bool) -> Result<(), String> {
         println!("{}        {}", tr("label-server"), cfg.base_url());
         let src = if cfg.api_key_from_env() {
             tr("cli-key-source-env")
+        } else if cfg.api_key_from_file() {
+            tr("cli-key-source-file")
         } else {
             tr("cli-key-source-keychain")
         };
@@ -8358,6 +9022,154 @@ async fn run_status(as_json: bool) -> Result<(), String> {
         println!("  {}", tr("cli-login-hint"));
     }
     Ok(())
+}
+
+/// Attribute filters for `items list`.
+#[derive(clap::Args, Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ItemFilterArgs {
+    /// Only items with this tag
+    #[arg(long, conflicts_with = "untagged")]
+    pub(crate) tag: Option<String>,
+    /// Only items without tags
+    #[arg(long)]
+    pub(crate) untagged: bool,
+    /// Only direct children of this item
+    #[arg(long, conflicts_with = "top_level")]
+    pub(crate) parent: Option<i64>,
+    /// Only top-level items
+    #[arg(long)]
+    pub(crate) top_level: bool,
+    /// Only items assigned to this member (ID, @handle, email or name)
+    #[arg(long)]
+    pub(crate) assignee: Option<String>,
+    /// Only items with this priority (high, medium, low, none)
+    #[arg(long, value_parser = parse_priority)]
+    pub(crate) priority: Option<String>,
+}
+
+impl ItemFilterArgs {
+    async fn into_filter(
+        self,
+        api: &ApiClient,
+        list_id: i64,
+    ) -> Result<crate::models::ItemAttributeFilter, String> {
+        let assignee = match self.assignee.as_deref() {
+            Some(reference) => {
+                let ids =
+                    resolve_user_refs(api, Scope::List(list_id), &[reference.to_string()]).await?;
+                ids.first().copied()
+            }
+            None => None,
+        };
+        Ok(crate::models::ItemAttributeFilter {
+            tag: self.tag,
+            untagged: self.untagged,
+            parent: self.parent,
+            top_level: self.top_level,
+            assignee,
+            priority: self.priority,
+        })
+    }
+}
+
+/// What the member lookup for user references is scoped to.
+pub(crate) enum Scope {
+    List(i64),
+    Item(i64),
+}
+
+/// Resolve user references (numeric ids, `@handle`, email, display name) to ids.
+///
+/// All-numeric input never touches the network. Anything else is matched
+/// against the members of the list so an unknown or ambiguous name fails
+/// instead of being dropped.
+pub(crate) async fn resolve_user_refs(
+    api: &ApiClient,
+    scope: Scope,
+    references: &[String],
+) -> Result<Vec<i64>, String> {
+    let mut members: Option<Vec<Member>> = None;
+    let mut ids = Vec::with_capacity(references.len());
+    for reference in references {
+        let reference = reference.trim();
+        if reference.is_empty() {
+            continue;
+        }
+        if let Ok(id) = reference.parse::<i64>() {
+            ids.push(id);
+            continue;
+        }
+        if members.is_none() {
+            let list_id = match scope {
+                Scope::List(id) => id,
+                Scope::Item(item_id) => {
+                    let item: ListItem = api.get(&format!("/items/{item_id}")).await?;
+                    item.list_id.ok_or_else(|| {
+                        tr_args("cli-item-not-found", &[("id", item_id.to_string())])
+                    })?
+                }
+            };
+            members = Some(api.get(&format!("/lists/{list_id}/members")).await?);
+        }
+        ids.push(Member::resolve_user_id(
+            members.as_deref().unwrap_or_default(),
+            reference,
+        )?);
+    }
+    Ok(ids)
+}
+
+/// Dry-run variant: numeric-only input needs no lookup, names need a read-only
+/// member fetch so the preview shows the ids that would be sent.
+async fn preview_assign_arg(scope: Scope, raw: Option<String>) -> Result<Option<String>, String> {
+    let needs_lookup = raw.as_deref().is_some_and(|value| {
+        value
+            .split(',')
+            .map(str::trim)
+            .any(|part| !part.is_empty() && part.parse::<i64>().is_err())
+    });
+    if !needs_lookup {
+        return Ok(raw);
+    }
+    let api = get_api()?;
+    normalize_assign_arg(&api, scope, raw).await
+}
+
+/// Turn a comma-separated `--assign` value into numeric ids, resolving names.
+async fn normalize_assign_arg(
+    api: &ApiClient,
+    scope: Scope,
+    raw: Option<String>,
+) -> Result<Option<String>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let references: Vec<String> = raw.split(',').map(|part| part.trim().to_string()).collect();
+    let ids = resolve_user_refs(api, scope, &references).await?;
+    Ok(Some(
+        ids.iter().map(i64::to_string).collect::<Vec<_>>().join(","),
+    ))
+}
+
+pub(crate) const ITEM_PRIORITIES: [&str; 3] = ["high", "medium", "low"];
+
+/// Normalize a priority argument. `none` and empty input yield an empty string,
+/// which clears the priority on update and is omitted on create.
+pub(crate) fn parse_priority(raw: &str) -> Result<String, String> {
+    let value = raw.trim().to_lowercase();
+    if value.is_empty() || value == "none" {
+        return Ok(String::default());
+    }
+    if ITEM_PRIORITIES.contains(&value.as_str()) {
+        return Ok(value);
+    }
+    Err(tr_args(
+        "cli-priority-invalid",
+        &[
+            ("value", raw.trim().to_string()),
+            ("allowed", ITEM_PRIORITIES.join(", ")),
+        ],
+    ))
 }
 
 fn get_api() -> Result<ApiClient, String> {
@@ -8629,10 +9441,7 @@ async fn fetch_latest_release() -> Result<GitHubRelease, String> {
         Err(error) => {
             span.set_status(false);
             span.finish();
-            return Err(tr_args(
-                "api-network-error",
-                &[("error", error.to_string())],
-            ));
+            return Err(crate::error_report::network_error(error.to_string()));
         }
     };
 
@@ -8654,15 +9463,12 @@ async fn fetch_latest_release() -> Result<GitHubRelease, String> {
         Err(error) => {
             span.set_status(false);
             span.finish();
-            return Err(tr_args(
-                "api-network-error",
-                &[("error", error.to_string())],
-            ));
+            return Err(crate::error_report::network_error(error.to_string()));
         }
     };
     span.set_data_i64("api.response_bytes", text.len() as i64);
     let result = serde_json::from_str::<GitHubRelease>(&text)
-        .map_err(|e| tr_args("api-network-error", &[("error", e.to_string())]));
+        .map_err(|e| crate::error_report::network_error(e.to_string()));
     span.set_status(result.is_ok());
     span.finish();
     result
@@ -8735,7 +9541,7 @@ async fn maybe_auto_update_notice() {
 }
 
 async fn maybe_auto_handoff(api: &ApiClient, list_id: i64, list_name: Option<&str>, as_json: bool) {
-    if as_json || !auto_handoff_enabled() {
+    if as_json || dry_run_active() || !auto_handoff_enabled() {
         return;
     }
 
@@ -8827,6 +9633,17 @@ fn apply_safe_note_update(
 
 async fn run_items(cmd: ItemCmd, as_json: bool) -> Result<(), String> {
     let api = get_api()?;
+    if run_items_query(&api, &cmd, as_json).await?.is_some() {
+        return Ok(());
+    }
+    run_items_mutate(&api, cmd, as_json).await
+}
+
+async fn run_items_query(
+    api: &ApiClient,
+    cmd: &ItemCmd,
+    as_json: bool,
+) -> Result<Option<()>, String> {
     match cmd {
         ItemCmd::List {
             list_id,
@@ -8837,24 +9654,43 @@ async fn run_items(cmd: ItemCmd, as_json: bool) -> Result<(), String> {
             newest,
             oldest,
             limit,
+            filters,
         } => {
             run_items_list(
-                &api,
+                api,
                 as_json,
                 ItemListArgs {
-                    list_id,
-                    open,
-                    completed,
-                    state,
-                    contains,
-                    newest,
-                    oldest,
-                    limit,
+                    list_id: *list_id,
+                    open: *open,
+                    completed: *completed,
+                    state: state.clone(),
+                    contains: contains.clone(),
+                    newest: *newest,
+                    oldest: *oldest,
+                    limit: *limit,
+                    filters: filters.clone(),
                 },
             )
-            .await?
+            .await?;
+            Ok(Some(()))
         }
-        ItemCmd::Show { id } => run_items_show(&api, as_json, id).await?,
+        ItemCmd::Show { id } => {
+            run_items_show(api, as_json, *id).await?;
+            Ok(Some(()))
+        }
+        ItemCmd::DoneList { list_id } => {
+            run_items_done_list(api, as_json, *list_id).await?;
+            Ok(Some(()))
+        }
+        _ => Ok(None),
+    }
+}
+
+async fn run_items_mutate(api: &ApiClient, cmd: ItemCmd, as_json: bool) -> Result<(), String> {
+    match cmd {
+        ItemCmd::List { .. } | ItemCmd::Show { .. } | ItemCmd::DoneList { .. } => {
+            return Err("query command routed to the item mutation dispatcher".to_string());
+        }
         ItemCmd::Add {
             list_id,
             text,
@@ -8880,7 +9716,7 @@ async fn run_items(cmd: ItemCmd, as_json: bool) -> Result<(), String> {
             health_workout_type,
         } => {
             run_items_add(
-                &api,
+                api,
                 as_json,
                 ItemAddArgs {
                     list_id,
@@ -8932,9 +9768,11 @@ async fn run_items(cmd: ItemCmd, as_json: bool) -> Result<(), String> {
             health_threshold,
             health_workout_type,
             clear_health_goal,
+            parent,
+            no_parent,
         } => {
             run_items_update(
-                &api,
+                api,
                 as_json,
                 ItemUpdateArgs {
                     id,
@@ -8959,22 +9797,23 @@ async fn run_items(cmd: ItemCmd, as_json: bool) -> Result<(), String> {
                     health_threshold,
                     health_workout_type,
                     clear_health_goal,
+                    parent,
+                    no_parent,
                 },
             )
             .await?
         }
-        ItemCmd::Done { id } => run_items_done(&api, as_json, id).await?,
-        ItemCmd::Vote { id } => run_items_vote(&api, as_json, id).await?,
-        ItemCmd::Delete { id } => run_items_delete(&api, as_json, id).await?,
-        ItemCmd::DoneList { list_id } => run_items_done_list(&api, as_json, list_id).await?,
-        ItemCmd::Comment { id, text } => run_items_comment(&api, as_json, id, text).await?,
+        ItemCmd::Done { id } => run_items_done(api, as_json, id).await?,
+        ItemCmd::Vote { id } => run_items_vote(api, as_json, id).await?,
+        ItemCmd::Delete { id } => run_items_delete(api, as_json, id).await?,
+        ItemCmd::Comment { id, text } => run_items_comment(api, as_json, id, text).await?,
         ItemCmd::Attach {
             id,
             files,
             sensitive,
-        } => run_items_attach(&api, as_json, id, files, sensitive).await?,
-        ItemCmd::CheckAll { list_id } => run_items_check_all(&api, as_json, list_id).await?,
-        ItemCmd::ClearDone { list_id } => run_items_clear_done(&api, as_json, list_id).await?,
+        } => run_items_attach(api, as_json, id, files, sensitive).await?,
+        ItemCmd::CheckAll { list_id } => run_items_check_all(api, as_json, list_id).await?,
+        ItemCmd::ClearDone { list_id } => run_items_clear_done(api, as_json, list_id).await?,
     }
     Ok(())
 }
@@ -8988,6 +9827,7 @@ struct ItemListArgs {
     newest: bool,
     oldest: bool,
     limit: Option<usize>,
+    filters: ItemFilterArgs,
 }
 
 async fn run_items_list(api: &ApiClient, as_json: bool, args: ItemListArgs) -> Result<(), String> {
@@ -9000,7 +9840,9 @@ async fn run_items_list(api: &ApiClient, as_json: bool, args: ItemListArgs) -> R
         newest,
         oldest,
         limit,
+        filters,
     } = args;
+    let attribute_filter = filters.into_filter(api, list_id).await?;
     let list = if as_json {
         None
     } else {
@@ -9051,7 +9893,7 @@ async fn run_items_list(api: &ApiClient, as_json: bool, args: ItemListArgs) -> R
                 completed,
                 state_filter.as_deref(),
                 contains_filter.as_deref(),
-            )
+            ) && attribute_filter.matches(item)
         })
         .collect();
 
@@ -9194,10 +10036,15 @@ struct ItemAddArgs {
     health_workout_type: Option<String>,
 }
 
-async fn run_items_add(api: &ApiClient, as_json: bool, args: ItemAddArgs) -> Result<(), String> {
+async fn run_items_add(
+    api: &ApiClient,
+    as_json: bool,
+    mut args: ItemAddArgs,
+) -> Result<(), String> {
     let list_id = args.list_id;
     let list: Value = api.get(&format!("/lists/{list_id}")).await?;
     ensure_task_list(&list)?;
+    args.assign = normalize_assign_arg(api, Scope::List(list_id), args.assign.take()).await?;
     let val = build_item_add_payload(args)?;
     let item: ListItem = api.post(&format!("/lists/{list_id}/items"), &val).await?;
     if as_json {
@@ -9289,7 +10136,7 @@ fn build_item_add_payload(args: ItemAddArgs) -> Result<Value, String> {
         reminder_days_before,
         reminder_offsets,
         travel_time_minutes,
-        priority,
+        priority: priority.filter(|value| !value.is_empty()),
         tags: tag_vec,
         parent_item_id: parent,
         is_habit: None,
@@ -9345,14 +10192,17 @@ struct ItemUpdateArgs {
     health_threshold: Option<f64>,
     health_workout_type: Option<String>,
     clear_health_goal: bool,
+    parent: Option<i64>,
+    no_parent: bool,
 }
 
 async fn run_items_update(
     api: &ApiClient,
     as_json: bool,
-    args: ItemUpdateArgs,
+    mut args: ItemUpdateArgs,
 ) -> Result<(), String> {
     let id = args.id;
+    args.assign = normalize_assign_arg(api, Scope::Item(id), args.assign.take()).await?;
     let tags_provided = args.tags.is_some();
     let body = build_item_update_payload(args)?;
     let mut item: ListItem = api.put(&format!("/items/{id}"), &body).await?;
@@ -9392,9 +10242,16 @@ fn build_item_update_payload(
         health_threshold,
         health_workout_type,
         clear_health_goal,
+        parent,
+        no_parent,
         ..
     } = args;
     let mut body = serde_json::Map::new();
+    if no_parent {
+        body.insert("parent_item_id".into(), Value::Null);
+    } else if let Some(parent_id) = parent {
+        body.insert("parent_item_id".into(), Value::from(parent_id));
+    }
     let reminder = effective_reminder_value(
         reminder,
         reminder_details_provided(&reminder_time, reminder_days_before, &reminder_offsets),
@@ -9744,7 +10601,12 @@ async fn run_folders(cmd: FolderCmd, as_json: bool) -> Result<(), String> {
         }
         FolderCmd::Delete { id } => {
             let _: OkResponse = api.delete(&format!("/folders/{id}")).await?;
-            println!("{} {}", "✓".green(), tr("cli-folder-deleted"));
+            print_action_result(
+                as_json,
+                "folder_deleted",
+                json!({"folder_id": id}),
+                tr("cli-folder-deleted"),
+            );
         }
     }
     Ok(())
@@ -9770,16 +10632,22 @@ async fn run_members(cmd: MemberCmd, as_json: bool) -> Result<(), String> {
                     &json!({"email": email, "role": role}),
                 )
                 .await?;
-            println!(
-                "{} {}",
-                "✓".green(),
-                tr_args("cli-member-invited", &[("email", email)])
+            print_action_result(
+                as_json,
+                "member_invited",
+                json!({"list_id": list_id, "email": email, "role": role}),
+                tr_args("cli-member-invited", &[("email", email.clone())]),
             );
         }
         MemberCmd::Remove { list_id, user_id } => {
             api.delete_ok(&format!("/lists/{list_id}/members/{user_id}"))
                 .await?;
-            println!("{} {}", "✓".green(), tr("cli-member-removed"));
+            print_action_result(
+                as_json,
+                "member_removed",
+                json!({"list_id": list_id, "user_id": user_id}),
+                tr("cli-member-removed"),
+            );
         }
         MemberCmd::Role {
             list_id,
@@ -9792,7 +10660,12 @@ async fn run_members(cmd: MemberCmd, as_json: bool) -> Result<(), String> {
                     &json!({"role": role}),
                 )
                 .await?;
-            println!("{} {}", "✓".green(), tr("cli-member-role-updated"));
+            print_action_result(
+                as_json,
+                "member_role_updated",
+                json!({"list_id": list_id, "user_id": user_id, "role": role}),
+                tr("cli-member-role-updated"),
+            );
         }
         MemberCmd::InviteLink { list_id } => {
             let resp: Value = api
@@ -9817,13 +10690,23 @@ async fn run_members(cmd: MemberCmd, as_json: bool) -> Result<(), String> {
         }
         MemberCmd::Unshare { list_id } => {
             api.delete_ok(&format!("/lists/{list_id}/share")).await?;
-            println!("{} {}", "✓".green(), tr("cli-public-link-removed"));
+            print_action_result(
+                as_json,
+                "public_link_removed",
+                json!({"list_id": list_id}),
+                tr("cli-public-link-removed"),
+            );
         }
         MemberCmd::Leave { list_id } => {
             let _: Value = api
                 .post(&format!("/lists/{list_id}/leave"), &empty_json_object())
                 .await?;
-            println!("{} {}", "✓".green(), tr("cli-list-left"));
+            print_action_result(
+                as_json,
+                "list_left",
+                json!({"list_id": list_id}),
+                tr("cli-list-left"),
+            );
         }
     }
     Ok(())
@@ -9918,10 +10801,11 @@ async fn run_keys(cmd: KeyCmd, as_json: bool) -> Result<(), String> {
         }
         KeyCmd::Revoke { key_id } => {
             let _: Value = api.delete(&format!("/api-keys/{key_id}")).await?;
-            println!(
-                "{} {}",
-                "✓".green(),
-                tr_args("cli-api-key-revoked", &[("id", key_id.to_string())])
+            print_action_result(
+                as_json,
+                "api_key_revoked",
+                json!({"key_id": key_id}),
+                tr_args("cli-api-key-revoked", &[("id", key_id.to_string())]),
             );
         }
     }
@@ -10111,7 +10995,12 @@ async fn run_undo(list_id: i64) -> Result<(), String> {
     let _: Value = api
         .post(&format!("/lists/{list_id}/undo"), &empty_json_object())
         .await?;
-    println!("{} {}", "✓".green(), tr("cli-undo-done"));
+    print_action_result(
+        json_output_active(),
+        "undo",
+        json!({"list_id": list_id}),
+        tr("cli-undo-done"),
+    );
     Ok(())
 }
 
@@ -10120,7 +11009,12 @@ async fn run_redo(list_id: i64) -> Result<(), String> {
     let _: Value = api
         .post(&format!("/lists/{list_id}/redo"), &empty_json_object())
         .await?;
-    println!("{} {}", "✓".green(), tr("cli-redo-done"));
+    print_action_result(
+        json_output_active(),
+        "redo",
+        json!({"list_id": list_id}),
+        tr("cli-redo-done"),
+    );
     Ok(())
 }
 
@@ -10420,11 +11314,12 @@ async fn run_batch_json(file: &str, keep_going: bool) -> Result<(), String> {
             }
         };
 
-        let output = TokioCommand::new(&exe)
-            .arg("--json")
-            .args(&args)
-            .output()
-            .await;
+        let mut child = TokioCommand::new(&exe);
+        child.arg("--json");
+        if dry_run_active() {
+            child.arg("--dry-run");
+        }
+        let output = child.args(&args).output().await;
 
         match output {
             Ok(output) => {
@@ -10490,6 +11385,7 @@ async fn run_batch_json(file: &str, keep_going: bool) -> Result<(), String> {
     if failed == 0 {
         Ok(())
     } else {
+        crate::error_report::mark_reported();
         Err(first_error.unwrap_or_else(|| tr("cli-batch-failed")))
     }
 }
@@ -10765,7 +11661,7 @@ fn print_update_check_result(
 }
 
 fn ping_network_error(error: reqwest::Error) -> String {
-    tr_args("api-network-error", &[("error", error.to_string())])
+    crate::error_report::network_error(error.to_string())
 }
 
 async fn run_ping(as_json: bool) -> Result<(), String> {
@@ -10968,6 +11864,8 @@ mod health_goal_cli_tests {
             health_threshold: None,
             health_workout_type: None,
             clear_health_goal: true,
+            parent: None,
+            no_parent: false,
         })
         .expect("payload");
         assert_eq!(body.get("health_goal"), Some(&Value::Null));

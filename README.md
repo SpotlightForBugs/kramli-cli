@@ -130,6 +130,24 @@ The API key and the server URL are stored together in one OS keychain entry, so 
 - Keys stored by older versions are bound to `https://kramli.de` on first use. Log in again to use them with another server.
 - Redirects to a different origin are never followed.
 
+### Servers and CI without a keychain
+
+- Preferred: set `KRAMLI_API_KEY` (and `KRAMLI_URL` for a self-hosted server). Nothing is written to disk.
+- When `kramli login` finds no usable OS keychain (for example a headless container), it stores the key and its server URL in `credentials.json` next to `config.json` with owner-only permissions (`0600`) and prints the path. With stdin piped, `kramli login` reads the key from the first line (`printf '%s\n' "$KEY" | kramli login --url <URL>`). Reads use the keychain first and the file second; `kramli logout` removes both. The URL binding applies to the file the same way.
+
+## Dry runs and JSON output
+
+- `--dry-run` previews every mutating command, including commands inside `batch` files and handoff side effects, and sends no write request. Read-only lookups that a preview needs (for example resolving `--assign @name`) may still run. `mcp` and interactive mode (`-i`) reject `--dry-run`.
+- `--json` makes every command write JSON to stdout, including action results (`{"ok": true, ...}`) and failures. Errors look like `{"error": {"message": "...", "status": 403, "code": "...", "retry_after_seconds": 30}}`; `status`, `code` and `retry_after_seconds` appear only when the server or network layer provided them. Argument errors use exit code 2 and the same shape.
+
+## Item filters and references
+
+- `items list` accepts `--tag`, `--untagged`, `--parent <ITEM_ID>`, `--top-level`, `--assignee <ID|@handle|email|name>` and `--priority <high|medium|low|none>` next to `--open`, `--state` and `--contains`. The MCP `list_items` tool takes the same filters.
+- `--assign` and the MCP `assigned_to` argument accept user IDs, `@handles`, emails and display names. Names are matched against the list members; unknown or ambiguous names fail instead of being skipped.
+- `items update <ID> --parent <ITEM_ID>` moves an item under another item; `--no-parent` moves it back to the top level.
+- `--priority` accepts `high`, `medium` and `low`; `items update` also accepts `none` to clear it. Other values are rejected before any request.
+- The MCP server also exposes `list_item_comments`, `add_item_comment`, `invite_member`, `list_item_attachments` and `get_item_attachment` (images up to 4 MiB are returned as image content; attachments marked sensitive need `include_sensitive`).
+
 ## Localization
 
 - Default/fallback language is English (`en`).

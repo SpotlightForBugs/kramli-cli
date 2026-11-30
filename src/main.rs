@@ -4,6 +4,7 @@ mod api;
 mod attachments;
 mod cli;
 mod config;
+mod error_report;
 mod i18n;
 mod internal_links;
 mod mcp;
@@ -28,7 +29,35 @@ use std::process::ExitCode;
 
 #[cfg(not(test))]
 fn main() -> ExitCode {
-    run_with_cli(Cli::parse())
+    match Cli::try_parse() {
+        Ok(cli) => run_with_cli(cli),
+        Err(error) => exit_with_parse_error(error, std::env::args_os()),
+    }
+}
+
+#[cfg(not(test))]
+fn exit_with_parse_error(
+    error: clap::Error,
+    args: impl Iterator<Item = std::ffi::OsString>,
+) -> ExitCode {
+    use clap::error::ErrorKind;
+
+    let wants_json = args.into_iter().any(|arg| arg == "--json");
+    if wants_json
+        && !matches!(
+            error.kind(),
+            ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+        )
+    {
+        let message = error.render().to_string();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&error_report::json_usage_error(message.trim()))
+                .unwrap_or_default()
+        );
+        return ExitCode::from(2);
+    }
+    error.exit()
 }
 
 #[cfg(test)]
@@ -36,12 +65,16 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn io_error_text(error: std::io::Error) -> String {
+    error.to_string()
+}
+
 fn run_with_cli(cli: Cli) -> ExitCode {
     run_with_cli_hooks(cli, ensure_first_run_preferences, || {
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
-            .map_err(|error| error.to_string())
+            .map_err(io_error_text)
     })
 }
 
@@ -67,11 +100,19 @@ where
         }
     };
 
+    let as_json = cli.json;
+    error_report::clear();
     if let Err(e) = runtime.block_on(cli::run(cli)) {
         if guard.is_some() && telemetry::should_capture_command_error(&e) {
             telemetry::capture_command_error(&e);
         }
-        eprintln!("\x1b[31m{}\x1b[0m {e}", tr("main-error-prefix"));
+        if as_json {
+            if !error_report::take_reported() {
+                println!("{:#}", error_report::json_error(&e));
+            }
+        } else {
+            eprintln!("\x1b[31m{}\x1b[0m {e}", tr("main-error-prefix"));
+        }
         return ExitCode::FAILURE;
     }
 
@@ -166,7 +207,7 @@ where
 }
 
 fn should_prompt_first_run_preferences(cli: &Cli) -> bool {
-    if cli.json {
+    if cli.json || cli.dry_run {
         return false;
     }
     if cli.interactive {
@@ -233,7 +274,7 @@ mod tests {
                     tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
-                        .map_err(|error| error.to_string())
+                        .map_err(io_error_text)
                 },
             );
             assert_eq!(runtime_success, ExitCode::SUCCESS);
@@ -256,6 +297,45 @@ mod tests {
                 ExitCode::FAILURE
             );
         });
+    }
+
+    #[kramli_test_macros::test]
+    fn io_error_text_renders_the_error_message() {
+        assert_eq!(
+            io_error_text(std::io::Error::other("no threads")),
+            "no threads"
+        );
+    }
+
+    #[kramli_test_macros::test]
+    fn run_with_cli_prints_json_errors_that_were_not_already_reported() {
+        crate::test_env::with_env_vars(&[("KRAMLI_URL", ""), ("KRAMLI_API_KEY", "")], || {
+            let mut cli = cli_for(Some(Commands::Lists {
+                action: ListCmd::Resolve {
+                    reference: " ".to_string(),
+                },
+            }));
+            cli.json = true;
+            assert_eq!(run_with_cli(cli), ExitCode::FAILURE);
+        });
+    }
+
+    #[kramli_test_macros::test]
+    fn run_with_cli_leaves_already_reported_json_errors_alone() {
+        let file = std::env::temp_dir().join(format!(
+            "kramli-main-reported-batch-{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&file, "\"unterminated\n").expect("batch file");
+        crate::test_env::with_env_vars(&[("KRAMLI_URL", ""), ("KRAMLI_API_KEY", "")], || {
+            let mut cli = cli_for(Some(Commands::Batch {
+                file: file.to_string_lossy().to_string(),
+                keep_going: false,
+            }));
+            cli.json = true;
+            assert_eq!(run_with_cli(cli), ExitCode::FAILURE);
+        });
+        let _ = std::fs::remove_file(file);
     }
 
     #[kramli_test_macros::test]

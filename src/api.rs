@@ -9,6 +9,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::config::Config;
+use crate::error_report::{self, ErrorInfo};
 use crate::i18n::{current_locale_code, tr_args};
 use crate::models::{fill_folder_names, Folder, ShoppingList};
 use crate::telemetry;
@@ -77,10 +78,27 @@ impl ApiClient {
         if !crate::test_env::env_access_allowed() {
             return Err("test environment belongs to another test".to_string());
         }
-        let credentials = config.credentials()?;
+        let credentials = config.credentials().inspect_err(|message| {
+            let code = if config.credential_problem().is_some() {
+                "credential_error"
+            } else {
+                "not_authenticated"
+            };
+            error_report::record(ErrorInfo {
+                code: code.to_string(),
+                rendered: message.clone(),
+                ..ErrorInfo::default()
+            });
+        })?;
         let api_key = credentials.api_key;
         let base_url = credentials.base_url.trim_end_matches('/').to_string();
-        Self::ensure_secure_base_url(&base_url)?;
+        Self::ensure_secure_base_url(&base_url).inspect_err(|message| {
+            error_report::record(ErrorInfo {
+                code: "insecure_url".to_string(),
+                rendered: message.clone(),
+                ..ErrorInfo::default()
+            });
+        })?;
         let client = Self::build_http_client(&base_url)?;
         Ok(Self {
             client,
@@ -268,10 +286,7 @@ impl ApiClient {
                         span.set_data_i64("api.rate_limit_wait_ms", metric_i64(wait_ms));
                         span.set_status(false);
                     }
-                    return Err(tr_args(
-                        "api-network-error",
-                        &[("error", Self::format_reqwest_error(&e))],
-                    ));
+                    return Err(Self::network_error(Self::format_reqwest_error(&e)));
                 }
             };
 
@@ -473,7 +488,7 @@ impl ApiClient {
         while let Some(chunk) = resp
             .chunk()
             .await
-            .map_err(|e| tr_args("api-network-error", &[("error", e.to_string())]))?
+            .map_err(|e| Self::network_error(e.to_string()))?
         {
             Self::append_limited_bytes(&mut out, &chunk, limit)?;
         }
@@ -576,6 +591,49 @@ impl ApiClient {
         }
     }
 
+    fn retry_after_seconds(headers: &HeaderMap) -> Option<u64> {
+        headers
+            .get(RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+    }
+
+    /// Build the localized API error text and record its structured form for
+    /// `--json` error output.
+    fn api_error(status: StatusCode, headers: &HeaderMap, body: &[u8]) -> String {
+        let server_message = Self::format_api_error_message(body);
+        let rendered = tr_args(
+            "api-error",
+            &[
+                ("status", status.as_u16().to_string()),
+                ("message", server_message.clone()),
+            ],
+        );
+        let code = serde_json::from_slice::<Value>(body)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|code| !code.is_empty() && code.len() <= 64)
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| error_report::code_for_status(status.as_u16()).to_string());
+        error_report::record(ErrorInfo {
+            code,
+            status: Some(status.as_u16()),
+            retry_after_seconds: Self::retry_after_seconds(headers),
+            server_message: Some(server_message),
+            rendered: rendered.clone(),
+        });
+        rendered
+    }
+
+    fn network_error(error: String) -> String {
+        error_report::network_error(error)
+    }
+
     async fn handle<T: DeserializeOwned>(
         resp: Response,
         span: Option<&telemetry::TraceSpan>,
@@ -596,17 +654,12 @@ impl ApiClient {
                 )
             })
         } else {
+            let headers = resp.headers().clone();
             let text = resp.text().await.unwrap_or_default();
             if let Some(span) = span {
                 span.set_data_i64("api.response_bytes", metric_i64(text.len()));
             }
-            Err(tr_args(
-                "api-error",
-                &[
-                    ("status", status.as_u16().to_string()),
-                    ("message", Self::format_api_error_message(text.as_bytes())),
-                ],
-            ))
+            Err(Self::api_error(status, &headers, text.as_bytes()))
         }
     }
 
@@ -942,17 +995,12 @@ impl ApiClient {
             span.finish();
             Ok(true)
         } else {
+            let headers = resp.headers().clone();
             let text = resp.text().await.unwrap_or_default();
             span.set_data_i64("api.response_bytes", metric_i64(text.len()));
             span.set_status(false);
             span.finish();
-            Err(tr_args(
-                "api-error",
-                &[
-                    ("status", status.as_u16().to_string()),
-                    ("message", Self::format_api_error_message(text.as_bytes())),
-                ],
-            ))
+            Err(Self::api_error(status, &headers, text.as_bytes()))
         }
     }
 
@@ -1009,19 +1057,14 @@ impl ApiClient {
             return result;
         }
 
+        let headers = resp.headers().clone();
         let bytes = Self::read_limited_bytes(resp, MAX_RESOURCE_BYTES)
             .await
             .unwrap_or_default();
         span.set_data_i64("api.response_bytes", metric_i64(bytes.len()));
         span.set_status(false);
         span.finish();
-        Err(tr_args(
-            "api-error",
-            &[
-                ("status", status.as_u16().to_string()),
-                ("message", Self::format_api_error_message(&bytes)),
-            ],
-        ))
+        Err(Self::api_error(status, &headers, &bytes))
     }
 }
 
@@ -1536,6 +1579,51 @@ mod tests {
         assert!(api.get::<Value>("/limited").await.is_err());
         let requests = server.await.expect("server finished");
         assert_eq!(requests.len(), 4);
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn api_errors_record_status_server_code_and_retry_after_for_json_output() {
+        let (api, server) = api_with_responses(vec![
+            TestResponse::status(404, br#"{"error":"Liste nicht gefunden"}"#.to_vec()),
+            TestResponse {
+                status: 503,
+                headers: vec![("Retry-After", "7")],
+                body: br#"{"error":"down","code":"maintenance"}"#.to_vec(),
+            },
+            TestResponse::status(409, br#"{"error":"conflict"}"#.to_vec()),
+        ])
+        .await;
+
+        crate::error_report::clear();
+        let message = api.get::<Value>("/lists/9").await.unwrap_err();
+        let json = crate::error_report::json_error(&message);
+        assert_eq!(json["ok"], Value::Bool(false));
+        assert_eq!(json["error"]["code"], "not_found");
+        assert_eq!(json["error"]["status"], 404);
+        assert_eq!(json["error"]["server_message"], "Liste nicht gefunden");
+        assert!(json["error"]["retry_after_seconds"].is_null());
+
+        let message = api.get::<Value>("/lists/9").await.unwrap_err();
+        let json = crate::error_report::json_error(&message);
+        assert_eq!(json["error"]["code"], "maintenance");
+        assert_eq!(json["error"]["status"], 503);
+        assert_eq!(json["error"]["retry_after_seconds"], 7);
+
+        let message = api.delete_ok("/items/1").await.unwrap_err();
+        let json = crate::error_report::json_error(&message);
+        assert_eq!(json["error"]["code"], "conflict");
+        assert_eq!(json["error"]["status"], 409);
+        server.await.expect("server finished");
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn api_network_errors_record_network_code_for_json_output() {
+        let api = test_client("http://127.0.0.1:1");
+        crate::error_report::clear();
+        let message = api.get::<Value>("/lists").await.unwrap_err();
+        let json = crate::error_report::json_error(&message);
+        assert_eq!(json["error"]["code"], "network_error");
+        assert!(json["error"]["status"].is_null());
     }
 
     #[kramli_test_macros::tokio_test]

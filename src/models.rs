@@ -93,6 +93,11 @@ pub(crate) struct ListItem {
     pub(crate) image_url: Option<String>,
     pub(crate) image_filename: Option<String>,
     pub(crate) attachments: Option<Vec<Attachment>>,
+    /// User who created the item.
+    #[serde(default)]
+    pub(crate) user_id: Option<i64>,
+    #[serde(default)]
+    pub(crate) last_edited_by: Option<i64>,
     #[serde(default)]
     pub(crate) is_habit: Option<bool>,
     #[serde(default)]
@@ -130,16 +135,16 @@ impl HealthGoal {
     }
 
     pub(crate) fn display_label(&self) -> String {
-        let threshold = self
-            .threshold
-            .map(|value| {
+        let threshold = self.threshold.map_or_else(
+            || "?".to_string(),
+            |value| {
                 if (value - value.round()).abs() < f64::EPSILON {
                     format!("{}", value as i64)
                 } else {
                     value.to_string()
                 }
-            })
-            .unwrap_or_else(|| "?".to_string());
+            },
+        );
         match self
             .workout_type
             .as_deref()
@@ -318,6 +323,59 @@ impl ListItem {
     }
 }
 
+/// Attribute filters shared by `items list` and the MCP `list_items` tool.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct ItemAttributeFilter {
+    pub(crate) tag: Option<String>,
+    pub(crate) untagged: bool,
+    pub(crate) parent: Option<i64>,
+    pub(crate) top_level: bool,
+    pub(crate) assignee: Option<i64>,
+    /// Lowercase priority; an empty string matches items without a priority.
+    pub(crate) priority: Option<String>,
+}
+
+impl ItemAttributeFilter {
+    pub(crate) fn matches(&self, item: &ListItem) -> bool {
+        let has_tag = |wanted: &str| {
+            item.tags
+                .iter()
+                .flatten()
+                .any(|tag| tag.trim().to_lowercase() == wanted)
+        };
+        if let Some(tag) = self.tag.as_deref() {
+            if !has_tag(&tag.trim().trim_start_matches('#').to_lowercase()) {
+                return false;
+            }
+        }
+        if self.untagged && item.tags.iter().flatten().any(|tag| !tag.trim().is_empty()) {
+            return false;
+        }
+        if self.parent.is_some() && item.parent_item_id != self.parent {
+            return false;
+        }
+        if self.top_level && item.parent_item_id.is_some() {
+            return false;
+        }
+        if let Some(assignee) = self.assignee {
+            if !item.assigned_to.iter().flatten().any(|id| *id == assignee) {
+                return false;
+            }
+        }
+        if let Some(priority) = self.priority.as_deref() {
+            let actual = item
+                .priority
+                .as_deref()
+                .map(|value| value.trim().to_lowercase())
+                .unwrap_or_default();
+            if actual != priority {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 /// File attachment metadata for a list item.
 pub(crate) struct Attachment {
@@ -471,6 +529,50 @@ pub(crate) struct Member {
     pub(crate) role: Option<String>,
     #[serde(rename = "type")]
     pub(crate) member_type: Option<String>,
+    #[serde(default)]
+    pub(crate) kramli_id: Option<String>,
+    #[serde(default)]
+    pub(crate) nickname: Option<String>,
+}
+
+impl Member {
+    fn matches_reference(&self, reference: &str) -> bool {
+        let wanted = reference.trim().trim_start_matches('@').to_lowercase();
+        if wanted.is_empty() {
+            return false;
+        }
+        [
+            self.kramli_id.as_deref(),
+            self.email.as_deref(),
+            self.display_name.as_deref(),
+            self.nickname.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|value| value.trim().to_lowercase() == wanted)
+    }
+
+    /// Resolve `reference` (handle, email, display name or nickname) to exactly
+    /// one member's user id.
+    pub(crate) fn resolve_user_id(members: &[Member], reference: &str) -> Result<i64, String> {
+        let mut matches = members
+            .iter()
+            .filter(|member| member.matches_reference(reference))
+            .filter_map(|member| member.user_id);
+        let first = matches.next();
+        let rest: std::collections::BTreeSet<i64> = matches.collect();
+        match first {
+            None => Err(crate::i18n::tr_args(
+                "cli-member-not-found",
+                &[("name", reference.trim().to_string())],
+            )),
+            Some(id) if rest.iter().any(|other| *other != id) => Err(crate::i18n::tr_args(
+                "cli-member-ambiguous",
+                &[("name", reference.trim().to_string())],
+            )),
+            Some(id) => Ok(id),
+        }
+    }
 }
 
 // ── Profile ──
@@ -673,9 +775,133 @@ impl SearchResponse {
 #[cfg(test)]
 mod tests {
     use super::{
-        fill_folder_names, parse_health_goal_parts, ApiKey, ApiKeyScopes, Folder, Profile,
-        SearchResponse, SearchResults, ShoppingList,
+        fill_folder_names, parse_health_goal_parts, ApiKey, ApiKeyScopes, Folder,
+        ItemAttributeFilter, ListItem, Member, Profile, SearchResponse, SearchResults,
+        ShoppingList,
     };
+
+    fn item(value: serde_json::Value) -> ListItem {
+        serde_json::from_value(value).expect("item fixture should deserialize")
+    }
+
+    fn member(value: serde_json::Value) -> Member {
+        serde_json::from_value(value).expect("member fixture should deserialize")
+    }
+
+    #[kramli_test_macros::test]
+    fn attribute_filter_matches_tags_parents_assignees_and_priority() {
+        let milk = item(serde_json::json!({
+            "id": 1, "text": "Milk", "tags": ["Dairy", "#cold"], "priority": "HIGH",
+            "assigned_to": [4, 5], "parent_item_id": null
+        }));
+        let child = item(serde_json::json!({
+            "id": 2, "text": "Oat milk", "tags": [], "assigned_to": [], "parent_item_id": 1
+        }));
+        let cases: Vec<(ItemAttributeFilter, bool, bool)> = vec![
+            (ItemAttributeFilter::default(), true, true),
+            (
+                ItemAttributeFilter {
+                    tag: Some("dairy".into()),
+                    ..Default::default()
+                },
+                true,
+                false,
+            ),
+            (
+                ItemAttributeFilter {
+                    tag: Some("#Dairy".into()),
+                    ..Default::default()
+                },
+                true,
+                false,
+            ),
+            (
+                ItemAttributeFilter {
+                    untagged: true,
+                    ..Default::default()
+                },
+                false,
+                true,
+            ),
+            (
+                ItemAttributeFilter {
+                    parent: Some(1),
+                    ..Default::default()
+                },
+                false,
+                true,
+            ),
+            (
+                ItemAttributeFilter {
+                    top_level: true,
+                    ..Default::default()
+                },
+                true,
+                false,
+            ),
+            (
+                ItemAttributeFilter {
+                    assignee: Some(5),
+                    ..Default::default()
+                },
+                true,
+                false,
+            ),
+            (
+                ItemAttributeFilter {
+                    priority: Some("high".into()),
+                    ..Default::default()
+                },
+                true,
+                false,
+            ),
+            (
+                ItemAttributeFilter {
+                    priority: Some(String::new()),
+                    ..Default::default()
+                },
+                false,
+                true,
+            ),
+        ];
+        for (index, (filter, expect_milk, expect_child)) in cases.iter().enumerate() {
+            assert_eq!(filter.matches(&milk), *expect_milk, "case {index} milk");
+            assert_eq!(filter.matches(&child), *expect_child, "case {index} child");
+        }
+    }
+
+    #[kramli_test_macros::test]
+    fn member_references_resolve_by_handle_email_name_and_nickname() {
+        let members = vec![
+            member(serde_json::json!({
+                "user_id": 3, "display_name": "Ada Lovelace", "email": "ada@example.test",
+                "kramli_id": "ada", "nickname": "Countess"
+            })),
+            member(serde_json::json!({
+                "user_id": 4, "display_name": "Bob", "email": "bob@example.test"
+            })),
+            member(serde_json::json!({
+                "user_id": 5, "display_name": "Bob", "email": "bob2@example.test"
+            })),
+            member(serde_json::json!({
+                "user_id": null, "email": "pending@example.test", "type": "invite"
+            })),
+        ];
+        assert_eq!(Member::resolve_user_id(&members, "@ada"), Ok(3));
+        assert_eq!(Member::resolve_user_id(&members, "ADA@example.test"), Ok(3));
+        assert_eq!(Member::resolve_user_id(&members, "ada lovelace"), Ok(3));
+        assert_eq!(Member::resolve_user_id(&members, "countess"), Ok(3));
+        assert_eq!(
+            Member::resolve_user_id(&members, "bob2@example.test"),
+            Ok(5)
+        );
+        let ambiguous = Member::resolve_user_id(&members, "Bob").expect_err("two Bobs");
+        assert!(ambiguous.contains("Bob"), "{ambiguous}");
+        let missing = Member::resolve_user_id(&members, "nobody").expect_err("unknown");
+        assert!(missing.contains("nobody"), "{missing}");
+        assert!(Member::resolve_user_id(&members, "pending@example.test").is_err());
+        assert!(Member::resolve_user_id(&members, "  ").is_err());
+    }
 
     fn folder(id: i64, name: &str, parent: Option<i64>) -> Folder {
         serde_json::from_value(serde_json::json!({
