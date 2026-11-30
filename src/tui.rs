@@ -4351,10 +4351,11 @@ impl App {
             .iter()
             .position(|column| !column.is_done)
             .unwrap_or(0);
+        let last_column = columns.len().saturating_sub(1);
         let done_column = columns
             .iter()
             .position(|column| column.is_done)
-            .unwrap_or(columns.len().saturating_sub(1));
+            .unwrap_or(last_column);
 
         let visible_indices = self.visible_item_indices();
         for idx in visible_indices {
