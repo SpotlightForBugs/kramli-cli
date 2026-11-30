@@ -120,6 +120,16 @@ Notes:
 
 Create an API key at [kramli.de/settings#api-keys](https://kramli.de/settings#api-keys) if you prefer `kramli login --api-key`.
 
+## Credential storage
+
+The API key and the server URL are stored together in one OS keychain entry, so the key is only ever sent to the server it was issued for. `config.json` holds no server URL and editing it cannot redirect the key.
+
+- `kramli login --url <URL>` binds the key to that URL. Log in again to switch servers.
+- `KRAMLI_URL` that differs from the bound URL is refused instead of sending the key there.
+- `KRAMLI_API_KEY` is paired with `KRAMLI_URL` (or `https://kramli.de` when unset).
+- Keys stored by older versions are bound to `https://kramli.de` on first use. Log in again to use them with another server.
+- Redirects to a different origin are never followed.
+
 ## Localization
 
 - Default/fallback language is English (`en`).

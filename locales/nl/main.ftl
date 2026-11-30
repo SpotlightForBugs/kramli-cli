@@ -17,6 +17,8 @@ config-keychain-error = Sleutelhangerfout: { $error }
 config-read-key-error = Kon API-sleutel niet uit de sleutelhanger lezen: { $error }
 config-store-key-error = Kon API-sleutel niet in de sleutelhanger opslaan: { $error }
 config-not-logged-in = Niet ingelogd. Voer `kramli login` uit of stel KRAMLI_API_KEY in.
+config-key-url-mismatch = De opgeslagen API-sleutel hoort bij { $bound }, maar { $requested } is opgevraagd. De sleutel wordt niet naar een andere server gestuurd. Voer `kramli login --url { $requested }` uit om een sleutel voor die server op te slaan.
+config-key-legacy-relogin = De opgeslagen API-sleutel is niet aan een server gekoppeld en kan niet met { $requested } worden gebruikt. Voer `kramli login --url { $requested }` uit om een sleutel voor die server op te slaan.
 
 cli-list-reference-empty = Lijstverwijzing is leeg.
 cli-list-reference-invalid = Kon lijstverwijzing niet oplossen. Gebruik een numerieke ID, een slug zoals '1eSwyM' of een URL zoals https://kramli.de/lists/l/1eSwyM.
@@ -160,7 +162,6 @@ label-role = Rol
 label-states = Statussen
 label-folder-id = Map-ID
 label-items = Items
-label-quantity = Hoeveelheid:
 label-due = Vervaldatum:
 label-due-lower = vervaldatum
 label-due-time = Tijd voor vervaldatum:

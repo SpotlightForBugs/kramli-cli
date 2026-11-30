@@ -721,12 +721,6 @@ fn item_status_parts(item: &ListItem) -> ItemStatusParts {
     ItemStatusParts { check, priority }
 }
 
-fn print_item_quantity(item: &ListItem) {
-    if let Some(quantity) = item.quantity.as_deref().filter(|value| !value.is_empty()) {
-        println!("  {}  {quantity}", tr("label-quantity").dimmed());
-    }
-}
-
 fn print_item_schedule(item: &ListItem) {
     for line in schedule_lines(item) {
         println!("  {}  {}", tr(line.label_key).dimmed(), line.value);
@@ -901,7 +895,6 @@ pub(crate) fn print_item_detail(item: &ListItem, comments: &[ItemComment]) {
         format!("(#{})", item.id).dimmed()
     );
 
-    print_item_quantity(item);
     print_item_schedule(item);
     print_item_progress(item);
     print_item_habit_and_health(item);
@@ -944,10 +937,6 @@ pub(crate) fn print_items(items: &[ListItem]) {
             Some("low") => " !".dimmed().to_string(),
             _ => String::default(),
         };
-        let qty = match &i.quantity {
-            Some(q) if !q.is_empty() => format!(" ({})", q.dimmed()),
-            _ => String::default(),
-        };
         let due = match &i.due_date {
             Some(d) => format!(
                 "  {}: {}",
@@ -979,7 +968,7 @@ pub(crate) fn print_items(items: &[ListItem]) {
         let first_prefix = format!("  {indent}");
         let next_prefix = format!("  {indent}  ");
         let content = format!(
-            "{check} {text}{pri}{qty}{sub}{progress}{due}{tags_str}  (#{id})",
+            "{check} {text}{pri}{sub}{progress}{due}{tags_str}  (#{id})",
             id = i.id,
         );
         print_wrapped_item_line(&first_prefix, &next_prefix, &content);
@@ -1290,7 +1279,6 @@ mod tests {
             list_id: Some(1),
             text: "Test".to_string(),
             is_done: Some(false),
-            quantity: None,
             notes: None,
             tldr: None,
             due_date: None,
@@ -1761,7 +1749,6 @@ mod tests {
         parent.child_count = Some(2);
         parent.done_child_count = Some(1);
         parent.priority = Some("medium".to_string());
-        parent.quantity = Some("2".to_string());
         parent.due_date = Some("2026-08-01".to_string());
         parent.tags = Some(vec!["tag".to_string()]);
         parent.progress = Some("Doing".to_string());
@@ -1838,7 +1825,6 @@ mod tests {
         let mut item = minimal_item();
         item.text = "Buy milk".to_string();
         item.is_done = Some(true);
-        item.quantity = Some("2 bottles".to_string());
         item.notes = Some("<p>Keep cold</p>".to_string());
         item.tldr = Some("Dairy".to_string());
         item.due_date = Some("2026-07-20".to_string());

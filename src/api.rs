@@ -3,13 +3,14 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT_LANGUAGE, RETRY_AFTER};
-use reqwest::{Certificate, Client, Response, StatusCode, Url};
+use reqwest::{redirect, Certificate, Client, Response, StatusCode, Url};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
 
 use crate::config::Config;
 use crate::i18n::{current_locale_code, tr_args};
+use crate::models::{fill_folder_names, Folder, ShoppingList};
 use crate::telemetry;
 
 /// Authenticated HTTP client for the Kramli API.
@@ -41,6 +42,7 @@ impl ResourceRequestKind {
 const DEFAULT_RATE_LIMIT_MS: u64 = 120;
 const MAX_429_RETRIES: u32 = 3;
 const MAX_TRANSIENT_RETRIES: u32 = 2;
+const MAX_SAME_ORIGIN_REDIRECTS: usize = 5;
 const MAX_RESOURCE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ERROR_MESSAGE_CHARS: usize = 500;
 const KRAMLI_RATE_LIMIT_MS_ENV: &str = "KRAMLI_RATE_LIMIT_MS";
@@ -75,10 +77,11 @@ impl ApiClient {
         if !crate::test_env::env_access_allowed() {
             return Err("test environment belongs to another test".to_string());
         }
-        let api_key = config.require_api_key()?;
-        let base_url = config.base_url().trim_end_matches('/').to_string();
+        let credentials = config.credentials()?;
+        let api_key = credentials.api_key;
+        let base_url = credentials.base_url.trim_end_matches('/').to_string();
         Self::ensure_secure_base_url(&base_url)?;
-        let client = Self::build_http_client()?;
+        let client = Self::build_http_client(&base_url)?;
         Ok(Self {
             client,
             base_url,
@@ -147,8 +150,30 @@ impl ApiClient {
         certs
     }
 
-    fn build_http_client() -> Result<Client, String> {
+    /// Follow redirects only within the API origin so the `X-API-Key` header, which reqwest does
+    /// not strip on cross-origin redirects, can never be forwarded to another host.
+    fn same_origin_redirect_policy(base_url: &str) -> redirect::Policy {
+        let origin = Url::parse(base_url).ok();
+        redirect::Policy::custom(move |attempt| {
+            let allowed = origin.as_ref().is_some_and(|origin| {
+                let target = attempt.url();
+                target.scheme() == origin.scheme()
+                    && target.host_str() == origin.host_str()
+                    && target.port_or_known_default() == origin.port_or_known_default()
+            });
+            if !allowed {
+                attempt.stop()
+            } else if attempt.previous().len() >= MAX_SAME_ORIGIN_REDIRECTS {
+                attempt.error("too many redirects")
+            } else {
+                attempt.follow()
+            }
+        })
+    }
+
+    fn build_http_client(base_url: &str) -> Result<Client, String> {
         let mut builder = Client::builder()
+            .redirect(Self::same_origin_redirect_policy(base_url))
             .http1_only()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(20));
@@ -579,6 +604,26 @@ impl ApiClient {
                 ],
             ))
         }
+    }
+
+    /// Fetch all lists and resolve folder names, which `/lists` does not include.
+    ///
+    /// A failing folder lookup is not fatal: lists then keep only their folder id.
+    pub(crate) async fn lists_with_folder_names(&self) -> Result<Vec<ShoppingList>, String> {
+        let mut lists: Vec<ShoppingList> = self.get("/lists").await?;
+        let needs_names = lists.iter().any(|list| {
+            list.folder_id.is_some()
+                && list
+                    .folder_name
+                    .as_deref()
+                    .is_none_or(|name| name.trim().is_empty())
+        });
+        if needs_names {
+            if let Ok(folders) = self.get::<Vec<Folder>>("/folders").await {
+                fill_folder_names(&mut lists, &folders);
+            }
+        }
+        Ok(lists)
     }
 
     /// Send an authenticated GET request and deserialize the JSON response.
@@ -1698,8 +1743,97 @@ GdzaWItrbfAg0TSf4sxw5mkc4g==\n\
 
     #[kramli_test_macros::test]
     fn build_http_client_succeeds_with_extra_ca() {
-        let client = ApiClient::build_http_client();
+        let client = ApiClient::build_http_client("https://kramli.de");
         assert!(client.is_ok());
+    }
+
+    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> String {
+        let mut buf = vec![0_u8; 8192];
+        let read = stream.read(&mut buf).await.expect("read request");
+        String::from_utf8_lossy(&buf[..read]).to_string()
+    }
+
+    fn redirecting_client(base_url: &str) -> ApiClient {
+        ApiClient {
+            client: ApiClient::build_http_client(base_url).expect("client should build"),
+            base_url: base_url.to_string(),
+            api_key: "kramli_secret".to_string(),
+            min_request_interval: Duration::from_millis(0),
+        }
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn cross_origin_redirects_are_not_followed_and_never_receive_the_key() {
+        let attacker = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind attacker");
+        let attacker_addr = attacker.local_addr().expect("attacker address");
+        let api = TcpListener::bind("127.0.0.1:0").await.expect("bind api");
+        let base_url = format!("http://{}", api.local_addr().expect("api address"));
+        let location = format!("http://{attacker_addr}/steal");
+        let api_task = tokio::spawn(async move {
+            let (mut stream, _) = api.accept().await.expect("api accept");
+            let request = read_http_request(&mut stream).await;
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            stream
+                .write_all(response.as_bytes())
+                .await
+                .expect("write redirect");
+            request
+        });
+
+        let client = redirecting_client(&base_url);
+        let result: Result<Value, String> = client.get("/profile").await;
+        let first_request = api_task.await.expect("api task");
+
+        assert!(result.is_err(), "a cross-origin redirect must not succeed");
+        assert!(first_request
+            .to_ascii_lowercase()
+            .contains("x-api-key: kramli_secret"));
+        let leaked = tokio::time::timeout(Duration::from_millis(400), attacker.accept()).await;
+        assert!(
+            leaked.is_err(),
+            "the redirect target must never receive a connection carrying the key"
+        );
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn same_origin_redirects_are_followed_with_the_key() {
+        let api = TcpListener::bind("127.0.0.1:0").await.expect("bind api");
+        let base_url = format!("http://{}", api.local_addr().expect("api address"));
+        let api_task = tokio::spawn(async move {
+            let (mut first, _) = api.accept().await.expect("first accept");
+            let _ = read_http_request(&mut first).await;
+            first
+                .write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: /api/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .expect("write redirect");
+            drop(first);
+            let (mut second, _) = api.accept().await.expect("second accept");
+            let request = read_http_request(&mut second).await;
+            let body = br#"{"ok":true}"#;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            second.write_all(header.as_bytes()).await.expect("header");
+            second.write_all(body).await.expect("body");
+            request
+        });
+
+        let client = redirecting_client(&base_url);
+        let got: Value = client.get("/start").await.expect("same-origin redirect");
+        let second_request = api_task.await.expect("api task");
+
+        assert!(got["ok"].as_bool().unwrap_or(false));
+        assert!(second_request.starts_with("GET /api/final"));
+        assert!(second_request
+            .to_ascii_lowercase()
+            .contains("x-api-key: kramli_secret"));
     }
 
     #[kramli_test_macros::tokio_test]

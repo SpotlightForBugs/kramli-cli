@@ -17,6 +17,8 @@ config-keychain-error = خطأ سلسلة المفاتيح: { $error }
 config-read-key-error = تعذر قراءة مفتاح API من سلسلة المفاتيح: { $error }
 config-store-key-error = تعذر تخزين مفتاح API في سلسلة المفاتيح: { $error }
 config-not-logged-in = لست مسجلا الدخول. شغل `kramli login` أو اضبط KRAMLI_API_KEY.
+config-key-url-mismatch = مفتاح API المحفوظ يخص { $bound }، لكن تم طلب { $requested }. لا يُرسَل المفتاح إلى خادم آخر. شغّل `kramli login --url { $requested }` لحفظ مفتاح لذلك الخادم.
+config-key-legacy-relogin = مفتاح API المحفوظ غير مرتبط بأي خادم ولا يمكن استخدامه مع { $requested }. شغّل `kramli login --url { $requested }` لحفظ مفتاح لذلك الخادم.
 
 cli-list-reference-empty = مرجع القائمة فارغ.
 cli-list-reference-invalid = تعذر حل مرجع القائمة. استخدم معرفا رقميا، أو رمزا مثل '1eSwyM'، أو رابطا مثل https://kramli.de/lists/l/1eSwyM.
@@ -160,7 +162,6 @@ label-role = الدور
 label-states = الحالات
 label-folder-id = معرّف المجلد
 label-items = العناصر
-label-quantity = الكمية:
 label-due = الاستحقاق:
 label-due-lower = مستحق
 label-due-time = وقت الاستحقاق:

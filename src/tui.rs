@@ -463,7 +463,6 @@ fn key_codes_match(expected: &KeyCode, actual: &KeyCode) -> bool {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum EditorField {
     Text,
-    Quantity,
     DueDate,
     DueTime,
     PlannedDate,
@@ -486,7 +485,6 @@ impl EditorField {
     fn label(self) -> String {
         match self {
             Self::Text => tr("label-text"),
-            Self::Quantity => tr("label-quantity"),
             Self::DueDate => tr("label-due"),
             Self::DueTime => tr("label-due-time"),
             Self::PlannedDate => tr("label-planned"),
@@ -528,7 +526,6 @@ struct EditorState {
     mode: EditorMode,
     item_id: Option<i64>,
     text: String,
-    quantity: String,
     due_date: String,
     due_time: String,
     planned_date: String,
@@ -760,9 +757,8 @@ struct ListPanelRow {
     label: String,
 }
 
-const ITEM_EDITOR_FIELDS: [EditorField; 18] = [
+const ITEM_EDITOR_FIELDS: [EditorField; 17] = [
     EditorField::Text,
-    EditorField::Quantity,
     EditorField::DueDate,
     EditorField::DueTime,
     EditorField::PlannedDate,
@@ -1439,7 +1435,7 @@ impl App {
         self.spawn_load(async move {
             let span = crate::telemetry::TraceSpan::child("tui.load", "lists");
             span.set_tag("operation", "lists");
-            let result = api.get::<Vec<ShoppingList>>("/lists").await;
+            let result = api.lists_with_folder_names().await;
             if let Ok(lists) = &result {
                 span.set_data_i64("result.count", lists.len() as i64);
             }
@@ -2549,7 +2545,6 @@ impl App {
             mode: EditorMode::Edit,
             item_id: Some(item.id),
             text: item.text.clone(),
-            quantity: item.quantity.clone().unwrap_or_default(),
             due_date: item.due_date.clone().unwrap_or_default(),
             due_time: item.due_time.clone().unwrap_or_default(),
             planned_date: item.planned_date.clone().unwrap_or_default(),
@@ -2623,7 +2618,6 @@ impl App {
             mode: EditorMode::Note,
             item_id: Some(list_id),
             text: plain.content,
-            quantity: String::default(),
             due_date: String::default(),
             due_time: String::default(),
             planned_date: String::default(),
@@ -2664,7 +2658,6 @@ impl App {
             mode: EditorMode::Create,
             item_id: None,
             text: String::default(),
-            quantity: String::default(),
             due_date,
             due_time: String::default(),
             planned_date: String::default(),
@@ -2698,7 +2691,6 @@ impl App {
             mode: EditorMode::Comment,
             item_id: Some(item_id),
             text: String::default(),
-            quantity: String::default(),
             due_date: String::default(),
             due_time: String::default(),
             planned_date: String::default(),
@@ -2725,7 +2717,6 @@ impl App {
             mode: EditorMode::Filter,
             item_id: None,
             text: self.item_filter.clone(),
-            quantity: String::default(),
             due_date: String::default(),
             due_time: String::default(),
             planned_date: String::default(),
@@ -2759,7 +2750,6 @@ impl App {
             mode: EditorMode::Attachment,
             item_id: Some(item_id),
             text: String::default(),
-            quantity: String::default(),
             due_date: String::default(),
             due_time: String::default(),
             planned_date: String::default(),
@@ -2880,10 +2870,6 @@ impl App {
 
         let mut body = Map::new();
         body.insert("text".to_string(), Value::String(text));
-        body.insert(
-            "quantity".to_string(),
-            Value::String(editor.quantity.trim().to_string()),
-        );
         body.insert("due_date".to_string(), Value::String(due_date));
         body.insert(
             "due_time".to_string(),
@@ -5543,7 +5529,6 @@ fn push_calendar_month_agenda_entries(
 fn active_editor_value_mut(editor: &mut EditorState) -> &mut String {
     match editor.active_field {
         EditorField::Text => &mut editor.text,
-        EditorField::Quantity => &mut editor.quantity,
         EditorField::DueDate => &mut editor.due_date,
         EditorField::DueTime => &mut editor.due_time,
         EditorField::PlannedDate => &mut editor.planned_date,
@@ -5566,7 +5551,6 @@ fn active_editor_value_mut(editor: &mut EditorState) -> &mut String {
 fn active_editor_value(editor: &EditorState) -> &String {
     match editor.active_field {
         EditorField::Text => &editor.text,
-        EditorField::Quantity => &editor.quantity,
         EditorField::DueDate => &editor.due_date,
         EditorField::DueTime => &editor.due_time,
         EditorField::PlannedDate => &editor.planned_date,
@@ -6665,15 +6649,6 @@ fn draw_item_detail(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         }
         lines.push(Line::from(format!(
             "{}: {}",
-            tr("label-quantity").trim_end_matches(':'),
-            item.quantity
-                .as_deref()
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .unwrap_or("-")
-        )));
-        lines.push(Line::from(format!(
-            "{}: {}",
             "!",
             item.priority
                 .as_deref()
@@ -7272,7 +7247,6 @@ fn render_editor_field(
 ) {
     let value = match field {
         EditorField::Text => &editor.text,
-        EditorField::Quantity => &editor.quantity,
         EditorField::DueDate => &editor.due_date,
         EditorField::DueTime => &editor.due_time,
         EditorField::PlannedDate => &editor.planned_date,
@@ -8010,16 +7984,6 @@ fn item_row_text(item: &ListItem) -> String {
     });
     out.push_str(&item.text);
 
-    if let Some(quantity) = item
-        .quantity
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        out.push_str(" x");
-        out.push_str(quantity);
-    }
-
     if has_image(item) {
         out.push_str(" [img]");
     }
@@ -8094,16 +8058,6 @@ fn kanban_card_text(item: &ListItem) -> String {
     });
     out.push_str(&item.text);
 
-    if let Some(quantity) = item
-        .quantity
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        out.push_str(" x");
-        out.push_str(quantity);
-    }
-
     if let Some(due) = item
         .due_date
         .as_deref()
@@ -8166,10 +8120,6 @@ fn reminder_offsets_display(offsets: &[i64]) -> String {
 
 fn item_matches_filter(item: &ListItem, query: &str) -> bool {
     item.text.to_ascii_lowercase().contains(query)
-        || item
-            .quantity
-            .as_deref()
-            .is_some_and(|value| value.to_ascii_lowercase().contains(query))
         || item.notes.as_deref().is_some_and(|value| {
             note_text_for_display(value)
                 .to_ascii_lowercase()
@@ -9071,7 +9021,6 @@ mod tests {
             list_id: Some(1),
             text: text.to_string(),
             is_done: Some(false),
-            quantity: None,
             notes: None,
             tldr: None,
             due_date: None,
@@ -10201,13 +10150,11 @@ mod tests {
         );
 
         let mut item = sample_item(1, "Buy milk");
-        item.quantity = Some("2 cartons".to_string());
         item.notes = Some("<p>Remember bread</p>".to_string());
         item.priority = Some("High".to_string());
         item.tags = Some(vec!["Dairy".to_string(), "Weekend".to_string()]);
 
         assert!(item_matches_filter(&item, "milk"));
-        assert!(item_matches_filter(&item, "cartons"));
         assert!(item_matches_filter(&item, "bread"));
         assert!(item_matches_filter(&item, "high"));
         assert!(item_matches_filter(&item, "weekend"));
@@ -10234,7 +10181,6 @@ mod tests {
         app.selected_list = 0;
 
         let mut item = sample_item(1, "Buy milk");
-        item.quantity = Some("2 cartons".to_string());
         item.due_date = Some("2026-01-02".to_string());
         item.due_time = Some("08:30".to_string());
         item.planned_date = Some("2026-01-01".to_string());
@@ -10402,7 +10348,6 @@ mod tests {
                 mode,
                 item_id: Some(1),
                 text: "Alpha".to_string(),
-                quantity: "2".to_string(),
                 due_date: "2026-07-15".to_string(),
                 due_time: "09:00".to_string(),
                 planned_date: "2026-07-14".to_string(),
@@ -10501,7 +10446,6 @@ mod tests {
             mode: EditorMode::Edit,
             item_id: Some(1),
             text: "Edited".to_string(),
-            quantity: "2".to_string(),
             due_date: "2026-08-01".to_string(),
             due_time: "08:00".to_string(),
             planned_date: "2026-07-31".to_string(),
@@ -10526,7 +10470,6 @@ mod tests {
             mode: EditorMode::Create,
             item_id: None,
             text: "Created".to_string(),
-            quantity: String::default(),
             due_date: String::default(),
             due_time: String::default(),
             planned_date: String::default(),
@@ -10816,7 +10759,6 @@ mod tests {
             mode: EditorMode::Create,
             item_id: None,
             text: String::default(),
-            quantity: String::default(),
             due_date: String::default(),
             due_time: String::default(),
             planned_date: String::default(),
@@ -11213,7 +11155,6 @@ mod tests {
                 mode: EditorMode::Edit,
                 item_id: Some(1),
                 text: "Text".to_string(),
-                quantity: "1".to_string(),
                 due_date: "2026-10-01".to_string(),
                 due_time: "08:00".to_string(),
                 planned_date: "2026-09-30".to_string(),
@@ -12336,7 +12277,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             app.editor.as_ref().unwrap().active_field,
-            EditorField::Quantity
+            EditorField::DueDate
         );
         app.handle_editor_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::empty()))
             .await
@@ -12347,7 +12288,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             app.editor.as_ref().unwrap().active_field,
-            EditorField::Quantity
+            EditorField::DueDate
         );
         app.handle_editor_key(KeyEvent::new(KeyCode::Left, KeyModifiers::empty()))
             .await
@@ -12373,7 +12314,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             app.editor.as_ref().unwrap().active_field,
-            EditorField::Quantity
+            EditorField::DueDate
         );
 
         app.open_filter_editor().unwrap();
@@ -12399,7 +12340,6 @@ mod tests {
             mode: EditorMode::Comment,
             item_id: None,
             text: String::default(),
-            quantity: String::default(),
             due_date: String::default(),
             due_time: String::default(),
             planned_date: String::default(),
@@ -12433,7 +12373,6 @@ mod tests {
             mode: EditorMode::Comment,
             item_id: Some(7),
             text: String::default(),
-            quantity: String::default(),
             due_date: String::default(),
             due_time: String::default(),
             planned_date: String::default(),
@@ -12476,7 +12415,6 @@ mod tests {
             mode: EditorMode::Filter,
             item_id: None,
             text: "beta".to_string(),
-            quantity: String::default(),
             due_date: String::default(),
             due_time: String::default(),
             planned_date: String::default(),
@@ -12503,7 +12441,6 @@ mod tests {
             mode: EditorMode::Comment,
             item_id: Some(7),
             text: "Posted".to_string(),
-            quantity: String::default(),
             due_date: String::default(),
             due_time: String::default(),
             planned_date: String::default(),
@@ -12550,17 +12487,14 @@ mod tests {
             .unwrap();
         assert_eq!(
             app.editor.as_ref().unwrap().active_field,
-            EditorField::Quantity
+            EditorField::DueDate
         );
 
         app.editor.as_mut().unwrap().active_field = EditorField::DueDate;
         app.handle_editor_key(KeyEvent::new(KeyCode::Up, KeyModifiers::empty()))
             .await
             .unwrap();
-        assert_eq!(
-            app.editor.as_ref().unwrap().active_field,
-            EditorField::Quantity
-        );
+        assert_eq!(app.editor.as_ref().unwrap().active_field, EditorField::Text);
 
         app.editor.as_mut().unwrap().active_field = EditorField::Progress;
         let progress_seed = app
@@ -13143,7 +13077,6 @@ mod tests {
             list_id: Some(1),
             text: "Replace batteries".to_string(),
             is_done: Some(false),
-            quantity: Some("2".to_string()),
             notes: Some("AA size".to_string()),
             tldr: None,
             due_date: None,
@@ -13903,7 +13836,6 @@ mod tests {
             mode: EditorMode::Edit,
             item_id: Some(1),
             text: "text".to_string(),
-            quantity: "quantity".to_string(),
             due_date: "due_date".to_string(),
             due_time: "due_time".to_string(),
             planned_date: "planned_date".to_string(),
@@ -13925,7 +13857,6 @@ mod tests {
 
         let cases = vec![
             (EditorField::Text, "text"),
-            (EditorField::Quantity, "quantity"),
             (EditorField::DueDate, "due_date"),
             (EditorField::DueTime, "due_time"),
             (EditorField::PlannedDate, "planned_date"),
@@ -13978,7 +13909,6 @@ mod tests {
             mode: EditorMode::Edit,
             item_id: Some(1),
             text: "Task".to_string(),
-            quantity: String::default(),
             due_date: String::default(),
             due_time: String::default(),
             planned_date: String::default(),
@@ -14670,16 +14600,14 @@ mod tests {
     }
 
     #[kramli_test_macros::test]
-    fn kanban_card_text_renders_quantity_due_and_comments() {
+    fn kanban_card_text_renders_due_and_comments() {
         let mut item = sample_item(1, "Milk");
-        item.quantity = Some("2".to_string());
         item.due_date = Some("2026-08-01".to_string());
         item.due_time = Some("09:00".to_string());
         item.comment_count = Some(3);
 
         let card = kanban_card_text(&item);
         assert!(card.contains("Milk"));
-        assert!(card.contains("x2"));
         assert!(card.contains("2026-08-01"));
         assert!(card.contains("09:00"));
         assert!(card.contains("c3"));
@@ -14695,7 +14623,6 @@ mod tests {
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 20)).unwrap();
         terminal.draw(|frame| draw_ui(frame, &mut app)).unwrap();
         let rendered = terminal_text(&terminal);
-        assert!(rendered.contains("x2"));
         assert!(rendered.contains("2026-08-01"));
         assert!(rendered.contains("c3"));
     }
@@ -15058,7 +14985,6 @@ mod tests {
             mode: EditorMode::Attachment,
             item_id: Some(1),
             text: "/does/not/exist.png".to_string(),
-            quantity: String::new(),
             due_date: String::new(),
             due_time: String::new(),
             planned_date: String::new(),
@@ -15279,7 +15205,6 @@ mod tests {
             mode: EditorMode::Note,
             item_id: Some(1),
             text: "Draft".to_string(),
-            quantity: String::new(),
             due_date: String::new(),
             due_time: String::new(),
             planned_date: String::new(),
@@ -15309,7 +15234,6 @@ mod tests {
             mode: EditorMode::Create,
             item_id: None,
             text: "Blocked".to_string(),
-            quantity: String::new(),
             due_date: String::new(),
             due_time: String::new(),
             planned_date: String::new(),
@@ -15345,7 +15269,6 @@ mod tests {
             mode: EditorMode::Note,
             item_id: Some(1),
             text: "Changed".to_string(),
-            quantity: String::new(),
             due_date: String::new(),
             due_time: String::new(),
             planned_date: String::new(),
@@ -16136,7 +16059,6 @@ mod tests {
             mode: EditorMode::Edit,
             item_id: Some(1),
             text: "Tagged".to_string(),
-            quantity: String::default(),
             due_date: String::default(),
             due_time: String::default(),
             planned_date: String::default(),
@@ -17739,14 +17661,12 @@ mod tests {
     fn item_row_text_and_kanban_card_text_render_done_state_and_metadata() {
         let mut item = sample_item(1, "Milk");
         item.is_done = Some(true);
-        item.quantity = Some("2".to_string());
         item.progress = Some("Open".to_string());
         item.due_date = Some("2026-08-01T00:00:00Z".to_string());
         item.due_time = Some("09:00".to_string());
 
         let row = item_row_text(&item);
         assert!(row.starts_with("[x] Milk"));
-        assert!(row.contains("x2"));
         assert!(row.contains("| Open"));
         assert!(row.contains("| 2026-08-01 09:00"));
 
@@ -18022,7 +17942,6 @@ mod tests {
                 mode: EditorMode::Attachment,
                 item_id: None,
                 text: "/tmp/example.png".to_string(),
-                quantity: String::new(),
                 due_date: String::new(),
                 due_time: String::new(),
                 planned_date: String::new(),
@@ -18122,7 +18041,6 @@ mod tests {
             mode: EditorMode::Edit,
             item_id: Some(1),
             text: "Task".to_string(),
-            quantity: String::new(),
             due_date: String::new(),
             due_time: String::new(),
             planned_date: String::new(),
@@ -18586,7 +18504,6 @@ mod tests {
             mode: EditorMode::Note,
             item_id: Some(1),
             text: "Plain note".to_string(),
-            quantity: String::new(),
             due_date: String::new(),
             due_time: String::new(),
             planned_date: String::new(),
@@ -18614,7 +18531,6 @@ mod tests {
             mode: EditorMode::Attachment,
             item_id: Some(1),
             text: "/tmp/example.png".to_string(),
-            quantity: String::new(),
             due_date: String::new(),
             due_time: String::new(),
             planned_date: String::new(),
@@ -18867,7 +18783,6 @@ mod tests {
                 mode: EditorMode::Create,
                 item_id: None,
                 text: "Draft".to_string(),
-                quantity: String::new(),
                 due_date: String::new(),
                 due_time: String::new(),
                 planned_date: String::new(),
@@ -18894,7 +18809,6 @@ mod tests {
                 mode: EditorMode::Edit,
                 item_id: None,
                 text: "Draft".to_string(),
-                quantity: String::new(),
                 due_date: String::new(),
                 due_time: String::new(),
                 planned_date: String::new(),
@@ -18928,7 +18842,6 @@ mod tests {
                 mode: EditorMode::Note,
                 item_id: None,
                 text: "Plain".to_string(),
-                quantity: String::new(),
                 due_date: String::new(),
                 due_time: String::new(),
                 planned_date: String::new(),
@@ -19463,7 +19376,6 @@ mod tests {
             mode: EditorMode::Edit,
             item_id: Some(1),
             text: String::new(),
-            quantity: String::new(),
             due_date: String::new(),
             due_time: String::new(),
             planned_date: String::new(),

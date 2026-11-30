@@ -17,6 +17,8 @@ config-keychain-error = 키체인 오류: { $error }
 config-read-key-error = 키체인에서 API 키를 읽을 수 없습니다: { $error }
 config-store-key-error = 키체인에 API 키를 저장할 수 없습니다: { $error }
 config-not-logged-in = 로그인되어 있지 않습니다. `kramli login`을 실행하거나 KRAMLI_API_KEY를 설정하세요.
+config-key-url-mismatch = 저장된 API 키는 { $bound } 용이지만 { $requested }이(가) 요청되었습니다. 키는 다른 서버로 전송되지 않습니다. 해당 서버용 키를 저장하려면 `kramli login --url { $requested }`을(를) 실행하세요.
+config-key-legacy-relogin = 저장된 API 키는 서버에 연결되어 있지 않아 { $requested }에서 사용할 수 없습니다. 해당 서버용 키를 저장하려면 `kramli login --url { $requested }`을(를) 실행하세요.
 
 cli-list-reference-empty = 목록 참조가 비어 있습니다.
 cli-list-reference-invalid = 목록 참조를 확인할 수 없습니다. 숫자 ID, '1eSwyM' 같은 슬러그 또는 https://kramli.de/lists/l/1eSwyM 같은 URL을 사용하세요.
@@ -160,7 +162,6 @@ label-role = 역할
 label-states = 상태
 label-folder-id = 폴더 ID
 label-items = 항목
-label-quantity = 수량:
 label-due = 기한:
 label-due-lower = 기한
 label-due-time = 마감 시간:

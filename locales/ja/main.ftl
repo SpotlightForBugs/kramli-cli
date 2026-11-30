@@ -17,6 +17,8 @@ config-keychain-error = キーチェーンエラー: { $error }
 config-read-key-error = キーチェーンから API キーを読み取れませんでした: { $error }
 config-store-key-error = キーチェーンに API キーを保存できませんでした: { $error }
 config-not-logged-in = ログインしていません。`kramli login` を実行するか、KRAMLI_API_KEY を設定してください。
+config-key-url-mismatch = 保存されている API キーは { $bound } 用ですが、{ $requested } が指定されました。キーは別のサーバーには送信されません。そのサーバー用のキーを保存するには `kramli login --url { $requested }` を実行してください。
+config-key-legacy-relogin = 保存されている API キーはサーバーに紐付いておらず、{ $requested } では使用できません。そのサーバー用のキーを保存するには `kramli login --url { $requested }` を実行してください。
 
 cli-list-reference-empty = リスト参照が空です。
 cli-list-reference-invalid = リスト参照を解決できませんでした。数値 ID、'1eSwyM' のようなスラッグ、または https://kramli.de/lists/l/1eSwyM のような URL を使用してください。
@@ -160,7 +162,6 @@ label-role = 役割
 label-states = 状態
 label-folder-id = フォルダー ID
 label-items = アイテム
-label-quantity = 数量:
 label-due = 期限:
 label-due-lower = 期限
 label-due-time = 期限時刻:

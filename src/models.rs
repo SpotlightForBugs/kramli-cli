@@ -64,7 +64,6 @@ pub(crate) struct ListItem {
     pub(crate) list_id: Option<i64>,
     pub(crate) text: String,
     pub(crate) is_done: Option<bool>,
-    pub(crate) quantity: Option<String>,
     pub(crate) notes: Option<String>,
     pub(crate) tldr: Option<String>,
     pub(crate) due_date: Option<String>,
@@ -354,8 +353,6 @@ pub(crate) struct ItemComment {
 pub(crate) struct CreateItem {
     pub(crate) text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) quantity: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) notes: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) due_date: Option<String>,
@@ -408,6 +405,47 @@ pub(crate) struct Folder {
     pub(crate) parent_folder_name: Option<String>,
     pub(crate) position: Option<i64>,
     pub(crate) created_at: Option<String>,
+}
+
+/// Fill `folder_name` on lists from the user's folder tree.
+///
+/// The lists endpoint only returns `folder_id`. Names come from the folders endpoint, which
+/// only contains folders the caller may see, so a folder the user cannot see stays unnamed.
+/// Nested folders become a `Parent/Child` path.
+pub(crate) fn fill_folder_names(lists: &mut [ShoppingList], folders: &[Folder]) {
+    const MAX_DEPTH: usize = 16;
+    let by_id: std::collections::HashMap<i64, &Folder> =
+        folders.iter().map(|f| (f.id, f)).collect();
+    let path_for = |folder_id: i64| -> Option<String> {
+        let mut parts: Vec<&str> = Vec::new();
+        let mut current = by_id.get(&folder_id).copied();
+        while let Some(folder) = current {
+            if parts.len() >= MAX_DEPTH {
+                break;
+            }
+            parts.push(folder.name.trim());
+            current = folder
+                .parent_folder_id
+                .and_then(|parent| by_id.get(&parent).copied());
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        parts.reverse();
+        Some(parts.join("/"))
+    };
+    for list in lists.iter_mut() {
+        let named = list
+            .folder_name
+            .as_deref()
+            .is_some_and(|name| !name.trim().is_empty());
+        if named {
+            continue;
+        }
+        if let Some(folder_id) = list.folder_id {
+            list.folder_name = path_for(folder_id);
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -634,7 +672,57 @@ impl SearchResponse {
 
 #[cfg(test)]
 mod tests {
-    use super::{ApiKey, ApiKeyScopes, Profile, SearchResponse, SearchResults};
+    use super::{
+        fill_folder_names, ApiKey, ApiKeyScopes, Folder, Profile, SearchResponse, SearchResults,
+        ShoppingList,
+    };
+
+    fn folder(id: i64, name: &str, parent: Option<i64>) -> Folder {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "name": name,
+            "parent_id": parent,
+        }))
+        .expect("folder fixture should deserialize")
+    }
+
+    fn list_in_folder(id: i64, folder_id: Option<i64>, folder_name: Option<&str>) -> ShoppingList {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "name": format!("List {id}"),
+            "folder_id": folder_id,
+            "folder_name": folder_name,
+        }))
+        .expect("list fixture should deserialize")
+    }
+
+    #[kramli_test_macros::test]
+    fn fill_folder_names_builds_nested_paths_and_skips_unknown_folders() {
+        let folders = vec![
+            folder(1, "Home", None),
+            folder(2, " Kitchen ", Some(1)),
+            folder(3, "Loop A", Some(4)),
+            folder(4, "Loop B", Some(3)),
+        ];
+        let mut lists = vec![
+            list_in_folder(10, Some(1), None),
+            list_in_folder(11, Some(2), None),
+            list_in_folder(12, Some(99), None),
+            list_in_folder(13, None, None),
+            list_in_folder(14, Some(1), Some("Server name")),
+            list_in_folder(15, Some(3), Some("  ")),
+        ];
+
+        fill_folder_names(&mut lists, &folders);
+
+        let names: Vec<Option<&str>> = lists.iter().map(|l| l.folder_name.as_deref()).collect();
+        assert_eq!(names[0], Some("Home"));
+        assert_eq!(names[1], Some("Home/Kitchen"));
+        assert_eq!(names[2], None);
+        assert_eq!(names[3], None);
+        assert_eq!(names[4], Some("Server name"));
+        assert!(names[5].is_some_and(|name| name.ends_with("Loop A")));
+    }
 
     fn expect_flat_hits(parsed: SearchResponse) -> Vec<super::SearchHit> {
         match parsed {

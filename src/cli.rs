@@ -394,6 +394,20 @@ mod tests {
     }
 
     #[kramli_test_macros::test]
+    fn items_add_and_update_reject_the_removed_quantity_flag() {
+        for args in [
+            vec!["kramli", "items", "add", "5", "Milk", "-q", "2"],
+            vec!["kramli", "items", "add", "5", "Milk", "--quantity", "2"],
+            vec!["kramli", "items", "update", "9", "--quantity", "2"],
+        ] {
+            let result = Cli::try_parse_from(&args);
+            assert!(result.is_err(), "{args:?} must be rejected");
+        }
+        Cli::try_parse_from(["kramli", "items", "add", "5", "Milk (2)"])
+            .expect("amounts belong in the item text");
+    }
+
+    #[kramli_test_macros::test]
     fn parses_lists_show_with_private_url_reference() {
         let slug = encode_list_slug(46);
         let cli = Cli::try_parse_from([
@@ -983,7 +997,6 @@ mod tests {
             list_id: Some(9),
             text: "Buy Milk".to_string(),
             is_done: Some(false),
-            quantity: None,
             notes: None,
             tldr: None,
             due_date: None,
@@ -1531,7 +1544,6 @@ mod tests {
             action: Box::new(ItemCmd::Update {
                 id: 77,
                 text: Some("Milch".to_string()),
-                quantity: None,
                 due: None,
                 due_time: None,
                 planned: None,
@@ -2005,7 +2017,6 @@ mod tests {
             ItemAddArgs {
                 list_id: 7,
                 text: "Created".to_string(),
-                quantity: Some("2".to_string()),
                 due: Some("2026-01-01".to_string()),
                 due_time: Some("09:00".to_string()),
                 planned: Some("2025-12-31".to_string()),
@@ -2036,7 +2047,6 @@ mod tests {
             ItemUpdateArgs {
                 id: 9,
                 text: Some("Updated".to_string()),
-                quantity: Some("3".to_string()),
                 due: Some("2026-01-02".to_string()),
                 due_time: Some("10:00".to_string()),
                 planned: Some("2026-01-01".to_string()),
@@ -2089,7 +2099,6 @@ mod tests {
             ItemUpdateArgs {
                 id: 10,
                 text: None,
-                quantity: None,
                 due: None,
                 due_time: None,
                 planned: None,
@@ -2167,7 +2176,6 @@ mod tests {
                 ItemAddArgs {
                     list_id: 7,
                     text: "Created Human".to_string(),
-                    quantity: None,
                     due: None,
                     due_time: None,
                     planned: None,
@@ -2198,7 +2206,6 @@ mod tests {
                 ItemUpdateArgs {
                     id: 11,
                     text: Some("Updated Without Tags".to_string()),
-                    quantity: None,
                     due: None,
                     due_time: None,
                     planned: None,
@@ -2250,7 +2257,6 @@ mod tests {
                 list_id: None,
                 text: "No list".to_string(),
                 is_done: None,
-                quantity: None,
                 notes: None,
                 tldr: None,
                 due_date: None,
@@ -2362,7 +2368,6 @@ mod tests {
             ItemAddArgs {
                 list_id: 7,
                 text: "Not a note item".to_string(),
-                quantity: None,
                 due: None,
                 due_time: None,
                 planned: None,
@@ -2440,7 +2445,6 @@ mod tests {
                     ItemCmd::Add {
                         list_id: 7,
                         text: "Created".to_string(),
-                        quantity: None,
                         due: None,
                         due_time: None,
                         planned: None,
@@ -2470,7 +2474,6 @@ mod tests {
                     ItemCmd::Update {
                         id: 9,
                         text: Some("Updated".to_string()),
-                        quantity: None,
                         due: None,
                         due_time: None,
                         planned: None,
@@ -4189,7 +4192,6 @@ mod tests {
             action: Box::new(ItemCmd::Add {
                 list_id: 7,
                 text: "Bread".to_string(),
-                quantity: Some("2".to_string()),
                 due: Some("2026-12-31".to_string()),
                 due_time: Some("09:00".to_string()),
                 planned: Some("2026-12-30".to_string()),
@@ -4320,7 +4322,6 @@ mod tests {
                         action: Box::new(ItemCmd::Add {
                             list_id: 7,
                             text: "Preview".to_string(),
-                            quantity: None,
                             due: None,
                             due_time: None,
                             planned: None,
@@ -5304,7 +5305,6 @@ mod tests {
         let update_item = dry_run_requests_for_item_cmd(&ItemCmd::Update {
             id: 42,
             text: Some("Renamed".to_string()),
-            quantity: None,
             due: None,
             due_time: None,
             planned: None,
@@ -6863,8 +6863,6 @@ pub(crate) enum ItemCmd {
         #[arg(value_parser = resolve_list_reference)]
         list_id: i64,
         text: String,
-        #[arg(short, long)]
-        quantity: Option<String>,
         /// Due date (ISO like 2026-12-31 or localized text such as "morgen")
         #[arg(short, long)]
         due: Option<String>,
@@ -6921,8 +6919,6 @@ pub(crate) enum ItemCmd {
         id: i64,
         #[arg(short, long)]
         text: Option<String>,
-        #[arg(short, long)]
-        quantity: Option<String>,
         /// Due date (ISO like 2026-12-31 or localized text such as "morgen")
         #[arg(short, long)]
         due: Option<String>,
@@ -7528,7 +7524,6 @@ fn dry_run_requests_for_item_cmd(cmd: &ItemCmd) -> Result<Option<Vec<DryRunReque
         ItemCmd::Add {
             list_id,
             text,
-            quantity,
             due,
             due_time,
             planned,
@@ -7553,7 +7548,6 @@ fn dry_run_requests_for_item_cmd(cmd: &ItemCmd) -> Result<Option<Vec<DryRunReque
             let body = build_item_add_payload(ItemAddArgs {
                 list_id: *list_id,
                 text: text.clone(),
-                quantity: quantity.clone(),
                 due: due.clone(),
                 due_time: due_time.clone(),
                 planned: planned.clone(),
@@ -7584,7 +7578,6 @@ fn dry_run_requests_for_item_cmd(cmd: &ItemCmd) -> Result<Option<Vec<DryRunReque
         ItemCmd::Update {
             id,
             text,
-            quantity,
             due,
             due_time,
             planned,
@@ -7609,7 +7602,6 @@ fn dry_run_requests_for_item_cmd(cmd: &ItemCmd) -> Result<Option<Vec<DryRunReque
             let body = build_item_update_payload(ItemUpdateArgs {
                 id: *id,
                 text: text.clone(),
-                quantity: quantity.clone(),
                 due: due.clone(),
                 due_time: due_time.clone(),
                 planned: planned.clone(),
@@ -8060,7 +8052,6 @@ where
     let mut cfg = Config::load();
     if let Some(ref u) = url {
         cfg.set_base_url(Some(u.clone()));
-        cfg.save()?;
     }
 
     println!(
@@ -8084,7 +8075,13 @@ where
     set_api_key(&cfg, &key)?;
     cfg.save()?;
 
-    let api = ApiClient::new(&cfg)?;
+    let api = match ApiClient::new(&cfg) {
+        Ok(api) => api,
+        Err(error) => {
+            delete_api_key(&cfg)?;
+            return Err(error);
+        }
+    };
     match api.get::<Profile>("/profile").await {
         Ok(p) => {
             apply_profile_locale_now(&p);
@@ -8126,6 +8123,9 @@ async fn run_status(as_json: bool) -> Result<(), String> {
             "logged_in": cfg.has_api_key(),
             "key_source": if cfg.api_key_from_env() { "env" } else { "keychain" },
         });
+        if let Some(problem) = cfg.credential_problem() {
+            out["credential_error"] = Value::String(problem);
+        }
         if cfg.has_api_key() {
             let api = ApiClient::new(&cfg)?;
             if let Ok(p) = api.get::<Profile>("/profile").await {
@@ -8164,6 +8164,8 @@ async fn run_status(as_json: bool) -> Result<(), String> {
             }
             Err(e) => println!("{} {e}", tr("cli-profile-unavailable").yellow()),
         }
+    } else if let Some(problem) = cfg.credential_problem() {
+        println!("{}        {}", tr("label-status"), problem.red());
     } else {
         println!(
             "{}        {}",
@@ -8673,7 +8675,6 @@ async fn run_items(cmd: ItemCmd, as_json: bool) -> Result<(), String> {
         ItemCmd::Add {
             list_id,
             text,
-            quantity,
             due,
             due_time,
             planned,
@@ -8701,7 +8702,6 @@ async fn run_items(cmd: ItemCmd, as_json: bool) -> Result<(), String> {
                 ItemAddArgs {
                     list_id,
                     text,
-                    quantity,
                     due,
                     due_time,
                     planned,
@@ -8729,7 +8729,6 @@ async fn run_items(cmd: ItemCmd, as_json: bool) -> Result<(), String> {
         ItemCmd::Update {
             id,
             text,
-            quantity,
             due,
             due_time,
             planned,
@@ -8757,7 +8756,6 @@ async fn run_items(cmd: ItemCmd, as_json: bool) -> Result<(), String> {
                 ItemUpdateArgs {
                     id,
                     text,
-                    quantity,
                     due,
                     due_time,
                     planned,
@@ -8987,7 +8985,6 @@ async fn run_items_show(api: &ApiClient, as_json: bool, id: i64) -> Result<(), S
 struct ItemAddArgs {
     list_id: i64,
     text: String,
-    quantity: Option<String>,
     due: Option<String>,
     due_time: Option<String>,
     planned: Option<String>,
@@ -9066,7 +9063,6 @@ fn apply_habit_and_health_fields(
 fn build_item_add_payload(args: ItemAddArgs) -> Result<Value, String> {
     let ItemAddArgs {
         text,
-        quantity,
         due,
         due_time,
         planned,
@@ -9096,7 +9092,6 @@ fn build_item_add_payload(args: ItemAddArgs) -> Result<Value, String> {
     );
     let body = CreateItem {
         text,
-        quantity,
         notes,
         due_date: due,
         due_time,
@@ -9143,7 +9138,6 @@ fn build_item_add_payload(args: ItemAddArgs) -> Result<Value, String> {
 struct ItemUpdateArgs {
     id: i64,
     text: Option<String>,
-    quantity: Option<String>,
     due: Option<String>,
     due_time: Option<String>,
     planned: Option<String>,
@@ -9191,7 +9185,6 @@ fn build_item_update_payload(
 ) -> Result<serde_json::Map<String, Value>, String> {
     let ItemUpdateArgs {
         text,
-        quantity,
         due,
         due_time,
         planned,
@@ -9220,7 +9213,6 @@ fn build_item_update_payload(
         reminder_details_provided(&reminder_time, reminder_days_before, &reminder_offsets),
     );
     insert_string(&mut body, "text", text);
-    insert_string(&mut body, "quantity", quantity);
     insert_string(&mut body, "due_date", due);
     insert_string(&mut body, "due_time", due_time);
     insert_string(&mut body, "planned_date", planned);
@@ -10725,7 +10717,6 @@ mod health_goal_cli_tests {
         let payload = build_item_add_payload(ItemAddArgs {
             list_id: 1,
             text: "10k Schritte".into(),
-            quantity: None,
             due: None,
             due_time: None,
             planned: None,
@@ -10761,7 +10752,6 @@ mod health_goal_cli_tests {
         let body = build_item_update_payload(ItemUpdateArgs {
             id: 9,
             text: None,
-            quantity: None,
             due: None,
             due_time: None,
             planned: None,
@@ -10792,7 +10782,6 @@ mod health_goal_cli_tests {
         let err = build_item_add_payload(ItemAddArgs {
             list_id: 1,
             text: "x".into(),
-            quantity: None,
             due: None,
             due_time: None,
             planned: None,
@@ -10823,7 +10812,6 @@ mod health_goal_cli_tests {
         let payload = build_item_add_payload(ItemAddArgs {
             list_id: 1,
             text: "Pilates".into(),
-            quantity: None,
             due: None,
             due_time: None,
             planned: None,
@@ -10856,7 +10844,6 @@ mod health_goal_cli_tests {
         let err = build_item_add_payload(ItemAddArgs {
             list_id: 1,
             text: "x".into(),
-            quantity: None,
             due: None,
             due_time: None,
             planned: None,

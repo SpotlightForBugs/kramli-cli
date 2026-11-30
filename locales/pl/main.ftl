@@ -17,6 +17,8 @@ config-keychain-error = Błąd pęku kluczy: { $error }
 config-read-key-error = Nie udało się odczytać klucza API z pęku kluczy: { $error }
 config-store-key-error = Nie udało się zapisać klucza API w pęku kluczy: { $error }
 config-not-logged-in = Nie jesteś zalogowany. Uruchom `kramli login` lub ustaw KRAMLI_API_KEY.
+config-key-url-mismatch = Zapisany klucz API należy do { $bound }, a zażądano { $requested }. Klucz nie jest wysyłany do innego serwera. Uruchom `kramli login --url { $requested }`, aby zapisać klucz dla tego serwera.
+config-key-legacy-relogin = Zapisany klucz API nie jest powiązany z żadnym serwerem i nie można go użyć z { $requested }. Uruchom `kramli login --url { $requested }`, aby zapisać klucz dla tego serwera.
 
 cli-list-reference-empty = Odwołanie do listy jest puste.
 cli-list-reference-invalid = Nie udało się rozpoznać odwołania do listy. Użyj numerycznego ID, skrótu typu '1eSwyM' albo URL-a jak https://kramli.de/lists/l/1eSwyM.
@@ -160,7 +162,6 @@ label-role = Rola
 label-states = Stany
 label-folder-id = ID folderu
 label-items = Elementy
-label-quantity = Ilość:
 label-due = Termin:
 label-due-lower = termin
 label-due-time = Godzina terminu:

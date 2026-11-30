@@ -216,7 +216,7 @@ fn mcp_tool_trace_name(name: &str) -> &'static str {
 }
 
 async fn list_lists(api: &ApiClient) -> Result<Value, String> {
-    let lists: Vec<ShoppingList> = api.get("/lists").await?;
+    let lists: Vec<ShoppingList> = api.lists_with_folder_names().await?;
     serde_json::to_value(lists).map_err(|e| e.to_string())
 }
 
@@ -336,7 +336,6 @@ async fn create_item(api: &ApiClient, args: &Map<String, Value>) -> Result<Value
     let text = required_string(args, "text")?;
     let mut body = Map::new();
     body.insert("text".to_string(), Value::String(text));
-    insert_optional_string(args, &mut body, "quantity", "quantity")?;
     insert_optional_string(args, &mut body, "notes", "notes")?;
     insert_optional_string(args, &mut body, "due_date", "due_date")?;
     insert_optional_string(args, &mut body, "due_time", "due_time")?;
@@ -361,7 +360,6 @@ async fn update_item(api: &ApiClient, args: &Map<String, Value>) -> Result<Value
     let id = required_i64(args, "id")?;
     let mut body = Map::new();
     insert_optional_string(args, &mut body, "text", "text")?;
-    insert_clearable_string(args, &mut body, "quantity", "quantity")?;
     insert_clearable_string(args, &mut body, "notes", "notes")?;
     insert_clearable_string(args, &mut body, "due_date", "due_date")?;
     insert_clearable_string(args, &mut body, "due_time", "due_time")?;
@@ -1081,7 +1079,6 @@ fn tools() -> Vec<Value> {
                 "properties": {
                     "list_id": {"type": "integer"},
                     "text": {"type": "string"},
-                    "quantity": {"type": "string"},
                     "notes": {"type": "string"},
                     "due_date": {"type": "string", "description": "Due date (YYYY-MM-DD or localized text)."},
                     "due_time": {"type": "string", "description": "Due time (HH:MM)."},
@@ -1124,7 +1121,6 @@ fn tools() -> Vec<Value> {
                 "properties": {
                     "id": {"type": "integer"},
                     "text": {"type": "string"},
-                    "quantity": {"type": "string", "description": "Quantity. Send an empty string to clear it."},
                     "notes": {"type": "string", "description": "Notes. Send an empty string to clear them."},
                     "due_date": {"type": "string", "description": "Due date (YYYY-MM-DD or localized text). Send an empty string to clear it."},
                     "due_time": {"type": "string", "description": "Due time (HH:MM). Send an empty string to clear it."},
@@ -1270,6 +1266,23 @@ fn tools() -> Vec<Value> {
 
 #[cfg(test)]
 mod tests {
+    #[kramli_test_macros::test]
+    fn item_tool_schemas_do_not_offer_quantity() {
+        for tool in tools() {
+            let name = tool["name"].as_str().unwrap_or_default();
+            if name == "create_item" || name == "update_item" {
+                let properties = tool["inputSchema"]["properties"]
+                    .as_object()
+                    .expect("schema properties");
+                assert!(
+                    !properties.contains_key("quantity"),
+                    "{name} exposes quantity"
+                );
+                assert!(properties.contains_key("text"));
+            }
+        }
+    }
+
     use super::{
         content_length, create_item, create_list, delete_item, error_response, handle_message,
         handle_tool_call, insert_clearable_string, insert_habit_health_fields,
@@ -2287,7 +2300,8 @@ mod tests {
         assert!(requests[3].contains("\"reminder\":true"));
         assert!(requests[4].contains("\"assigned_to\":[1,2]"));
         assert!(requests[4].contains("\"reminder\":false"));
-        assert!(requests[4].contains("\"quantity\":\"\""));
+        assert!(!requests[3].contains("quantity"));
+        assert!(!requests[4].contains("quantity"));
         assert!(requests[4].contains("\"notes\":\"\""));
         assert!(requests[4].contains("\"due_date\":\"\""));
         assert!(requests[4].contains("\"reminder_time\":\"\""));
