@@ -6469,7 +6469,7 @@ fn insert_editor_health_fields(
     if let Some(goal) = health_goal {
         body.insert(
             "health_goal".to_string(),
-            serde_json::to_value(goal).map_err(|e| e.to_string())?,
+            serde_json::to_value(goal).map_err(stringify_error)?,
         );
     } else if editor.mode == EditorMode::Edit {
         body.insert("health_goal".to_string(), Value::Null);
@@ -20487,6 +20487,42 @@ mod tests {
         app.calendar_selected_date = None;
         app.block_task_mutations = true;
         assert!(app.move_selected_item_calendar_hours(2).await.unwrap());
+    }
+
+    #[kramli_test_macros::test]
+    fn editor_body_sets_daily_habit_repeat_only_for_enabled_habits() {
+        let mut editor = blank_editor(EditorField::Habit);
+        editor.habit = "yes".to_string();
+        let mut body = Map::new();
+        insert_editor_habit_fields(&editor, &mut body);
+        assert_eq!(body["is_habit"], Value::Bool(true));
+        assert_eq!(body["repeat_type"], "interval");
+        assert_eq!(body["repeat_interval_value"], 1);
+        assert_eq!(body["repeat_interval_unit"], "day");
+
+        editor.habit = "no".to_string();
+        let mut body = Map::new();
+        insert_editor_habit_fields(&editor, &mut body);
+        assert_eq!(body["is_habit"], Value::Bool(false));
+        assert!(!body.contains_key("repeat_type"));
+    }
+
+    #[kramli_test_macros::test]
+    fn editor_body_health_goal_requires_a_numeric_threshold() {
+        let mut editor = blank_editor(EditorField::HealthMetric);
+        editor.health_metric = "steps".to_string();
+        editor.health_threshold = "lots".to_string();
+        let mut body = Map::new();
+        assert!(insert_editor_health_fields(&editor, &mut body).is_err());
+
+        editor.health_threshold = "8000".to_string();
+        editor.health_metric = "not-a-metric".to_string();
+        assert!(insert_editor_health_fields(&editor, &mut body).is_err());
+
+        editor.health_metric = "steps".to_string();
+        insert_editor_health_fields(&editor, &mut body).expect("valid goal");
+        assert_eq!(body["health_goal"]["metric"], "steps");
+        assert_eq!(body["health_goal"]["threshold"], 8000.0);
     }
 
     #[kramli_test_macros::test]

@@ -104,10 +104,7 @@ where
         }
         if as_json {
             if !error_report::take_reported() {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&error_report::json_error(&e)).unwrap_or_default()
-                );
+                println!("{:#}", error_report::json_error(&e));
             }
         } else {
             eprintln!("\x1b[31m{}\x1b[0m {e}", tr("main-error-prefix"));
@@ -296,6 +293,37 @@ mod tests {
                 ExitCode::FAILURE
             );
         });
+    }
+
+    #[kramli_test_macros::test]
+    fn run_with_cli_prints_json_errors_that_were_not_already_reported() {
+        crate::test_env::with_env_vars(&[("KRAMLI_URL", ""), ("KRAMLI_API_KEY", "")], || {
+            let mut cli = cli_for(Some(Commands::Lists {
+                action: ListCmd::Resolve {
+                    reference: " ".to_string(),
+                },
+            }));
+            cli.json = true;
+            assert_eq!(run_with_cli(cli), ExitCode::FAILURE);
+        });
+    }
+
+    #[kramli_test_macros::test]
+    fn run_with_cli_leaves_already_reported_json_errors_alone() {
+        let file = std::env::temp_dir().join(format!(
+            "kramli-main-reported-batch-{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&file, "\"unterminated\n").expect("batch file");
+        crate::test_env::with_env_vars(&[("KRAMLI_URL", ""), ("KRAMLI_API_KEY", "")], || {
+            let mut cli = cli_for(Some(Commands::Batch {
+                file: file.to_string_lossy().to_string(),
+                keep_going: false,
+            }));
+            cli.json = true;
+            assert_eq!(run_with_cli(cli), ExitCode::FAILURE);
+        });
+        let _ = std::fs::remove_file(file);
     }
 
     #[kramli_test_macros::test]

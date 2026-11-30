@@ -515,16 +515,9 @@ async fn insert_update_item_relations(
             Value::Array(ids.into_iter().map(Value::from).collect()),
         );
     }
-    match args.get("parent_item_id") {
-        None => {}
-        Some(Value::Null) => {
-            body.insert("parent_item_id".to_string(), Value::Null);
-        }
-        Some(_) => {
-            if let Some(parent_item_id) = optional_i64(args, "parent_item_id")? {
-                body.insert("parent_item_id".to_string(), Value::from(parent_item_id));
-            }
-        }
+    if args.contains_key("parent_item_id") {
+        let parent = optional_i64(args, "parent_item_id")?.map_or(Value::Null, Value::from);
+        body.insert("parent_item_id".to_string(), parent);
     }
     Ok(())
 }
@@ -4077,5 +4070,195 @@ mod tests {
             .err()
             .expect("reader failure must surface");
         assert!(error.contains("read failed"), "{error}");
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn comment_invite_and_attachment_tools_run_through_the_tool_call_entrypoint() {
+        let attachment_item = json!({
+            "id": 20, "list_id": 7, "text": "Receipt",
+            "attachments": [
+                {"id": 2, "filename": "b.pdf", "mime_type": "application/pdf",
+                 "url": "/lists/uploads/b.pdf", "file_size": 4}
+            ]
+        })
+        .to_string();
+        let (api, requests) = api_with_responses(vec![
+            json!([{"id": 1, "text": "First comment"}]).to_string(),
+            json!({"id": 2, "text": "Second comment"}).to_string(),
+            json!({"ok": true}).to_string(),
+            attachment_item.clone(),
+            attachment_item,
+        ])
+        .await;
+        let base_url = api.base_url_for_tests().to_string();
+        let calls = [
+            ("list_item_comments", json!({"id": 20})),
+            (
+                "add_item_comment",
+                json!({"id": 20, "text": "Second comment"}),
+            ),
+            (
+                "invite_member",
+                json!({"list_id": 7, "email": "a@example.test", "role": "viewer"}),
+            ),
+            ("list_item_attachments", json!({"id": 20})),
+            ("get_item_attachment", json!({"id": 20, "attachment_id": 2})),
+        ];
+        let results = with_env_vars_async(
+            &[
+                ("KRAMLI_URL", base_url.as_str()),
+                ("KRAMLI_API_KEY", "kramli_test"),
+            ],
+            || async {
+                let mut results = Vec::new();
+                for (name, arguments) in calls {
+                    results.push(
+                        handle_tool_call(&json!({"name": name, "arguments": arguments}))
+                            .await
+                            .expect("tool call should return a result"),
+                    );
+                }
+                results
+            },
+        )
+        .await;
+        assert_eq!(results.len(), 5);
+        assert_eq!(results[4]["isError"].as_bool(), Some(false));
+        let requests = requests.await.expect("server should finish");
+        assert!(requests[0].starts_with("GET /api/items/20/comments "));
+        assert!(requests[1].starts_with("POST /api/items/20/comments "));
+        assert!(requests[2].starts_with("POST /api/lists/7/invite "));
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn get_item_attachment_tool_call_reports_errors_as_tool_text() {
+        let (api, requests) = api_with_responses(vec![json!({
+            "id": 20, "list_id": 7, "text": "Receipt", "attachments": []
+        })
+        .to_string()])
+        .await;
+        let base_url = api.base_url_for_tests().to_string();
+        let result = with_env_vars_async(
+            &[
+                ("KRAMLI_URL", base_url.as_str()),
+                ("KRAMLI_API_KEY", "kramli_test"),
+            ],
+            || async {
+                handle_tool_call(&json!({
+                    "name": "get_item_attachment",
+                    "arguments": {"id": 20, "attachment_id": 99}
+                }))
+                .await
+                .expect("attachment errors are returned as tool results")
+            },
+        )
+        .await;
+        assert_eq!(result["isError"].as_bool(), Some(true));
+        requests.await.expect("server should finish");
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn item_attribute_filter_parses_priority_and_rejects_bad_references() {
+        let api = ApiClient::for_tests("https://kramli.test");
+        let object = |value: Value| value.as_object().expect("object").clone();
+        let filter = super::item_attribute_filter(&api, 7, &object(json!({"priority": "HIGH"})))
+            .await
+            .expect("priority filter");
+        assert_eq!(filter.priority.as_deref(), Some("high"));
+        let error = super::item_attribute_filter(&api, 7, &object(json!({"priority": "urgent"})))
+            .await
+            .err()
+            .expect("unknown priority must fail");
+        assert!(error.contains("urgent"), "{error}");
+
+        assert!(super::user_refs(&object(json!({"assignee": true})), "assignee").is_err());
+        assert!(super::user_refs(&object(json!({"assignee": ["a", false]})), "assignee").is_err());
+        assert_eq!(
+            super::user_refs(&object(json!({"assignee": [4, " ada "]})), "assignee"),
+            Ok(Some(vec!["4".to_string(), "ada".to_string()]))
+        );
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn create_item_accepts_cleared_priority_assignees_and_parent() {
+        let object = |value: Value| value.as_object().expect("object").clone();
+        let (api, requests) = api_with_responses(vec![
+            json!({"id": 7, "name": "Tasks", "list_type": "tasks"}).to_string(),
+            json!([{"user_id": 4, "display_name": "Ada", "kramli_id": "ada"}]).to_string(),
+            json!({"id": 30, "text": "Child"}).to_string(),
+        ])
+        .await;
+        let created = super::create_item(
+            &api,
+            &object(json!({
+                "list_id": 7,
+                "text": "Child",
+                "priority": "none",
+                "assigned_to": "@ada",
+                "parent_item_id": 3
+            })),
+        )
+        .await
+        .expect("create should succeed");
+        assert_eq!(created["id"], 30);
+        let requests = requests.await.expect("server should finish");
+        let post = requests.last().expect("post request");
+        assert!(post.starts_with("POST /api/lists/7/items "), "{post}");
+        assert!(post.contains("\"parent_item_id\":3"), "{post}");
+        assert!(post.contains("\"assigned_to\":[4]"), "{post}");
+        assert!(!post.contains("priority"), "{post}");
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn update_item_body_sets_or_clears_the_parent_item() {
+        let api = ApiClient::for_tests("https://kramli.test");
+        let object = |value: Value| value.as_object().expect("object").clone();
+        let cleared =
+            super::build_update_item_body(&api, 5, &object(json!({"parent_item_id": null})))
+                .await
+                .expect("null parent clears");
+        assert_eq!(cleared.get("parent_item_id"), Some(&Value::Null));
+        let moved = super::build_update_item_body(&api, 5, &object(json!({"parent_item_id": 9})))
+            .await
+            .expect("numeric parent moves");
+        assert_eq!(moved.get("parent_item_id"), Some(&Value::from(9)));
+        assert!(
+            super::build_update_item_body(&api, 5, &object(json!({"parent_item_id": "nine"})))
+                .await
+                .is_err()
+        );
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn attachment_images_over_the_size_limit_are_not_inlined() {
+        let object = |value: Value| value.as_object().expect("object").clone();
+        let item = |size: usize| {
+            json!({
+                "id": 20, "list_id": 7, "text": "Photo",
+                "attachments": [
+                    {"id": 1, "filename": "a.png", "mime_type": "image/png",
+                     "url": "/lists/uploads/a.png", "file_size": size}
+                ]
+            })
+            .to_string()
+        };
+
+        let (api, requests) =
+            api_with_responses(vec![item(super::MCP_ATTACHMENT_IMAGE_LIMIT + 1)]).await;
+        let declared =
+            super::get_item_attachment(&api, &object(json!({"id": 20, "attachment_id": 1})))
+                .await
+                .expect("oversized declared size returns metadata only");
+        assert_eq!(declared["content"].as_array().map(Vec::len), Some(1));
+        requests.await.expect("server should finish");
+
+        let oversized_body = "x".repeat(super::MCP_ATTACHMENT_IMAGE_LIMIT + 1);
+        let (api, requests) = api_with_responses(vec![item(4), oversized_body]).await;
+        let actual =
+            super::get_item_attachment(&api, &object(json!({"id": 20, "attachment_id": 1})))
+                .await
+                .expect("oversized body returns metadata only");
+        assert_eq!(actual["content"].as_array().map(Vec::len), Some(1));
+        requests.await.expect("server should finish");
     }
 }

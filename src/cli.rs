@@ -7119,6 +7119,209 @@ mod tests {
     }
 
     #[kramli_test_macros::tokio_test]
+    async fn dispatchers_refuse_commands_that_belong_to_another_dispatcher() {
+        let keys = Commands::Keys {
+            action: KeyCmd::List,
+        };
+        assert!(run_session_command(keys, false).await.is_err());
+
+        let parsed = <Cli as clap::Parser>::try_parse_from(["kramli", "items", "list", "7"])
+            .expect("items list should parse");
+        assert!(matches!(parsed.command, Some(Commands::Items { .. })));
+        if let Some(Commands::Items { action }) = parsed.command {
+            let api = ApiClient::for_tests("http://127.0.0.1:9");
+            let error = run_items_mutate(&api, *action, false)
+                .await
+                .expect_err("query commands are not mutations");
+            assert!(error.contains("query command"), "{error}");
+        }
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn login_prints_json_or_text_profile_depending_on_output_mode() {
+        let profile = serde_json::to_string(&sample_profile(Some("en"))).unwrap();
+        let (base_url, requests) =
+            server_with_base_url(vec![profile.clone(), profile.clone(), profile]).await;
+        let dir = std::env::temp_dir().join(format!(
+            "kramli-cli-login-modes-{}-{}",
+            std::process::id(),
+            unix_timestamp_secs()
+        ));
+        std::fs::create_dir_all(&dir).expect("config dir");
+        let config_path = dir.join("config.json");
+        with_env_vars_async(
+            &[
+                ("KRAMLI_URL", base_url.as_str()),
+                (TEST_KRAMLI_API_KEY_ENV, "kramli_test"),
+                (
+                    "KRAMLI_CONFIG_PATH",
+                    config_path.to_str().expect("utf-8 path"),
+                ),
+            ],
+            || async {
+                JSON_OUTPUT_ACTIVE
+                    .scope(true, async {
+                        run_login_with(
+                            None,
+                            || Ok("kramli_test".to_string()),
+                            |_, _| Ok(()),
+                            noop_delete,
+                        )
+                        .await
+                        .expect("json login should succeed");
+                    })
+                    .await;
+                run_login_with(
+                    None,
+                    || Ok("kramli_test".to_string()),
+                    |_, _| Ok(()),
+                    noop_delete,
+                )
+                .await
+                .expect("text login should succeed");
+                std::fs::write(dir.join("credentials.json"), "{}").expect("credentials file");
+                run_login_with(
+                    None,
+                    || Ok("kramli_test".to_string()),
+                    |_, _| Ok(()),
+                    noop_delete,
+                )
+                .await
+                .expect("login with a credentials file should succeed");
+            },
+        )
+        .await;
+        requests.await.expect("server should finish");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn status_labels_a_key_stored_in_the_credentials_file() {
+        let profile = serde_json::to_string(&sample_profile(Some("en"))).unwrap();
+        let (base_url, requests) = server_with_base_url(vec![profile]).await;
+        let dir = std::env::temp_dir().join(format!(
+            "kramli-cli-status-file-key-{}-{}",
+            std::process::id(),
+            unix_timestamp_secs()
+        ));
+        std::fs::create_dir_all(&dir).expect("config dir");
+        let config_path = dir.join("config.json");
+        let stored = json!({"v": 1, "url": base_url, "key": "kramli_file"}).to_string();
+        std::fs::write(dir.join("credentials.json"), stored).expect("credentials file");
+        with_env_vars_async(
+            &[
+                ("KRAMLI_URL", base_url.as_str()),
+                (TEST_KRAMLI_API_KEY_ENV, ""),
+                (
+                    "KRAMLI_CONFIG_PATH",
+                    config_path.to_str().expect("utf-8 path"),
+                ),
+            ],
+            || async {
+                crate::config::set_test_keychain_api_key(Ok(None));
+                run_status(false)
+                    .await
+                    .expect("status should work with a file-stored key");
+                crate::config::reset_test_keychain_api_key();
+            },
+        )
+        .await;
+        requests.await.expect("server should finish");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn assignee_filters_and_assign_previews_resolve_member_names() {
+        let members =
+            json!([{"user_id": 4, "display_name": "Ada", "kramli_id": "ada"}]).to_string();
+        let (base_url, requests) = server_with_base_url(vec![members.clone(), members]).await;
+        let api = ApiClient::for_tests(&base_url);
+        let filter = ItemFilterArgs {
+            assignee: Some("@ada".to_string()),
+            ..ItemFilterArgs::default()
+        }
+        .into_filter(&api, 7)
+        .await
+        .expect("assignee should resolve");
+        assert_eq!(filter.assignee, Some(4));
+
+        let preview = with_env_vars_async(
+            &[
+                ("KRAMLI_URL", base_url.as_str()),
+                (TEST_KRAMLI_API_KEY_ENV, "kramli_test"),
+            ],
+            || async { preview_assign_arg(Scope::List(7), Some("@ada".to_string())).await },
+        )
+        .await;
+        assert_eq!(preview, Ok(Some("4".to_string())));
+        requests.await.expect("server should finish");
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn resolving_names_for_an_item_without_a_list_reports_item_not_found() {
+        let (base_url, requests) =
+            server_with_base_url(vec![json!({"id": 5, "text": "Orphan"}).to_string()]).await;
+        let api = ApiClient::for_tests(&base_url);
+        let error = resolve_user_refs(&api, Scope::Item(5), &["ada".to_string()])
+            .await
+            .expect_err("an item without a list cannot resolve names");
+        assert!(error.contains('5'), "{error}");
+        requests.await.expect("server should finish");
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn dry_run_batch_children_receive_the_dry_run_flag() {
+        let batch_file = temp_batch_file("dry-run-child-flag", "status\n");
+        let script = temp_batch_executable(
+            "dry-run-child-flag-script",
+            "#!/bin/sh\ncase \"$*\" in *--dry-run*) printf '{\"ok\":true}\\n';; *) printf 'missing flag\\n' >&2; exit 1;; esac\n",
+        );
+        with_env_vars_async(
+            &[(KRAMLI_BATCH_EXECUTABLE_ENV, script.as_str())],
+            || async {
+                DRY_RUN_ACTIVE
+                    .scope(true, async {
+                        run_batch_json(&batch_file, false)
+                            .await
+                            .expect("child must be launched with --dry-run");
+                    })
+                    .await;
+            },
+        )
+        .await;
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn api_client_reports_unusable_credentials_with_their_own_error_code() {
+        with_env_vars_async(
+            &[
+                (TEST_KRAMLI_API_KEY_ENV, ""),
+                ("KRAMLI_URL", "https://other.example"),
+            ],
+            || async {
+                crate::config::set_test_keychain_api_key(Ok(Some(
+                    r#"{"v":1,"url":"https://kramli.de","key":"kramli_bound"}"#.to_string(),
+                )));
+                let cfg = Config::load();
+                let message = ApiClient::new(&cfg)
+                    .err()
+                    .expect("mismatched server must be refused");
+                let error = crate::error_report::json_error(&message);
+                assert_eq!(error["error"]["code"], "credential_error");
+
+                crate::config::set_test_keychain_api_key(Ok(None));
+                let message = ApiClient::new(&cfg)
+                    .err()
+                    .expect("missing key must be refused");
+                let error = crate::error_report::json_error(&message);
+                assert_eq!(error["error"]["code"], "not_authenticated");
+                crate::config::reset_test_keychain_api_key();
+            },
+        )
+        .await;
+    }
+
+    #[kramli_test_macros::tokio_test]
     async fn run_status_reports_credential_problems_in_json_and_text() {
         tokio::time::timeout(Duration::from_secs(20), async {
             with_env_vars_async(&[(TEST_KRAMLI_API_KEY_ENV, "")], || async {
@@ -9486,7 +9689,7 @@ async fn run_items_query(
 async fn run_items_mutate(api: &ApiClient, cmd: ItemCmd, as_json: bool) -> Result<(), String> {
     match cmd {
         ItemCmd::List { .. } | ItemCmd::Show { .. } | ItemCmd::DoneList { .. } => {
-            unreachable!("query commands are handled by run_items_query")
+            return Err("query command routed to the item mutation dispatcher".to_string());
         }
         ItemCmd::Add {
             list_id,

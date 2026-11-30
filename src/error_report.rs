@@ -47,20 +47,22 @@ pub(crate) fn network_error(detail: String) -> String {
 
 static LAST_ERROR: Mutex<Option<ErrorInfo>> = Mutex::new(None);
 
+fn last_error() -> std::sync::MutexGuard<'static, Option<ErrorInfo>> {
+    LAST_ERROR
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 pub(crate) fn record(info: ErrorInfo) {
-    if let Ok(mut slot) = LAST_ERROR.lock() {
-        *slot = Some(info);
-    }
+    *last_error() = Some(info);
 }
 
 pub(crate) fn clear() {
-    if let Ok(mut slot) = LAST_ERROR.lock() {
-        *slot = None;
-    }
+    *last_error() = None;
 }
 
 fn take_matching(message: &str) -> Option<ErrorInfo> {
-    let info = LAST_ERROR.lock().ok()?.take()?;
+    let info = last_error().take()?;
     (!info.rendered.is_empty() && message.contains(&info.rendered)).then_some(info)
 }
 
@@ -126,6 +128,9 @@ mod tests {
         assert_eq!(code_for_status(422), "unprocessable");
         assert_eq!(code_for_status(429), "rate_limited");
         assert_eq!(code_for_status(502), "server_error");
+        assert_eq!(code_for_status(405), "method_not_allowed");
+        assert_eq!(code_for_status(413), "payload_too_large");
+        assert_eq!(code_for_status(415), "unsupported_media_type");
         assert_eq!(code_for_status(418), "api_error");
     }
 

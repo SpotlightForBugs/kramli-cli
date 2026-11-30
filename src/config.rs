@@ -107,6 +107,19 @@ fn keychain_error(error: keyring::Error) -> String {
     tr_args("config-keychain-error", &[("error", error.to_string())])
 }
 
+fn create_dir_error(error: std::io::Error) -> String {
+    tr_args("config-create-dir-error", &[("error", error.to_string())])
+}
+
+fn io_store_key_error(error: std::io::Error) -> String {
+    tr_args("config-store-key-error", &[("error", error.to_string())])
+}
+
+#[cfg(unix)]
+fn permissions_error(error: std::io::Error) -> String {
+    tr_args("config-permissions-error", &[("error", error.to_string())])
+}
+
 fn store_key_error(error: serde_json::Error) -> String {
     tr_args("config-store-key-error", &[("error", error.to_string())])
 }
@@ -170,8 +183,7 @@ impl Config {
 
     fn save_to_path(&self, path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| tr_args("config-create-dir-error", &[("error", e.to_string())]))?;
+            fs::create_dir_all(parent).map_err(create_dir_error)?;
         }
         let data = serde_json::to_string_pretty(&self.file).map_err(|e| e.to_string())?;
         fs::write(path, &data)
@@ -451,10 +463,9 @@ impl Config {
 
     fn write_credentials_file(payload: &str) -> Result<(), String> {
         let path = Self::credentials_file_path();
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| tr_args("config-create-dir-error", &[("error", e.to_string())]))?;
-        }
+        path.parent()
+            .map_or(Ok(()), fs::create_dir_all)
+            .map_err(create_dir_error)?;
         #[cfg(unix)]
         {
             use std::io::Write;
@@ -465,16 +476,15 @@ impl Config {
                 .create_new(true)
                 .mode(0o600)
                 .open(&path)
-                .map_err(|e| tr_args("config-store-key-error", &[("error", e.to_string())]))?;
+                .map_err(io_store_key_error)?;
             file.write_all(payload.as_bytes())
-                .map_err(|e| tr_args("config-store-key-error", &[("error", e.to_string())]))?;
+                .map_err(io_store_key_error)?;
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
-                .map_err(|e| tr_args("config-permissions-error", &[("error", e.to_string())]))?;
+                .map_err(permissions_error)?;
         }
         #[cfg(not(unix))]
         {
-            fs::write(&path, payload)
-                .map_err(|e| tr_args("config-store-key-error", &[("error", e.to_string())]))?;
+            fs::write(&path, payload).map_err(io_store_key_error)?;
         }
         Ok(())
     }
@@ -989,6 +999,33 @@ mod tests {
                 assert_eq!(cfg.api_key(), None);
                 assert_eq!(cfg.credentials(), Err(tr("config-not-logged-in")));
             });
+        });
+    }
+
+    #[kramli_test_macros::test]
+    fn credentials_file_write_failures_name_the_failing_step() {
+        let io_error = || std::io::Error::other("disk says no");
+        assert!(create_dir_error(io_error()).contains("disk says no"));
+        assert!(io_store_key_error(io_error()).contains("disk says no"));
+        #[cfg(unix)]
+        assert!(permissions_error(io_error()).contains("disk says no"));
+
+        with_clean_config_env(|| {
+            let path = Config::credentials_file_path();
+            fs::create_dir_all(&path).expect("directory in the way of the credentials file");
+            let error =
+                Config::write_credentials_file("{}").expect_err("directory blocks the file");
+            assert!(!error.is_empty());
+            fs::remove_dir_all(&path).expect("cleanup");
+
+            let parent = path.parent().expect("parent").to_path_buf();
+            fs::remove_dir_all(&parent).ok();
+            fs::create_dir_all(parent.parent().expect("grandparent")).expect("grandparent");
+            fs::write(&parent, "not a directory").expect("file in place of the directory");
+            let error =
+                Config::write_credentials_file("{}").expect_err("file blocks the directory");
+            assert!(!error.is_empty());
+            fs::remove_file(&parent).expect("cleanup");
         });
     }
 

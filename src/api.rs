@@ -79,7 +79,7 @@ impl ApiClient {
             return Err("test environment belongs to another test".to_string());
         }
         let credentials = config.credentials().inspect_err(|message| {
-            let code = if config.has_api_key() {
+            let code = if config.credential_problem().is_some() {
                 "credential_error"
             } else {
                 "not_authenticated"
