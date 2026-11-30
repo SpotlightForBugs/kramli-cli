@@ -374,3 +374,5 @@ tui-invite-confirm-hint = Enter: 参加   Esc: キャンセル
 tui-invite-accepting = 招待を処理中...
 tui-help-actions-5 =   v リンクを開く/参加   V 次のリンク   Alt+↑/↓ 詳細をスクロール
 tui-help-note-links =   ↑/↓ Scroll note   v Open/accept link   V Select next link   Click link card
+cli-dry-run-unsupported-interactive = --dry-run は対話モード (-i) と同時に使えません。
+cli-dry-run-unsupported-mcp = --dry-run は MCP サーバーでは使えません。

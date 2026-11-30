@@ -374,3 +374,5 @@ tui-invite-confirm-hint = Enter: kabul et   Esc: iptal
 tui-invite-accepting = Davet kabul ediliyor...
 tui-help-actions-5 =   v Bağlantıyı aç/kabul et   V Sonraki bağlantı   Alt+↑/↓ Ayrıntıları kaydır
 tui-help-note-links =   ↑/↓ Scroll note   v Open/accept link   V Select next link   Click link card
+cli-dry-run-unsupported-interactive = --dry-run etkileşimli modla (-i) birlikte kullanılamaz.
+cli-dry-run-unsupported-mcp = --dry-run MCP sunucusuyla birlikte kullanılamaz.

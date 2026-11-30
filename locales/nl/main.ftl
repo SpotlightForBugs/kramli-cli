@@ -374,3 +374,5 @@ tui-invite-confirm-hint = Enter: accepteren   Esc: annuleren
 tui-invite-accepting = Uitnodiging accepteren...
 tui-help-actions-5 =   v Link openen/accepteren   V Volgende link   Alt+↑/↓ Details schuiven
 tui-help-note-links =   ↑/↓ Scroll note   v Open/accept link   V Select next link   Click link card
+cli-dry-run-unsupported-interactive = --dry-run kan niet worden gecombineerd met de interactieve modus (-i).
+cli-dry-run-unsupported-mcp = --dry-run kan niet worden gebruikt met de MCP-server.

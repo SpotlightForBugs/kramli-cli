@@ -4469,19 +4469,15 @@ mod tests {
     }
 
     #[kramli_test_macros::tokio_test]
-    async fn dry_run_item_attach_has_no_preview_and_executes_upload() {
+    async fn dry_run_item_attach_previews_validated_files_without_uploading() {
         let png = temp_attachment_png("dry-run-attach");
-        let upload_response =
-            json!({"attachment": {"id": 12, "filename": "photo.png"}}).to_string();
-        let (base_url, requests) = server_with_base_url(vec![upload_response]).await;
-
-        with_env_vars_async(
+        let result = with_env_vars_async(
             &[
-                ("KRAMLI_URL", base_url.as_str()),
+                ("KRAMLI_URL", "http://127.0.0.1:9"),
                 (TEST_KRAMLI_API_KEY_ENV, "kramli_test"),
             ],
             || async {
-                assert!(dry_run_requests_for_command(&Commands::Items {
+                let requests = dry_run_requests_for_command(&Commands::Items {
                     action: Box::new(ItemCmd::Attach {
                         id: 9,
                         files: vec![png.clone()],
@@ -4489,14 +4485,20 @@ mod tests {
                     }),
                 })
                 .await
-                .unwrap()
-                .is_none());
+                .expect("valid attachment should preview")
+                .expect("attach should have a dry-run preview");
+                assert_eq!(requests.len(), 1);
+                assert_eq!(requests[0].method, "POST");
+                assert_eq!(requests[0].path, "/api/items/9/attachments");
+                let body = requests[0].body.as_ref().expect("preview body");
+                assert_eq!(body["sensitive"], json!(true));
+                assert_eq!(body["mime_type"], json!("image/png"));
 
                 run_command_with_context(
                     Commands::Items {
                         action: Box::new(ItemCmd::Attach {
                             id: 9,
-                            files: vec![png],
+                            files: vec![png.clone()],
                             sensitive: true,
                         }),
                     },
@@ -4506,18 +4508,116 @@ mod tests {
                     },
                 )
                 .await
-                .expect("attach dry-run should fall through to upload");
             },
         )
         .await;
+        assert!(result.is_ok(), "attach dry-run must not touch the network");
 
-        let request = requests.await.expect("test server should finish");
-        assert_eq!(request.len(), 1);
-        assert!(
-            request[0].starts_with("POST /api/items/9/attachments"),
-            "unexpected request: {}",
-            request[0]
+        let missing = dry_run_requests_for_command(&Commands::Items {
+            action: Box::new(ItemCmd::Attach {
+                id: 9,
+                files: vec![PathBuf::from("/definitely/missing.png")],
+                sensitive: false,
+            }),
+        })
+        .await;
+        assert!(missing.is_err(), "dry-run must validate attachment paths");
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn dry_run_login_previews_without_prompting_or_storing_credentials() {
+        let requests = dry_run_requests_for_command(&Commands::Login {
+            url: Some("https://example.test".to_string()),
+        })
+        .await
+        .expect("login should preview")
+        .expect("login should have a dry-run preview");
+        assert_eq!(requests[0].method, "LOCAL");
+        assert_eq!(requests[0].path, "config://login");
+        assert_eq!(
+            requests[0].body.as_ref().expect("body")["server"],
+            json!("https://example.test")
         );
+        assert_eq!(requests[1].path, "/api/profile");
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn dry_run_rejects_interactive_and_mcp_modes() {
+        let mcp = run_command_with_context(
+            Commands::Mcp,
+            CommandContext {
+                as_json: false,
+                dry_run: true,
+            },
+        )
+        .await;
+        assert_eq!(mcp, Err(tr("cli-dry-run-unsupported-mcp")));
+
+        let interactive = run(Cli {
+            command: None,
+            interactive: true,
+            json: false,
+            dry_run: true,
+            ..Cli::parse_from(["kramli"])
+        })
+        .await;
+        assert_eq!(interactive, Err(tr("cli-dry-run-unsupported-interactive")));
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn dry_run_suppresses_auto_handoff_but_normal_runs_send_it() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let base_url = format!("http://{}", listener.local_addr().expect("addr"));
+        let api = ApiClient::for_tests(&base_url);
+
+        with_env_vars_async(&[(TEST_KRAMLI_AUTO_HANDOFF_ENV, "true")], || async {
+            DRY_RUN_ACTIVE
+                .scope(true, maybe_auto_handoff(&api, 7, Some("Groceries"), false))
+                .await;
+            let idle = tokio::time::timeout(Duration::from_millis(300), listener.accept()).await;
+            assert!(idle.is_err(), "dry-run must not post a handoff event");
+
+            let accepted = tokio::select! {
+                _ = maybe_auto_handoff(&api, 7, Some("Groceries"), false) => false,
+                result = tokio::time::timeout(Duration::from_secs(5), listener.accept()) => {
+                    result.is_ok()
+                }
+            };
+            assert!(accepted, "normal runs still send the handoff event");
+        })
+        .await;
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn dry_run_batch_applies_to_every_line_and_nested_scope() {
+        let file = temp_batch_file("dry-run-batch", "items add 2 FromBatch\nitems done 20\n");
+        let result = with_env_vars_async(
+            &[
+                ("KRAMLI_URL", "http://127.0.0.1:9"),
+                (TEST_KRAMLI_API_KEY_ENV, "kramli_test"),
+            ],
+            || async {
+                run_command_with_context(
+                    Commands::Batch {
+                        file,
+                        keep_going: false,
+                    },
+                    CommandContext {
+                        as_json: false,
+                        dry_run: true,
+                    },
+                )
+                .await
+            },
+        )
+        .await;
+        assert!(
+            result.is_ok(),
+            "batch under --dry-run must not execute lines"
+        );
+        assert!(!dry_run_active(), "scope must not leak past the command");
     }
 
     #[kramli_test_macros::tokio_test]
@@ -7210,6 +7310,9 @@ async fn run_inner(cli: Cli) -> Result<(), String> {
         if cli.json {
             return Err(tr("cli-interactive-json-conflict"));
         }
+        if cli.dry_run {
+            return Err(tr("cli-dry-run-unsupported-interactive"));
+        }
         if cli.command.is_some() {
             return Err(tr("cli-interactive-subcommand-conflict"));
         }
@@ -7234,7 +7337,7 @@ async fn run_inner(cli: Cli) -> Result<(), String> {
 
     let context = CommandContext {
         as_json: cli.json,
-        dry_run: cli.dry_run,
+        dry_run: cli.dry_run || dry_run_active(),
     };
     let result = run_command_with_context(command, context).await;
     if result.is_ok() && should_auto_update_check {
@@ -7278,6 +7381,15 @@ struct CommandContext {
     dry_run: bool,
 }
 
+tokio::task_local! {
+    static DRY_RUN_ACTIVE: bool;
+}
+
+/// True while the current command (or a batch line it spawned) runs under `--dry-run`.
+pub(crate) fn dry_run_active() -> bool {
+    DRY_RUN_ACTIVE.try_with(|active| *active).unwrap_or(false)
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 struct DryRunRequest {
     method: String,
@@ -7302,7 +7414,16 @@ async fn run_command_with_context(
     command: Commands,
     context: CommandContext,
 ) -> Result<(), String> {
+    DRY_RUN_ACTIVE
+        .scope(context.dry_run, run_command_scoped(command, context))
+        .await
+}
+
+async fn run_command_scoped(command: Commands, context: CommandContext) -> Result<(), String> {
     if context.dry_run {
+        if matches!(command, Commands::Mcp) {
+            return Err(tr("cli-dry-run-unsupported-mcp"));
+        }
         if let Some(requests) = dry_run_requests_for_command(&command).await? {
             print_dry_run_preview(command_trace_name(&command), &requests, context.as_json);
             return Ok(());
@@ -7442,6 +7563,20 @@ async fn dry_run_requests_for_command(
             "config://logout",
             None,
         )])),
+        Commands::Login { url } => {
+            let mut cfg = Config::load();
+            if let Some(url) = url {
+                cfg.set_base_url(Some(url.clone()));
+            }
+            Ok(Some(vec![
+                dry_run_request(
+                    "LOCAL",
+                    "config://login",
+                    Some(json!({ "server": cfg.base_url() })),
+                ),
+                dry_run_request("GET", "/api/profile", None),
+            ]))
+        }
         _ => Ok(None),
     }
 }
@@ -7649,6 +7784,27 @@ fn dry_run_requests_for_item_cmd(cmd: &ItemCmd) -> Result<Option<Vec<DryRunReque
             format!("/api/items/{id}/comments"),
             Some(json!({ "text": text })),
         )])),
+        ItemCmd::Attach {
+            id,
+            files,
+            sensitive,
+        } => {
+            let mut requests = Vec::with_capacity(files.len());
+            for path in files {
+                let image = validate_image_path(path)?;
+                requests.push(dry_run_request(
+                    "POST",
+                    format!("/api/items/{id}/attachments"),
+                    Some(json!({
+                        "file_name": image.file_name,
+                        "mime_type": image.mime_type,
+                        "bytes": image.bytes.len(),
+                        "sensitive": sensitive,
+                    })),
+                ));
+            }
+            Ok(Some(requests))
+        }
         ItemCmd::CheckAll { list_id } => Ok(Some(vec![dry_run_request(
             "POST",
             format!("/api/lists/{list_id}/check-all"),
@@ -8552,7 +8708,7 @@ async fn maybe_auto_update_notice() {
 }
 
 async fn maybe_auto_handoff(api: &ApiClient, list_id: i64, list_name: Option<&str>, as_json: bool) {
-    if as_json || !auto_handoff_enabled() {
+    if as_json || dry_run_active() || !auto_handoff_enabled() {
         return;
     }
 
@@ -10228,11 +10384,12 @@ async fn run_batch_json(file: &str, keep_going: bool) -> Result<(), String> {
             }
         };
 
-        let output = TokioCommand::new(&exe)
-            .arg("--json")
-            .args(&args)
-            .output()
-            .await;
+        let mut child = TokioCommand::new(&exe);
+        child.arg("--json");
+        if dry_run_active() {
+            child.arg("--dry-run");
+        }
+        let output = child.args(&args).output().await;
 
         match output {
             Ok(output) => {

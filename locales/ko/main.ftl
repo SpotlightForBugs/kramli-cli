@@ -374,3 +374,5 @@ tui-invite-confirm-hint = Enter: 수락   Esc: 취소
 tui-invite-accepting = 초대 수락 중...
 tui-help-actions-5 =   v 링크 열기/수락   V 다음 링크   Alt+↑/↓ 세부 정보 스크롤
 tui-help-note-links =   ↑/↓ Scroll note   v Open/accept link   V Select next link   Click link card
+cli-dry-run-unsupported-interactive = --dry-run은 대화형 모드(-i)와 함께 사용할 수 없습니다.
+cli-dry-run-unsupported-mcp = --dry-run은 MCP 서버에서 사용할 수 없습니다.

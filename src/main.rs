@@ -166,7 +166,7 @@ where
 }
 
 fn should_prompt_first_run_preferences(cli: &Cli) -> bool {
-    if cli.json {
+    if cli.json || cli.dry_run {
         return false;
     }
     if cli.interactive {
