@@ -215,7 +215,6 @@ mcp-argument-must-int-array = يجب أن يكون الوسيط { $name } مصف
 mcp-argument-must-number = Argument { $name } must be a number.
 mcp-argument-must-object = Argument { $name } must be an object.
 mcp-read-message-error = تعذر قراءة رسالة MCP: { $error }
-mcp-incomplete-message = رسالة MCP غير مكتملة.
 mcp-header-not-utf8 = يجب أن تكون ترويسات MCP بترميز UTF-8.
 mcp-invalid-json-body = نص JSON في MCP غير صالح: { $error }
 mcp-invalid-json-line = سطر JSON في MCP غير صالح: { $error }

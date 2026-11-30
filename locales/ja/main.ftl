@@ -215,7 +215,6 @@ mcp-argument-must-int-array = 引数 { $name } は整数の配列である必要
 mcp-argument-must-number = Argument { $name } must be a number.
 mcp-argument-must-object = Argument { $name } must be an object.
 mcp-read-message-error = MCP メッセージを読み取れませんでした: { $error }
-mcp-incomplete-message = MCP メッセージが不完全です。
 mcp-header-not-utf8 = MCP ヘッダーは UTF-8 である必要があります。
 mcp-invalid-json-body = MCP JSON 本文が無効です: { $error }
 mcp-invalid-json-line = MCP JSON 行が無効です: { $error }

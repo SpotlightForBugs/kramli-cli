@@ -215,7 +215,6 @@ mcp-argument-must-int-array = 인수 { $name }은(는) 정수 배열이어야 �
 mcp-argument-must-number = Argument { $name } must be a number.
 mcp-argument-must-object = Argument { $name } must be an object.
 mcp-read-message-error = MCP 메시지를 읽을 수 없습니다: { $error }
-mcp-incomplete-message = MCP 메시지가 불완전합니다.
 mcp-header-not-utf8 = MCP 헤더는 UTF-8이어야 합니다.
 mcp-invalid-json-body = MCP JSON 본문이 잘못되었습니다: { $error }
 mcp-invalid-json-line = MCP JSON 줄이 잘못되었습니다: { $error }

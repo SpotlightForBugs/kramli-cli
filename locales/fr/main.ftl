@@ -215,7 +215,6 @@ mcp-argument-must-int-array = L'argument { $name } doit être un tableau d'entie
 mcp-argument-must-number = Argument { $name } must be a number.
 mcp-argument-must-object = Argument { $name } must be an object.
 mcp-read-message-error = Impossible de lire le message MCP : { $error }
-mcp-incomplete-message = Message MCP incomplet.
 mcp-header-not-utf8 = Les en-têtes MCP doivent être en UTF-8.
 mcp-invalid-json-body = Corps JSON MCP invalide : { $error }
 mcp-invalid-json-line = Ligne JSON MCP invalide : { $error }

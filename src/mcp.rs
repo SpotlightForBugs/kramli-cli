@@ -875,14 +875,28 @@ async fn read_message<R: AsyncRead + Unpin>(
             .await
             .map_err(|e| tr_args("mcp-read-message-error", &[("error", e.to_string())]))?;
         if bytes_read == 0 {
-            if buffer.iter().all(u8::is_ascii_whitespace) {
-                buffer.clear();
-                return Ok(None);
-            }
-            return Err(tr("mcp-incomplete-message"));
+            return Ok(take_final_message(buffer));
         }
         buffer.extend_from_slice(&chunk[..bytes_read]);
     }
+}
+
+/// Handle bytes left over when the client closes stdin.
+///
+/// A complete final JSON line without a trailing newline is still a valid
+/// message. Anything truncated means the client went away mid-write, so there
+/// is nobody to answer and nothing worth reporting.
+fn take_final_message(buffer: &mut Vec<u8>) -> Option<IncomingMessage> {
+    trim_leading_ascii_whitespace(buffer);
+    let message = (buffer.first() == Some(&b'{'))
+        .then(|| serde_json::from_slice::<Value>(buffer.trim_ascii_end()).ok())
+        .flatten()
+        .map(|value| IncomingMessage {
+            value,
+            framing: MessageFraming::JsonLine,
+        });
+    buffer.clear();
+    message
 }
 
 fn try_parse_message(buffer: &mut Vec<u8>) -> Result<Option<IncomingMessage>, String> {
@@ -2083,7 +2097,19 @@ mod tests {
         let mut incomplete_buffer = Vec::new();
         assert!(read_message(&mut incomplete_reader, &mut incomplete_buffer)
             .await
-            .is_err());
+            .expect("truncated final message is dropped silently")
+            .is_none());
+        assert!(incomplete_buffer.is_empty());
+
+        let mut unterminated_reader =
+            b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}".as_slice();
+        let mut unterminated_buffer = Vec::new();
+        let message = read_message(&mut unterminated_reader, &mut unterminated_buffer)
+            .await
+            .expect("unterminated final line should parse")
+            .expect("message expected");
+        assert_eq!(message.value["id"], 2);
+        assert!(matches!(message.framing, MessageFraming::JsonLine));
     }
 
     #[kramli_test_macros::test]

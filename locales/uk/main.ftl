@@ -215,7 +215,6 @@ mcp-argument-must-int-array = Аргумент { $name } має бути мас�
 mcp-argument-must-number = Argument { $name } must be a number.
 mcp-argument-must-object = Argument { $name } must be an object.
 mcp-read-message-error = Не вдалося прочитати повідомлення MCP: { $error }
-mcp-incomplete-message = Неповне повідомлення MCP.
 mcp-header-not-utf8 = Заголовки MCP мають бути UTF-8.
 mcp-invalid-json-body = Невалідне тіло JSON MCP: { $error }
 mcp-invalid-json-line = Невалідний рядок JSON MCP: { $error }

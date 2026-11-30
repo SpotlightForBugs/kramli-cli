@@ -215,7 +215,6 @@ mcp-argument-must-int-array = L'argomento { $name } deve essere un array di inte
 mcp-argument-must-number = Argument { $name } must be a number.
 mcp-argument-must-object = Argument { $name } must be an object.
 mcp-read-message-error = Impossibile leggere il messaggio MCP: { $error }
-mcp-incomplete-message = Messaggio MCP incompleto.
 mcp-header-not-utf8 = Le intestazioni MCP devono essere UTF-8.
 mcp-invalid-json-body = Corpo JSON MCP non valido: { $error }
 mcp-invalid-json-line = Riga JSON MCP non valida: { $error }

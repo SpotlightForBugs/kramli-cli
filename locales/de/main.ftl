@@ -215,7 +215,6 @@ mcp-argument-must-int-array = Argument { $name } muss ein Array aus Ganzzahlen s
 mcp-argument-must-number = Argument { $name } muss eine Zahl sein.
 mcp-argument-must-object = Argument { $name } muss ein Objekt sein.
 mcp-read-message-error = MCP-Nachricht konnte nicht gelesen werden: { $error }
-mcp-incomplete-message = Unvollständige MCP-Nachricht.
 mcp-header-not-utf8 = MCP-Header müssen UTF-8 sein.
 mcp-invalid-json-body = Ungültiger MCP-JSON-Body: { $error }
 mcp-invalid-json-line = Ungültige MCP-JSON-Zeile: { $error }

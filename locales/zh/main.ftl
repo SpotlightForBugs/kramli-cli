@@ -215,7 +215,6 @@ mcp-argument-must-int-array = 参数 { $name } 必须是整数数组。
 mcp-argument-must-number = Argument { $name } must be a number.
 mcp-argument-must-object = Argument { $name } must be an object.
 mcp-read-message-error = 无法读取 MCP 消息：{ $error }
-mcp-incomplete-message = MCP 消息不完整。
 mcp-header-not-utf8 = MCP 头必须是 UTF-8。
 mcp-invalid-json-body = MCP JSON 正文无效：{ $error }
 mcp-invalid-json-line = MCP JSON 行无效：{ $error }

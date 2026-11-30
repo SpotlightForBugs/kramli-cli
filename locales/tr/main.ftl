@@ -215,7 +215,6 @@ mcp-argument-must-int-array = { $name } bağımsız değişkeni tam sayı dizisi
 mcp-argument-must-number = Argument { $name } must be a number.
 mcp-argument-must-object = Argument { $name } must be an object.
 mcp-read-message-error = MCP iletisi okunamadı: { $error }
-mcp-incomplete-message = MCP iletisi eksik.
 mcp-header-not-utf8 = MCP başlıkları UTF-8 olmalıdır.
 mcp-invalid-json-body = Geçersiz MCP JSON gövdesi: { $error }
 mcp-invalid-json-line = Geçersiz MCP JSON satırı: { $error }
