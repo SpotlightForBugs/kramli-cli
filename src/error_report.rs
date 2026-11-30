@@ -85,10 +85,7 @@ pub(crate) fn code_for_status(status: u16) -> &'static str {
 /// Remove the Unicode bidi isolation marks Fluent wraps around arguments so
 /// machine consumers get plain text.
 pub(crate) fn plain_text(message: &str) -> String {
-    message
-        .chars()
-        .filter(|ch| !matches!(ch, '\u{2066}'..='\u{2069}'))
-        .collect()
+    message.replace(['\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}'], "")
 }
 
 /// Build the JSON error object printed on stdout when `--json` is set.

@@ -7637,22 +7637,38 @@ async fn run_command_with_context(
         .await
 }
 
-async fn run_command_scoped(command: Commands, context: CommandContext) -> Result<(), String> {
-    if context.dry_run {
-        if matches!(command, Commands::Mcp) {
-            return Err(tr("cli-dry-run-unsupported-mcp"));
-        }
-        if let Some(requests) = dry_run_requests_for_command(&command).await? {
-            print_dry_run_preview(command_trace_name(&command), &requests, context.as_json);
-            return Ok(());
-        }
+/// Print the dry-run preview when one applies; returns true when the command is fully handled.
+async fn try_dry_run_preview(command: &Commands, context: CommandContext) -> Result<bool, String> {
+    if !context.dry_run {
+        return Ok(false);
     }
+    if matches!(command, Commands::Mcp) {
+        return Err(tr("cli-dry-run-unsupported-mcp"));
+    }
+    let Some(requests) = dry_run_requests_for_command(command).await? else {
+        return Ok(false);
+    };
+    print_dry_run_preview(command_trace_name(command), &requests, context.as_json);
+    Ok(true)
+}
 
-    let as_json = context.as_json;
+async fn run_command_scoped(command: Commands, context: CommandContext) -> Result<(), String> {
+    if try_dry_run_preview(&command, context).await? {
+        return Ok(());
+    }
+    match run_resource_command(command, context.as_json).await? {
+        None => Ok(()),
+        Some(other) => run_session_command(other, context.as_json).await,
+    }
+}
+
+/// Commands on lists, items, folders, members and keys. Returns `Ok(Some(command))`
+/// when the command belongs to `run_session_command` instead.
+async fn run_resource_command(
+    command: Commands,
+    as_json: bool,
+) -> Result<Option<Commands>, String> {
     match command {
-        Commands::Login { url } => run_login_command(url).await,
-        Commands::Logout => run_logout_command(),
-        Commands::Status => run_status(as_json).await,
         Commands::Lists { action } => run_lists(action, as_json).await,
         Commands::Items { action } => run_items(*action, as_json).await,
         Commands::Folders { action } => run_folders(action, as_json).await,
@@ -7663,6 +7679,17 @@ async fn run_command_scoped(command: Commands, context: CommandContext) -> Resul
         Commands::Invite { action } => run_invite(action, as_json).await,
         Commands::Undo { list_id } => run_undo(list_id).await,
         Commands::Redo { list_id } => run_redo(list_id).await,
+        other => return Ok(Some(other)),
+    }?;
+    Ok(None)
+}
+
+/// Account, session, tooling and batch commands.
+async fn run_session_command(command: Commands, as_json: bool) -> Result<(), String> {
+    match command {
+        Commands::Login { url } => run_login_command(url).await,
+        Commands::Logout => run_logout_command(),
+        Commands::Status => run_status(as_json).await,
         Commands::Profile => run_profile(as_json).await,
         Commands::Security { action } => run_security(action, as_json).await,
         Commands::AcceptTerms { docs } => run_accept_terms(docs, as_json).await,
@@ -7677,6 +7704,18 @@ async fn run_command_scoped(command: Commands, context: CommandContext) -> Resul
             let mut cmd = Cli::command();
             generate(shell, &mut cmd, "kramli", &mut std::io::stdout());
             Ok(())
+        }
+        Commands::Lists { .. }
+        | Commands::Items { .. }
+        | Commands::Folders { .. }
+        | Commands::Members { .. }
+        | Commands::Keys { .. }
+        | Commands::Search { .. }
+        | Commands::Activity { .. }
+        | Commands::Invite { .. }
+        | Commands::Undo { .. }
+        | Commands::Redo { .. } => {
+            Err("resource command routed to the session dispatcher".to_string())
         }
     }
 }
@@ -8416,7 +8455,7 @@ async fn run_login(url: Option<String>) -> Result<(), String> {
 fn prompt_api_key() -> Result<String, String> {
     use std::io::IsTerminal;
     if !std::io::stdin().is_terminal() {
-        let mut line = String::new();
+        let mut line = String::default();
         std::io::stdin()
             .read_line(&mut line)
             .map_err(|e| tr_args("cli-input-error", &[("error", e.to_string())]))?;
@@ -8733,7 +8772,7 @@ pub(crate) const ITEM_PRIORITIES: [&str; 3] = ["high", "medium", "low"];
 pub(crate) fn parse_priority(raw: &str) -> Result<String, String> {
     let value = raw.trim().to_lowercase();
     if value.is_empty() || value == "none" {
-        return Ok(String::new());
+        return Ok(String::default());
     }
     if ITEM_PRIORITIES.contains(&value.as_str()) {
         return Ok(value);

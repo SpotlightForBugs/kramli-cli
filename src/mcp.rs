@@ -3845,7 +3845,7 @@ mod tests {
             super::get_item_attachment(&api, &object(json!({"id": 20, "attachment_id": 1})))
                 .await
                 .expect("image attachment");
-        assert_eq!(fetched["isError"], false);
+        assert_eq!(fetched["isError"].as_bool(), Some(false));
         assert_eq!(fetched["content"][0]["type"], "text");
         assert_eq!(fetched["content"][1]["type"], "image");
         assert_eq!(fetched["content"][1]["mimeType"], "image/png");
