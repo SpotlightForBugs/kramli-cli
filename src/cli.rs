@@ -16,9 +16,7 @@ use crate::config::Config;
 #[cfg(test)]
 use crate::config::KRAMLI_CONFIG_PATH_ENV;
 use crate::i18n::{apply_profile_locale, current_locale_code, is_explicit_lang_set, tr, tr_args};
-use crate::internal_links::{
-    parse_internal_kramli_url, LinkPreviewActionKind, LinkPreviewResolver,
-};
+use crate::internal_links::{LinkPreviewActionKind, LinkPreviewResolver};
 use crate::models::*;
 use crate::note::{
     ensure_task_list, is_note_list_type, normalize_list_type as normalize_list_type_arg,
@@ -6719,6 +6717,69 @@ mod tests {
     }
 
     #[kramli_test_macros::tokio_test]
+    async fn run_status_reports_credential_problems_in_json_and_text() {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            with_env_vars_async(&[(TEST_KRAMLI_API_KEY_ENV, "")], || async {
+                crate::config::set_test_keychain_api_key(Err("keychain unavailable".to_string()));
+                run_status(true)
+                    .await
+                    .expect("json status should report the credential problem");
+                run_status(false)
+                    .await
+                    .expect("text status should report the credential problem");
+                crate::config::reset_test_keychain_api_key();
+            })
+            .await;
+        })
+        .await
+        .expect("credential problem status test should finish within 20s");
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn run_login_with_removes_the_stored_key_when_the_client_cannot_be_built() {
+        let config_root = std::env::temp_dir().join(format!(
+            "kramli-cli-login-insecure-{}-{}",
+            std::process::id(),
+            unix_timestamp_secs()
+        ));
+        std::fs::create_dir_all(&config_root).expect("temp config root should exist");
+        let root = config_root
+            .to_str()
+            .expect("temp config root should be valid utf-8")
+            .to_string();
+        let delete_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let delete_flag = delete_called.clone();
+        let result = tokio::time::timeout(Duration::from_secs(20), async {
+            with_env_vars_async(
+                &[
+                    ("HOME", root.as_str()),
+                    ("XDG_CONFIG_HOME", root.as_str()),
+                    ("KRAMLI_URL", "http://insecure.example"),
+                    (TEST_KRAMLI_API_KEY_ENV, "kramli_test"),
+                ],
+                || async {
+                    run_login_with(
+                        None,
+                        || Ok("kramli_test".to_string()),
+                        |_, _| Ok(()),
+                        move |_| {
+                            delete_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                            Ok(())
+                        },
+                    )
+                    .await
+                },
+            )
+            .await
+        })
+        .await
+        .expect("insecure login test should finish within 20s");
+        assert!(result.is_err());
+        assert!(delete_called.load(std::sync::atomic::Ordering::SeqCst));
+        let _ = std::fs::remove_dir_all(config_root);
+    }
+
+    #[kramli_test_macros::tokio_test]
     async fn run_status_json_reports_logged_out_state_without_profile() {
         let result = tokio::time::timeout(Duration::from_secs(20), async {
             with_env_vars_async(&[(TEST_KRAMLI_API_KEY_ENV, "")], || async {
@@ -9843,11 +9904,12 @@ async fn print_link_previews_for_texts<'a>(
     output::print_link_previews(&previews);
 }
 
+fn parse_invite(link: &str) -> Result<(String, crate::internal_links::InternalKramliLink), String> {
+    crate::internal_links::parse_invite_link(link).ok_or_else(|| tr("cli-invite-link-invalid"))
+}
+
 fn invite_token(link: &str) -> Result<String, String> {
-    parse_internal_kramli_url(link)
-        .filter(|parsed| matches!(parsed.kind, crate::internal_links::InternalLinkKind::Invite))
-        .and_then(|parsed| parsed.token)
-        .ok_or_else(|| tr("cli-invite-link-invalid"))
+    parse_invite(link).map(|(token, _)| token)
 }
 
 #[cfg(not(test))]
@@ -9875,12 +9937,9 @@ async fn run_invite(action: InviteCmd, as_json: bool) -> Result<(), String> {
         InviteCmd::Inspect { link } => (link, false, false),
         InviteCmd::Accept { link, confirm } => (link, true, confirm),
     };
-    let token = invite_token(&link)?;
+    let (token, parsed) = parse_invite(&link)?;
     let mut resolver = LinkPreviewResolver::new(api.clone());
-    let preview = resolver
-        .resolve_url_strict(&link)
-        .await?
-        .ok_or_else(|| tr("cli-invite-link-invalid"))?;
+    let preview = resolver.resolve_strict(&parsed).await?;
 
     let already_member = preview
         .action

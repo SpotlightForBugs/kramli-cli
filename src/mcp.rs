@@ -441,34 +441,28 @@ async fn activity(api: &ApiClient, args: &Map<String, Value>) -> Result<Value, S
         .await
 }
 
-fn required_invite_token(args: &Map<String, Value>) -> Result<String, String> {
+fn required_invite_link(
+    args: &Map<String, Value>,
+) -> Result<(String, crate::internal_links::InternalKramliLink), String> {
     let token = required_string(args, "token")?;
-    let url = format!("https://kram.li/i/{token}");
-    crate::internal_links::parse_internal_kramli_url(&url)
-        .and_then(|link| link.token)
+    crate::internal_links::parse_invite_link(&format!("https://kram.li/i/{token}"))
         .ok_or_else(|| tr("cli-invite-link-invalid"))
 }
 
 async fn inspect_invite(api: &ApiClient, args: &Map<String, Value>) -> Result<Value, String> {
-    let token = required_invite_token(args)?;
+    let (_token, link) = required_invite_link(args)?;
     let mut resolver = LinkPreviewResolver::new(api.clone());
-    let preview = resolver
-        .resolve_url_strict(&format!("https://kram.li/i/{token}"))
-        .await?
-        .ok_or_else(|| tr("cli-invite-link-invalid"))?;
+    let preview = resolver.resolve_strict(&link).await?;
     serde_json::to_value(preview).map_err(|error| error.to_string())
 }
 
 async fn accept_invite(api: &ApiClient, args: &Map<String, Value>) -> Result<Value, String> {
-    let token = required_invite_token(args)?;
+    let (token, link) = required_invite_link(args)?;
     if optional_bool(args, "confirmed")? != Some(true) {
         return Err(tr("mcp-invite-confirmation-required"));
     }
     let mut resolver = LinkPreviewResolver::new(api.clone());
-    let preview = resolver
-        .resolve_url_strict(&format!("https://kram.li/i/{token}"))
-        .await?
-        .ok_or_else(|| tr("cli-invite-link-invalid"))?;
+    let preview = resolver.resolve_strict(&link).await?;
     if !preview.resolved
         || !preview
             .action
@@ -676,10 +670,7 @@ fn optional_bool(args: &Map<String, Value>, name: &str) -> Result<Option<bool>, 
 fn optional_f64(args: &Map<String, Value>, name: &str) -> Result<Option<f64>, String> {
     match args.get(name) {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(value)) => value
-            .as_f64()
-            .map(Some)
-            .ok_or_else(|| tr_args("mcp-argument-must-number", &[("name", name.into())])),
+        Some(Value::Number(value)) => Ok(value.as_f64()),
         _ => Err(tr_args(
             "mcp-argument-must-number",
             &[("name", name.into())],

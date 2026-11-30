@@ -27,6 +27,13 @@ const KRAMLI_LOAD_BOOTSTRAP_ICONS_ENV: &str = "KRAMLI_LOAD_BOOTSTRAP_ICONS";
 static TEST_KEYCHAIN_API_KEY: Mutex<Option<Result<Option<String>, String>>> = Mutex::new(None);
 
 #[cfg(test)]
+pub(crate) fn set_test_keychain_api_key(value: Result<Option<String>, String>) {
+    *TEST_KEYCHAIN_API_KEY
+        .lock()
+        .expect("keychain test lock poisoned") = Some(value);
+}
+
+#[cfg(test)]
 pub(crate) fn reset_test_keychain_api_key() {
     *TEST_KEYCHAIN_API_KEY
         .lock()
@@ -96,16 +103,32 @@ pub(crate) fn normalize_base_url(raw: &str) -> String {
     }
 }
 
+fn keychain_error(error: keyring::Error) -> String {
+    tr_args("config-keychain-error", &[("error", error.to_string())])
+}
+
+fn store_key_error(error: serde_json::Error) -> String {
+    tr_args("config-store-key-error", &[("error", error.to_string())])
+}
+
+#[cfg(unix)]
+fn restrict_to_owner(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| tr_args("config-permissions-error", &[("error", e.to_string())]))
+}
+
 fn parse_stored_entry(raw: &str) -> StoredEntry {
     let trimmed = raw.trim();
-    if trimmed.starts_with('{') {
-        if let Ok(stored) = serde_json::from_str::<StoredCredentials>(trimmed) {
-            if !stored.key.trim().is_empty() && !stored.url.trim().is_empty() {
-                return StoredEntry::Bound(stored);
-            }
-        }
+    let stored = trimmed
+        .starts_with('{')
+        .then(|| serde_json::from_str::<StoredCredentials>(trimmed).ok())
+        .flatten()
+        .filter(|stored| !stored.key.trim().is_empty() && !stored.url.trim().is_empty());
+    match stored {
+        Some(stored) => StoredEntry::Bound(stored),
+        None => StoredEntry::Legacy(trimmed.to_string()),
     }
-    StoredEntry::Legacy(trimmed.to_string())
 }
 
 impl Config {
@@ -156,10 +179,7 @@ impl Config {
 
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let perms = std::fs::Permissions::from_mode(0o600);
-            fs::set_permissions(path, perms)
-                .map_err(|e| tr_args("config-permissions-error", &[("error", e.to_string())]))?;
+            restrict_to_owner(path)?;
         }
         Ok(())
     }
@@ -276,8 +296,7 @@ impl Config {
     // ── Keychain-backed API key (env override: KRAMLI_API_KEY) ──
 
     fn keyring_entry(key: &str) -> Result<Entry, String> {
-        Entry::new(KEYRING_SERVICE, key)
-            .map_err(|e| tr_args("config-keychain-error", &[("error", e.to_string())]))
+        Entry::new(KEYRING_SERVICE, key).map_err(keychain_error)
     }
 
     #[cfg(test)]
@@ -358,13 +377,14 @@ impl Config {
     ///   first use and refused for any other server until the user logs in again.
     fn resolve_credentials(&self) -> Result<Option<Credentials>, String> {
         let requested = self.requested_base_url();
-        if let Ok(key) = std::env::var(KRAMLI_API_KEY_ENV) {
-            if !key.is_empty() {
-                return Ok(Some(Credentials {
-                    base_url: requested.unwrap_or_else(|| normalize_base_url(DEFAULT_BASE_URL)),
-                    api_key: key,
-                }));
-            }
+        if let Some(key) = std::env::var(KRAMLI_API_KEY_ENV)
+            .ok()
+            .filter(|key| !key.is_empty())
+        {
+            return Ok(Some(Credentials {
+                base_url: requested.unwrap_or_else(|| normalize_base_url(DEFAULT_BASE_URL)),
+                api_key: key,
+            }));
         }
         let Some(raw) = Self::keychain_api_key()? else {
             return Ok(None);
@@ -418,7 +438,7 @@ impl Config {
             url: normalize_base_url(base_url),
             key: key.to_string(),
         })
-        .map_err(|e| tr_args("config-store-key-error", &[("error", e.to_string())]))?;
+        .map_err(store_key_error)?;
         #[cfg(test)]
         {
             *TEST_KEYCHAIN_API_KEY
@@ -980,6 +1000,42 @@ mod tests {
     }
 
     #[kramli_test_macros::test]
+    fn with_env_set_removes_variables_that_were_unset_before() {
+        with_clean_config_env(|| {
+            const UNSET_VAR: &str = "KRAMLI_TEST_PREVIOUSLY_UNSET";
+            assert!(std::env::var(UNSET_VAR).is_err());
+            with_env_set(&[(UNSET_VAR, "1")], || {
+                assert_eq!(std::env::var(UNSET_VAR).as_deref(), Ok("1"));
+            });
+            assert!(std::env::var(UNSET_VAR).is_err());
+        });
+    }
+
+    #[kramli_test_macros::test]
+    fn credential_error_helpers_name_the_underlying_failure() {
+        let keychain = keychain_error(keyring::Error::NoEntry);
+        assert!(keychain.contains(&keyring::Error::NoEntry.to_string()));
+        let serialize_error = serde_json::from_str::<serde_json::Value>("{").unwrap_err();
+        let message = serialize_error.to_string();
+        assert!(store_key_error(serialize_error).contains(&message));
+    }
+
+    #[cfg(unix)]
+    #[kramli_test_macros::test]
+    fn restrict_to_owner_reports_missing_files_and_limits_existing_ones() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("kramli-perm-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create test dir");
+        let file = dir.join("config.json");
+        assert!(restrict_to_owner(&file).is_err());
+        fs::write(&file, "{}").expect("write test file");
+        restrict_to_owner(&file).expect("restrict permissions");
+        let mode = fs::metadata(&file).expect("metadata").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[kramli_test_macros::test]
     fn set_api_key_binds_the_key_to_the_chosen_server() {
         with_clean_config_env(|| {
             with_test_keychain(Ok(None), || {
@@ -988,13 +1044,15 @@ mod tests {
                 cfg.set_api_key("kramli_secret").expect("store key");
 
                 let stored = stored_test_keychain_value().expect("keychain value");
-                match parse_stored_entry(&stored) {
-                    StoredEntry::Bound(bound) => {
-                        assert_eq!(bound.url, "https://self-hosted.example");
-                        assert_eq!(bound.key, "kramli_secret");
-                    }
-                    StoredEntry::Legacy(_) => panic!("key must be stored with its URL"),
-                }
+                assert!(
+                    matches!(
+                        parse_stored_entry(&stored),
+                        StoredEntry::Bound(bound)
+                            if bound.url == "https://self-hosted.example"
+                                && bound.key == "kramli_secret"
+                    ),
+                    "key must be stored with its URL"
+                );
 
                 let fresh = config_file(None, None);
                 assert_eq!(fresh.base_url(), "https://self-hosted.example");
@@ -1042,6 +1100,52 @@ mod tests {
                 });
             });
         });
+    }
+
+    #[kramli_test_macros::test]
+    fn legacy_keychain_key_is_accepted_for_the_explicit_default_server() {
+        with_clean_config_env(|| {
+            with_test_keychain(Ok(Some("kramli_legacy".to_string())), || {
+                with_env_set(&[(KRAMLI_URL_ENV, DEFAULT_BASE_URL)], || {
+                    let cfg = config_file(None, None);
+                    assert_eq!(
+                        cfg.credentials().map(|c| c.api_key),
+                        Ok("kramli_legacy".to_string())
+                    );
+                });
+            });
+        });
+    }
+
+    #[kramli_test_macros::test]
+    fn empty_env_api_key_falls_through_to_the_keychain() {
+        with_clean_config_env(|| {
+            with_test_keychain(Ok(Some("kramli_legacy".to_string())), || {
+                with_env_set(&[(KRAMLI_API_KEY_ENV, "")], || {
+                    let cfg = config_file(None, None);
+                    assert_eq!(
+                        cfg.credentials().map(|c| c.api_key),
+                        Ok("kramli_legacy".to_string())
+                    );
+                });
+            });
+        });
+    }
+
+    #[kramli_test_macros::test]
+    fn parse_stored_entry_treats_malformed_or_incomplete_json_as_legacy() {
+        assert!(matches!(
+            parse_stored_entry("{not json"),
+            StoredEntry::Legacy(raw) if raw == "{not json"
+        ));
+        assert!(matches!(
+            parse_stored_entry(r#"{"key":"","url":"https://kramli.de"}"#),
+            StoredEntry::Legacy(_)
+        ));
+        assert!(matches!(
+            parse_stored_entry(r#"{"key":"k","url":" "}"#),
+            StoredEntry::Legacy(_)
+        ));
     }
 
     #[kramli_test_macros::test]

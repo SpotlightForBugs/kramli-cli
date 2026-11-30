@@ -180,6 +180,10 @@ impl ApiClient {
         for cert in Self::extra_root_certificates() {
             builder = builder.add_root_certificate(cert);
         }
+        Self::finish_http_client(builder)
+    }
+
+    fn finish_http_client(builder: reqwest::ClientBuilder) -> Result<Client, String> {
         builder
             .build()
             .map_err(|e| tr_args("api-http-client-error", &[("error", e.to_string())]))
@@ -1033,7 +1037,10 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    use super::{ApiClient, ResourceRequestKind, MAX_RESOURCE_BYTES};
+    use super::{
+        ApiClient, ResourceRequestKind, DEFAULT_RATE_LIMIT_MS, KRAMLI_RATE_LIMIT_MS_ENV,
+        MAX_RESOURCE_BYTES, MAX_SAME_ORIGIN_REDIRECTS,
+    };
     use crate::config::Config;
 
     struct TestResponse {
@@ -1883,5 +1890,115 @@ GdzaWItrbfAg0TSf4sxw5mkc4g==\n\
                 || formatted.contains("error trying to connect")
         );
         assert!(formatted.contains(':'));
+    }
+
+    #[kramli_test_macros::test]
+    fn read_rate_limit_interval_uses_valid_env_and_ignores_invalid_values() {
+        let read = |value: &str| {
+            crate::test_env::with_env_vars(&[(KRAMLI_RATE_LIMIT_MS_ENV, value)], || {
+                ApiClient::read_rate_limit_interval()
+            })
+        };
+        assert_eq!(read("25"), Duration::from_millis(25));
+        assert_eq!(read(" 40 "), Duration::from_millis(40));
+        assert_eq!(
+            read("not-a-number"),
+            Duration::from_millis(DEFAULT_RATE_LIMIT_MS)
+        );
+        assert_eq!(read("-5"), Duration::from_millis(DEFAULT_RATE_LIMIT_MS));
+    }
+
+    #[kramli_test_macros::test]
+    fn finish_http_client_reports_builder_failures() {
+        let broken = Client::builder().use_preconfigured_tls(5_u32);
+        assert!(ApiClient::finish_http_client(broken).is_err());
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn same_origin_redirect_loops_stop_after_the_redirect_limit() {
+        let api = TcpListener::bind("127.0.0.1:0").await.expect("bind api");
+        let base_url = format!("http://{}", api.local_addr().expect("api address"));
+        let api_task = tokio::spawn(async move {
+            let mut served = 0_usize;
+            while let Ok(Ok((mut stream, _))) =
+                tokio::time::timeout(Duration::from_millis(500), api.accept()).await
+            {
+                let _ = read_http_request(&mut stream).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 302 Found\r\nLocation: /api/again\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                served += 1;
+            }
+            served
+        });
+
+        let client = redirecting_client(&base_url);
+        let result: Result<Value, String> = client.get("/start").await;
+        let served = api_task.await.expect("api task");
+
+        assert!(result.is_err(), "a redirect loop must fail");
+        assert_eq!(served, MAX_SAME_ORIGIN_REDIRECTS);
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn read_limited_bytes_reports_truncated_bodies() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind server");
+        let url = format!("http://{}/file", listener.local_addr().expect("address"));
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let _ = read_http_request(&mut stream).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nshort",
+                )
+                .await;
+        });
+        let response = Client::new().get(&url).send().await.expect("response head");
+        let result = ApiClient::read_limited_bytes(response, 1024).await;
+        server.await.expect("server task");
+        assert!(result.is_err(), "a truncated body must be an error");
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn lists_with_folder_names_fills_missing_names_from_folders() {
+        let (api, server) = api_with_responses(vec![
+            TestResponse::json(json!([
+                {"id": 1, "name": "Groceries", "folder_id": 7},
+                {"id": 2, "name": "Loose"}
+            ])),
+            TestResponse::json(json!([{"id": 7, "name": "Home"}])),
+        ])
+        .await;
+        let lists = api.lists_with_folder_names().await.expect("lists");
+        server.await.expect("server finished");
+        assert_eq!(lists[0].folder_name.as_deref(), Some("Home"));
+        assert_eq!(lists[1].folder_name, None);
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn lists_with_folder_names_keeps_lists_when_folder_lookup_fails() {
+        let (api, server) = api_with_responses(vec![
+            TestResponse::json(json!([{"id": 1, "name": "Groceries", "folder_id": 7}])),
+            TestResponse::status(500, b"boom"),
+        ])
+        .await;
+        let lists = api.lists_with_folder_names().await.expect("lists");
+        server.await.expect("server finished");
+        assert_eq!(lists.len(), 1);
+        assert_eq!(lists[0].folder_name, None);
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn lists_with_folder_names_skips_folder_lookup_when_names_exist() {
+        let (api, server) = api_with_responses(vec![TestResponse::json(json!([
+            {"id": 1, "name": "Groceries", "folder_id": 7, "folder_name": "Home"}
+        ]))])
+        .await;
+        let lists = api.lists_with_folder_names().await.expect("lists");
+        let requests = server.await.expect("server finished");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(lists[0].folder_name.as_deref(), Some("Home"));
     }
 }

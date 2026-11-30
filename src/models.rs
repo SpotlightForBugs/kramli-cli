@@ -673,8 +673,8 @@ impl SearchResponse {
 #[cfg(test)]
 mod tests {
     use super::{
-        fill_folder_names, ApiKey, ApiKeyScopes, Folder, Profile, SearchResponse, SearchResults,
-        ShoppingList,
+        fill_folder_names, parse_health_goal_parts, ApiKey, ApiKeyScopes, Folder, Profile,
+        SearchResponse, SearchResults, ShoppingList,
     };
 
     fn folder(id: i64, name: &str, parent: Option<i64>) -> Folder {
@@ -694,6 +694,17 @@ mod tests {
             "folder_name": folder_name,
         }))
         .expect("list fixture should deserialize")
+    }
+
+    #[kramli_test_macros::test]
+    fn parse_health_goal_parts_requires_a_metric_for_workout_type() {
+        assert!(parse_health_goal_parts(None, None, Some("running".to_string())).is_err());
+        assert!(parse_health_goal_parts(None, Some(3.0), None).is_err());
+        assert!(
+            parse_health_goal_parts(Some("  ".to_string()), None, Some("  ".to_string()))
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[kramli_test_macros::test]

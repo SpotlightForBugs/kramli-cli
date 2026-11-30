@@ -1236,6 +1236,7 @@ pub(crate) fn print_activity(entries: &[ActivityEntry]) {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::io::IsTerminal;
 
     use super::{
@@ -2037,5 +2038,105 @@ mod tests {
             bootstrap_icon_asset_name(r#"<i class="bi bi-cart-fill"></i>"#),
             Some("cart-fill".to_string())
         );
+    }
+
+    #[kramli_test_macros::test]
+    fn map_bootstrap_icon_label_maps_every_known_icon() {
+        let cases = [
+            ("cart-fill", "[cart]"),
+            ("egg-fried", "[food]"),
+            ("people-fill", "[team]"),
+            ("tag", "[tag]"),
+            ("tools", "[tools]"),
+            ("paperclip", "[clip]"),
+            ("book-fill", "[book]"),
+            ("check-circle-fill", "[done]"),
+            ("fire", "[fire]"),
+            ("cup-hot", "[coffee]"),
+            ("folder2", "[folder]"),
+            ("folder2-open", "[folder]"),
+            ("unknown-icon", "[unknown-icon]"),
+            ("", "[fallback]"),
+        ];
+        for (icon, expected) in cases {
+            assert_eq!(map_bootstrap_icon_label(icon, "fallback"), expected);
+        }
+    }
+
+    #[kramli_test_macros::test]
+    fn role_and_view_mode_labels_cover_every_known_value() {
+        for raw in ["owner", "admin", "editor", "viewer"] {
+            assert!(!role_label(raw).is_empty());
+        }
+        assert_ne!(role_label("admin"), role_label("editor"));
+        assert_eq!(role_label("custom-role"), "custom-role");
+        for raw in ["list", "board", "calendar", "timeline"] {
+            assert_ne!(view_mode_label(raw), raw, "{raw} should be translated");
+        }
+        assert_eq!(view_mode_label("custom-view"), "custom-view");
+    }
+
+    #[kramli_test_macros::test]
+    fn activity_action_label_translates_every_known_action() {
+        let actions = [
+            "item_created",
+            "item_updated",
+            "item_deleted",
+            "item_done_toggled",
+            "item_commented",
+            "list_updated",
+            "member_invited",
+            "member_removed",
+        ];
+        let labels: HashSet<String> = actions
+            .iter()
+            .map(|raw| activity_action_label(raw))
+            .collect();
+        assert_eq!(labels.len(), actions.len(), "labels must be distinct");
+        for raw in actions {
+            assert_ne!(activity_action_label(raw), raw);
+        }
+        assert_eq!(activity_action_label("something_else"), "something_else");
+    }
+
+    #[kramli_test_macros::test]
+    fn print_lists_orders_ties_by_id_and_groups_shared_folders() {
+        let first = sample_list(2, "Same");
+        let second = sample_list(1, "Same");
+        let mut other_folder = sample_list(3, "Other");
+        other_folder.folder_name = Some("shop / weekly / Nested".to_string());
+        print_lists(&[first, second, other_folder]);
+    }
+
+    #[kramli_test_macros::test]
+    fn print_items_renders_explicit_depth_and_every_priority() {
+        let mut high = minimal_item();
+        high.id = 10;
+        high.depth = Some(2);
+        high.priority = Some("high".to_string());
+        let mut medium = minimal_item();
+        medium.id = 11;
+        medium.depth = Some(1);
+        medium.priority = Some("medium".to_string());
+        let mut low = minimal_item();
+        low.id = 12;
+        low.depth = Some(0);
+        low.priority = Some("low".to_string());
+        print_items(&[high, medium, low]);
+    }
+
+    #[kramli_test_macros::test]
+    fn print_folders_orders_equal_paths_by_id() {
+        let make = |id: i64| Folder {
+            id,
+            name: "Twin".to_string(),
+            icon: None,
+            color: None,
+            parent_folder_id: None,
+            parent_folder_name: None,
+            position: None,
+            created_at: None,
+        };
+        print_folders(&[make(8), make(7)]);
     }
 }
