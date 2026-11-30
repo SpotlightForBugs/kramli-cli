@@ -2910,7 +2910,7 @@ impl App {
         }
         body.insert(
             "priority".to_string(),
-            Value::String(editor.priority.trim().to_string()),
+            Value::String(crate::cli::parse_priority(&editor.priority)?),
         );
         body.insert("tags".to_string(), tags_value(&editor.tags));
         if editor.mode == EditorMode::Create || current_progress != progress {
@@ -9050,6 +9050,8 @@ mod tests {
             image_url: None,
             image_filename: None,
             attachments: None,
+            user_id: None,
+            last_edited_by: None,
             is_habit: None,
             health_goal: None,
             health_last_value: None,
@@ -13106,6 +13108,8 @@ mod tests {
             image_url: None,
             image_filename: None,
             attachments: None,
+            user_id: None,
+            last_edited_by: None,
             is_habit: None,
             health_goal: None,
             health_last_value: None,

@@ -366,7 +366,7 @@ impl Config {
                 }));
             }
         }
-        let Some(raw) = Self::keychain_api_key()? else {
+        let Some(raw) = Self::stored_secret()? else {
             return Ok(None);
         };
         match parse_stored_entry(&raw) {
@@ -412,6 +412,86 @@ impl Config {
             .map(|credentials| credentials.api_key)
     }
 
+    /// Path of the owner-only credentials file used when no OS keychain is available.
+    pub(crate) fn credentials_file_path() -> PathBuf {
+        #[cfg(test)]
+        if std::env::var(KRAMLI_CONFIG_PATH_ENV).is_err() {
+            return std::env::temp_dir()
+                .join("kramli-unconfigured-test-credentials")
+                .join("credentials.json");
+        }
+        Self::path().with_file_name("credentials.json")
+    }
+
+    fn read_credentials_file() -> Option<String> {
+        let raw = fs::read_to_string(Self::credentials_file_path()).ok()?;
+        let trimmed = raw.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    }
+
+    fn write_credentials_file(payload: &str) -> Result<(), String> {
+        let path = Self::credentials_file_path();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| tr_args("config-create-dir-error", &[("error", e.to_string())]))?;
+        }
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let _ = fs::remove_file(&path);
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+                .map_err(|e| tr_args("config-store-key-error", &[("error", e.to_string())]))?;
+            file.write_all(payload.as_bytes())
+                .map_err(|e| tr_args("config-store-key-error", &[("error", e.to_string())]))?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+                .map_err(|e| tr_args("config-permissions-error", &[("error", e.to_string())]))?;
+        }
+        #[cfg(not(unix))]
+        {
+            fs::write(&path, payload)
+                .map_err(|e| tr_args("config-store-key-error", &[("error", e.to_string())]))?;
+        }
+        Ok(())
+    }
+
+    fn remove_credentials_file() {
+        let _ = fs::remove_file(Self::credentials_file_path());
+    }
+
+    /// Stored credential payload: the OS keychain first, then the credentials file used on
+    /// headless machines. A keychain error is only reported when the file has nothing either.
+    fn stored_secret() -> Result<Option<String>, String> {
+        match Self::keychain_api_key() {
+            Ok(Some(raw)) => Ok(Some(raw)),
+            Ok(None) => Ok(Self::read_credentials_file()),
+            Err(error) => Self::read_credentials_file().map_or(Err(error), |raw| Ok(Some(raw))),
+        }
+    }
+
+    #[cfg(test)]
+    fn keychain_store(payload: &str) -> Result<(), String> {
+        let mut slot = TEST_KEYCHAIN_API_KEY
+            .lock()
+            .expect("keychain test lock poisoned");
+        if let Some(Err(error)) = slot.as_ref() {
+            return Err(error.clone());
+        }
+        *slot = Some(Ok(Some(payload.to_string())));
+        Ok(())
+    }
+
+    #[cfg(not(test))]
+    fn keychain_store(payload: &str) -> Result<(), String> {
+        Self::keyring_entry(KEYRING_API_KEY)?
+            .set_password(payload)
+            .map_err(|e| tr_args("config-store-key-error", &[("error", e.to_string())]))
+    }
+
     fn store_entry(base_url: &str, key: &str) -> Result<(), String> {
         let payload = serde_json::to_string(&StoredCredentials {
             v: STORED_CREDENTIALS_VERSION,
@@ -419,34 +499,43 @@ impl Config {
             key: key.to_string(),
         })
         .map_err(|e| tr_args("config-store-key-error", &[("error", e.to_string())]))?;
-        #[cfg(test)]
-        {
-            *TEST_KEYCHAIN_API_KEY
-                .lock()
-                .expect("keychain test lock poisoned") = Some(Ok(Some(payload)));
-            Ok(())
-        }
-        #[cfg(not(test))]
-        {
-            Self::keyring_entry(KEYRING_API_KEY)?
-                .set_password(&payload)
-                .map_err(|e| tr_args("config-store-key-error", &[("error", e.to_string())]))
+        match Self::keychain_store(&payload) {
+            Ok(()) => {
+                Self::remove_credentials_file();
+                Ok(())
+            }
+            Err(keychain_error) => {
+                Self::write_credentials_file(&payload).map_err(|_| keychain_error)?;
+                eprintln!(
+                    "{}",
+                    tr_args(
+                        "config-key-stored-in-file",
+                        &[("path", Self::credentials_file_path().display().to_string())]
+                    )
+                );
+                Ok(())
+            }
         }
     }
 
-    /// Store an API key in the OS keychain, bound to the server it was created for.
+    /// Store an API key in the OS keychain (or the owner-only credentials file when the keychain
+    /// is unavailable), bound to the server it was created for.
     pub(crate) fn set_api_key(&self, key: &str) -> Result<(), String> {
         Self::store_entry(&self.base_url(), key)
     }
 
-    /// Delete the stored API key from the OS keychain.
+    /// Delete the stored API key from the OS keychain and the credentials file.
     pub(crate) fn delete_api_key(&self) -> Result<(), String> {
+        Self::remove_credentials_file();
         #[cfg(test)]
         {
-            *TEST_KEYCHAIN_API_KEY
+            let mut slot = TEST_KEYCHAIN_API_KEY
                 .lock()
-                .expect("keychain test lock poisoned") = Some(Ok(None));
-            return Ok(());
+                .expect("keychain test lock poisoned");
+            if !matches!(slot.as_ref(), Some(Err(_))) {
+                *slot = Some(Ok(None));
+            }
+            Ok(())
         }
         #[cfg(not(test))]
         {
@@ -471,6 +560,13 @@ impl Config {
     /// Return whether an API key is available for the resolved server.
     pub(crate) fn has_api_key(&self) -> bool {
         self.api_key().is_some()
+    }
+
+    /// True when the stored key comes from the credentials file rather than the keychain.
+    pub(crate) fn api_key_from_file(&self) -> bool {
+        !self.api_key_from_env()
+            && Self::keychain_api_key().ok().flatten().is_none()
+            && Self::read_credentials_file().is_some()
     }
 
     /// True when the API key was provided via env var (not keychain).
@@ -541,6 +637,7 @@ mod tests {
             .join("kramli-clean-config-test")
             .join(format!("{}-config.json", std::process::id()));
         let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path.with_file_name("credentials.json"));
         let result = with_env_vars(
             &[
                 (KRAMLI_URL_ENV, ""),
@@ -560,6 +657,7 @@ mod tests {
             ],
             f,
         );
+        let _ = fs::remove_file(path.with_file_name("credentials.json"));
         let _ = fs::remove_file(path);
         result
     }
@@ -870,6 +968,85 @@ mod tests {
                 let cfg = config_file(None, None);
                 assert_eq!(cfg.api_key(), None);
                 assert_eq!(cfg.credentials(), Err(tr("config-not-logged-in")));
+            });
+        });
+    }
+
+    #[kramli_test_macros::test]
+    fn failing_keychain_falls_back_to_an_owner_only_credentials_file() {
+        with_clean_config_env(|| {
+            with_test_keychain(Err("no secret service".to_string()), || {
+                let cfg = config_file(None, None);
+                cfg.set_api_key("headless-key")
+                    .expect("file fallback should store the key");
+                let path = Config::credentials_file_path();
+                assert!(path.exists());
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = fs::metadata(&path).expect("metadata").permissions().mode();
+                    assert_eq!(mode & 0o777, 0o600);
+                }
+                let loaded = config_file(None, None);
+                assert!(loaded.api_key_from_file());
+                assert_eq!(
+                    loaded.credentials(),
+                    Ok(Credentials {
+                        base_url: normalize_base_url(DEFAULT_BASE_URL),
+                        api_key: "headless-key".to_string(),
+                    })
+                );
+                loaded.delete_api_key().expect("delete");
+                assert!(!path.exists());
+                assert!(loaded.credentials().is_err());
+            });
+        });
+    }
+
+    #[kramli_test_macros::test]
+    fn credentials_file_keeps_the_key_bound_to_its_server() {
+        with_clean_config_env(|| {
+            with_test_keychain(Err("no secret service".to_string()), || {
+                let cfg = Config {
+                    url_override: Some("https://self-hosted.example".to_string()),
+                    ..Config::default()
+                };
+                cfg.set_api_key("bound-key").expect("store");
+                let other = Config {
+                    url_override: Some("https://attacker.example".to_string()),
+                    ..Config::default()
+                };
+                let error = other
+                    .credentials()
+                    .expect_err("different server must be refused");
+                assert!(error.contains("self-hosted.example"), "{error}");
+                let same = Config {
+                    url_override: Some("https://self-hosted.example/".to_string()),
+                    ..Config::default()
+                };
+                assert_eq!(
+                    same.credentials().map(|c| c.api_key),
+                    Ok("bound-key".to_string())
+                );
+            });
+        });
+    }
+
+    #[kramli_test_macros::test]
+    fn working_keychain_replaces_a_stale_credentials_file() {
+        with_clean_config_env(|| {
+            with_test_keychain(Err("no secret service".to_string()), || {
+                config_file(None, None)
+                    .set_api_key("old")
+                    .expect("file store");
+            });
+            assert!(Config::credentials_file_path().exists());
+            with_test_keychain(Ok(None), || {
+                config_file(None, None)
+                    .set_api_key("new")
+                    .expect("keychain store");
+                assert!(!Config::credentials_file_path().exists());
+                assert_eq!(config_file(None, None).api_key().as_deref(), Some("new"));
             });
         });
     }

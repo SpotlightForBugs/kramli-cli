@@ -1026,6 +1026,8 @@ mod tests {
             image_url: None,
             image_filename: None,
             attachments: None,
+            user_id: None,
+            last_edited_by: None,
             is_habit: None,
             health_goal: None,
             health_last_value: None,
@@ -1564,6 +1566,8 @@ mod tests {
                 health_threshold: None,
                 health_workout_type: None,
                 clear_health_goal: false,
+                parent: None,
+                no_parent: false,
             }),
         };
 
@@ -1936,6 +1940,140 @@ mod tests {
         .await;
     }
 
+    #[kramli_test_macros::test]
+    fn parse_priority_normalizes_clears_and_rejects_values() {
+        assert_eq!(parse_priority(" HIGH "), Ok("high".to_string()));
+        assert_eq!(parse_priority("Medium"), Ok("medium".to_string()));
+        assert_eq!(parse_priority("low"), Ok("low".to_string()));
+        assert_eq!(parse_priority("none"), Ok(String::new()));
+        assert_eq!(parse_priority(""), Ok(String::new()));
+        let error = parse_priority("urgent").expect_err("unknown priority must be rejected");
+        assert!(
+            error.contains("urgent") && error.contains("high"),
+            "{error}"
+        );
+        assert!(
+            Cli::try_parse_from(["kramli", "items", "add", "5", "Milk", "--priority", "max"])
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["kramli", "items", "update", "5", "--priority", "none"]).is_ok()
+        );
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn items_update_sends_parent_and_clears_it_with_no_parent() {
+        let preview = |args: &[&str]| {
+            let mut argv = vec!["kramli", "--dry-run", "items", "update", "9"];
+            argv.extend_from_slice(args);
+            let cli = Cli::try_parse_from(argv).expect("update flags should parse");
+            async move {
+                dry_run_requests_for_command(&cli.command.expect("command"))
+                    .await
+                    .expect("preview should succeed")
+                    .expect("items update has a preview")
+            }
+        };
+        let reparent = preview(&["--parent", "3"]).await;
+        assert_eq!(reparent[0].method, "PUT");
+        assert_eq!(reparent[0].path, "/api/items/9");
+        assert_eq!(
+            reparent[0]
+                .body
+                .as_ref()
+                .and_then(|body| body.get("parent_item_id")),
+            Some(&json!(3))
+        );
+        let detach = preview(&["--no-parent"]).await;
+        assert_eq!(
+            detach[0]
+                .body
+                .as_ref()
+                .and_then(|body| body.get("parent_item_id")),
+            Some(&Value::Null)
+        );
+        assert!(Cli::try_parse_from([
+            "kramli",
+            "items",
+            "update",
+            "9",
+            "--parent",
+            "3",
+            "--no-parent"
+        ])
+        .is_err());
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn resolve_user_refs_skips_the_network_for_numeric_ids_and_resolves_names() {
+        let closed = ApiClient::for_tests("http://127.0.0.1:9");
+        assert_eq!(
+            resolve_user_refs(
+                &closed,
+                Scope::List(7),
+                &["4".to_string(), " 5 ".to_string(), String::new()]
+            )
+            .await,
+            Ok(vec![4, 5])
+        );
+
+        let members = json!([
+            {"user_id": 4, "display_name": "Ada", "email": "ada@example.test", "kramli_id": "ada"},
+            {"user_id": 6, "display_name": "Bob", "email": "bob@example.test"},
+            {"user_id": 7, "display_name": "Bob", "email": "bob2@example.test"}
+        ])
+        .to_string();
+        let (api, requests) = api_with_responses(vec![members.clone()]).await;
+        assert_eq!(
+            resolve_user_refs(
+                &api,
+                Scope::List(7),
+                &[
+                    "@ada".to_string(),
+                    "bob2@example.test".to_string(),
+                    "3".to_string()
+                ]
+            )
+            .await,
+            Ok(vec![4, 7, 3])
+        );
+        assert_eq!(
+            requests.await.expect("server should finish"),
+            vec!["GET /api/lists/7/members HTTP/1.1"]
+        );
+
+        let (api, requests) = api_with_responses(vec![members.clone()]).await;
+        let ambiguous = resolve_user_refs(&api, Scope::List(7), &["Bob".to_string()])
+            .await
+            .expect_err("two Bobs must be ambiguous");
+        assert!(ambiguous.contains("Bob"), "{ambiguous}");
+        requests.await.expect("server should finish");
+
+        let (api, requests) = api_with_responses(vec![members]).await;
+        let missing = resolve_user_refs(&api, Scope::List(7), &["Zed".to_string()])
+            .await
+            .expect_err("unknown member must fail instead of being dropped");
+        assert!(missing.contains("Zed"), "{missing}");
+        requests.await.expect("server should finish");
+
+        let (api, requests) = api_with_responses(vec![
+            json!({"id": 9, "list_id": 7, "text": "Milk"}).to_string(),
+            json!([{"user_id": 4, "display_name": "Ada", "kramli_id": "ada"}]).to_string(),
+        ])
+        .await;
+        assert_eq!(
+            resolve_user_refs(&api, Scope::Item(9), &["ada".to_string()]).await,
+            Ok(vec![4])
+        );
+        assert_eq!(
+            requests.await.expect("server should finish"),
+            vec![
+                "GET /api/items/9 HTTP/1.1",
+                "GET /api/lists/7/members HTTP/1.1"
+            ]
+        );
+    }
+
     #[kramli_test_macros::tokio_test]
     async fn explicit_invite_inspection_propagates_server_failures() {
         let (base_url, requests) = server_with_status(410, r#"{"error":"expired"}"#).await;
@@ -2007,6 +2145,7 @@ mod tests {
                 newest: true,
                 oldest: false,
                 limit: Some(1),
+                filters: ItemFilterArgs::default(),
             },
         )
         .await
@@ -2030,7 +2169,7 @@ mod tests {
                 tags: Some("fresh, dairy".to_string()),
                 notes: Some("remember".to_string()),
                 parent: Some(3),
-                assign: Some("1, nope, 2".to_string()),
+                assign: Some("1, 2".to_string()),
                 color: Some("#ffffff".to_string()),
                 progress: Some("Open".to_string()),
                 habit: None,
@@ -2067,6 +2206,8 @@ mod tests {
                 health_threshold: None,
                 health_workout_type: None,
                 clear_health_goal: false,
+                parent: None,
+                no_parent: false,
             },
         )
         .await
@@ -2119,6 +2260,8 @@ mod tests {
                 health_threshold: None,
                 health_workout_type: None,
                 clear_health_goal: false,
+                parent: None,
+                no_parent: false,
             },
         )
         .await
@@ -2226,6 +2369,8 @@ mod tests {
                     health_threshold: None,
                     health_workout_type: None,
                     clear_health_goal: false,
+                    parent: None,
+                    no_parent: false,
                 },
             )
             .await
@@ -2286,6 +2431,8 @@ mod tests {
                 image_url: None,
                 image_filename: None,
                 attachments: None,
+                user_id: None,
+                last_edited_by: None,
                 is_habit: None,
                 health_goal: None,
                 health_last_value: None,
@@ -2344,6 +2491,7 @@ mod tests {
                     newest: false,
                     oldest: false,
                     limit: None,
+                    filters: ItemFilterArgs::default(),
                 },
             )
             .await
@@ -2433,6 +2581,7 @@ mod tests {
                         newest: false,
                         oldest: false,
                         limit: None,
+                        filters: ItemFilterArgs::default(),
                     },
                     true,
                 )
@@ -2494,6 +2643,8 @@ mod tests {
                         health_threshold: None,
                         health_workout_type: None,
                         clear_health_goal: false,
+                        parent: None,
+                        no_parent: false,
                     },
                     true,
                 )
@@ -2961,6 +3112,7 @@ mod tests {
                             newest: false,
                             oldest: true,
                             limit: None,
+                            filters: ItemFilterArgs::default(),
                         }),
                     },
                     true,
@@ -4023,6 +4175,7 @@ mod tests {
                         newest: false,
                         oldest: false,
                         limit: None,
+                        filters: ItemFilterArgs::default(),
                     },
                     false,
                 )
@@ -4065,6 +4218,7 @@ mod tests {
                         newest: false,
                         oldest: false,
                         limit: None,
+                        filters: ItemFilterArgs::default(),
                     },
                     true,
                 )
@@ -4290,6 +4444,7 @@ mod tests {
                 newest: false,
                 oldest: false,
                 limit: None,
+                filters: ItemFilterArgs::default(),
             }),
         })
         .await
@@ -4431,6 +4586,7 @@ mod tests {
                             newest: false,
                             oldest: false,
                             limit: None,
+                            filters: ItemFilterArgs::default(),
                         }),
                     },
                     CommandContext {
@@ -5447,6 +5603,8 @@ mod tests {
             health_threshold: None,
             health_workout_type: None,
             clear_health_goal: false,
+            parent: None,
+            no_parent: false,
         })
         .expect("item update dry-run should build")
         .expect("item update should be dry-runnable");
@@ -6948,7 +7106,7 @@ mod tests {
     }
 }
 
-#[derive(Subcommand)]
+#[derive(Subcommand, Clone)]
 /// Item management subcommands.
 pub(crate) enum ItemCmd {
     /// List all items in a list
@@ -6977,6 +7135,8 @@ pub(crate) enum ItemCmd {
         /// Limit number of returned items after filtering/sorting
         #[arg(long)]
         limit: Option<usize>,
+        #[command(flatten)]
+        filters: ItemFilterArgs,
     },
     /// Show item details (notes, images, comments)
     Show { id: i64 },
@@ -7006,7 +7166,8 @@ pub(crate) enum ItemCmd {
         /// Travel time in minutes (independent from reminders)
         #[arg(long, alias = "travel-time", alias = "wegzeit")]
         travel_time_minutes: Option<i64>,
-        #[arg(short, long)]
+        /// Priority: high, medium, low (update: none clears it)
+        #[arg(short, long, value_parser = parse_priority)]
         priority: Option<String>,
         #[arg(short, long)]
         tags: Option<String>,
@@ -7062,7 +7223,8 @@ pub(crate) enum ItemCmd {
         /// Travel time in minutes (independent from reminders)
         #[arg(long, alias = "travel-time", alias = "wegzeit")]
         travel_time_minutes: Option<i64>,
-        #[arg(short, long)]
+        /// Priority: high, medium, low (none clears it)
+        #[arg(short, long, value_parser = parse_priority)]
         priority: Option<String>,
         #[arg(long)]
         tags: Option<String>,
@@ -7092,6 +7254,12 @@ pub(crate) enum ItemCmd {
         /// Clear any Health goal on the item
         #[arg(long)]
         clear_health_goal: bool,
+        /// Move the item under this parent item (same list)
+        #[arg(long, conflicts_with = "no_parent")]
+        parent: Option<i64>,
+        /// Move the item back to the top level
+        #[arg(long)]
+        no_parent: bool,
     },
     /// Toggle an item between done and not done
     #[command(alias = "check")]
@@ -7552,7 +7720,21 @@ async fn dry_run_requests_for_command(
 ) -> Result<Option<Vec<DryRunRequest>>, String> {
     match command {
         Commands::Lists { action } => dry_run_requests_for_list_cmd(action).await,
-        Commands::Items { action } => dry_run_requests_for_item_cmd(action),
+        Commands::Items { action } => {
+            let mut resolved = (**action).clone();
+            match &mut resolved {
+                ItemCmd::Add {
+                    list_id, assign, ..
+                } => {
+                    *assign = preview_assign_arg(Scope::List(*list_id), assign.take()).await?;
+                }
+                ItemCmd::Update { id, assign, .. } => {
+                    *assign = preview_assign_arg(Scope::Item(*id), assign.take()).await?;
+                }
+                _ => {}
+            }
+            dry_run_requests_for_item_cmd(&resolved)
+        }
         Commands::Folders { action } => dry_run_requests_for_folder_cmd(action),
         Commands::Members { action } => Ok(dry_run_requests_for_member_cmd(action)),
         Commands::Keys { action } => Ok(dry_run_requests_for_key_cmd(action)),
@@ -7783,6 +7965,8 @@ fn dry_run_requests_for_item_cmd(cmd: &ItemCmd) -> Result<Option<Vec<DryRunReque
             health_threshold,
             health_workout_type,
             clear_health_goal,
+            parent,
+            no_parent,
         } => {
             let body = build_item_update_payload(ItemUpdateArgs {
                 id: *id,
@@ -7807,6 +7991,8 @@ fn dry_run_requests_for_item_cmd(cmd: &ItemCmd) -> Result<Option<Vec<DryRunReque
                 health_threshold: *health_threshold,
                 health_workout_type: health_workout_type.clone(),
                 clear_health_goal: *clear_health_goal,
+                parent: *parent,
+                no_parent: *no_parent,
             })?;
             Ok(Some(vec![dry_run_request(
                 "PUT",
@@ -8228,6 +8414,14 @@ async fn run_login(url: Option<String>) -> Result<(), String> {
 
 #[cfg(not(test))]
 fn prompt_api_key() -> Result<String, String> {
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() {
+        let mut line = String::new();
+        std::io::stdin()
+            .read_line(&mut line)
+            .map_err(|e| tr_args("cli-input-error", &[("error", e.to_string())]))?;
+        return Ok(line.trim().to_string());
+    }
     dialoguer::Password::new()
         .with_prompt(tr("cli-api-key-label"))
         .interact()
@@ -8309,7 +8503,9 @@ where
                 println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
             } else {
                 println!("{} {} {}", "✓".green(), tr("cli-logged-in-as"), name.bold());
-                println!("  {}", tr("cli-api-key-stored"));
+                if !Config::credentials_file_path().exists() {
+                    println!("  {}", tr("cli-api-key-stored"));
+                }
             }
         }
         Err(e) => {
@@ -8363,6 +8559,8 @@ async fn run_status(as_json: bool) -> Result<(), String> {
         println!("{}        {}", tr("label-server"), cfg.base_url());
         let src = if cfg.api_key_from_env() {
             tr("cli-key-source-env")
+        } else if cfg.api_key_from_file() {
+            tr("cli-key-source-file")
         } else {
             tr("cli-key-source-keychain")
         };
@@ -8399,6 +8597,154 @@ async fn run_status(as_json: bool) -> Result<(), String> {
         println!("  {}", tr("cli-login-hint"));
     }
     Ok(())
+}
+
+/// Attribute filters for `items list`.
+#[derive(clap::Args, Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ItemFilterArgs {
+    /// Only items with this tag
+    #[arg(long, conflicts_with = "untagged")]
+    pub(crate) tag: Option<String>,
+    /// Only items without tags
+    #[arg(long)]
+    pub(crate) untagged: bool,
+    /// Only direct children of this item
+    #[arg(long, conflicts_with = "top_level")]
+    pub(crate) parent: Option<i64>,
+    /// Only top-level items
+    #[arg(long)]
+    pub(crate) top_level: bool,
+    /// Only items assigned to this member (ID, @handle, email or name)
+    #[arg(long)]
+    pub(crate) assignee: Option<String>,
+    /// Only items with this priority (high, medium, low, none)
+    #[arg(long, value_parser = parse_priority)]
+    pub(crate) priority: Option<String>,
+}
+
+impl ItemFilterArgs {
+    async fn into_filter(
+        self,
+        api: &ApiClient,
+        list_id: i64,
+    ) -> Result<crate::models::ItemAttributeFilter, String> {
+        let assignee = match self.assignee.as_deref() {
+            Some(reference) => {
+                let ids =
+                    resolve_user_refs(api, Scope::List(list_id), &[reference.to_string()]).await?;
+                ids.first().copied()
+            }
+            None => None,
+        };
+        Ok(crate::models::ItemAttributeFilter {
+            tag: self.tag,
+            untagged: self.untagged,
+            parent: self.parent,
+            top_level: self.top_level,
+            assignee,
+            priority: self.priority,
+        })
+    }
+}
+
+/// What the member lookup for user references is scoped to.
+pub(crate) enum Scope {
+    List(i64),
+    Item(i64),
+}
+
+/// Resolve user references (numeric ids, `@handle`, email, display name) to ids.
+///
+/// All-numeric input never touches the network. Anything else is matched
+/// against the members of the list so an unknown or ambiguous name fails
+/// instead of being dropped.
+pub(crate) async fn resolve_user_refs(
+    api: &ApiClient,
+    scope: Scope,
+    references: &[String],
+) -> Result<Vec<i64>, String> {
+    let mut members: Option<Vec<Member>> = None;
+    let mut ids = Vec::with_capacity(references.len());
+    for reference in references {
+        let reference = reference.trim();
+        if reference.is_empty() {
+            continue;
+        }
+        if let Ok(id) = reference.parse::<i64>() {
+            ids.push(id);
+            continue;
+        }
+        if members.is_none() {
+            let list_id = match scope {
+                Scope::List(id) => id,
+                Scope::Item(item_id) => {
+                    let item: ListItem = api.get(&format!("/items/{item_id}")).await?;
+                    item.list_id.ok_or_else(|| {
+                        tr_args("cli-item-not-found", &[("id", item_id.to_string())])
+                    })?
+                }
+            };
+            members = Some(api.get(&format!("/lists/{list_id}/members")).await?);
+        }
+        ids.push(Member::resolve_user_id(
+            members.as_deref().unwrap_or_default(),
+            reference,
+        )?);
+    }
+    Ok(ids)
+}
+
+/// Dry-run variant: numeric-only input needs no lookup, names need a read-only
+/// member fetch so the preview shows the ids that would be sent.
+async fn preview_assign_arg(scope: Scope, raw: Option<String>) -> Result<Option<String>, String> {
+    let needs_lookup = raw.as_deref().is_some_and(|value| {
+        value
+            .split(',')
+            .map(str::trim)
+            .any(|part| !part.is_empty() && part.parse::<i64>().is_err())
+    });
+    if !needs_lookup {
+        return Ok(raw);
+    }
+    let api = get_api()?;
+    normalize_assign_arg(&api, scope, raw).await
+}
+
+/// Turn a comma-separated `--assign` value into numeric ids, resolving names.
+async fn normalize_assign_arg(
+    api: &ApiClient,
+    scope: Scope,
+    raw: Option<String>,
+) -> Result<Option<String>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let references: Vec<String> = raw.split(',').map(|part| part.trim().to_string()).collect();
+    let ids = resolve_user_refs(api, scope, &references).await?;
+    Ok(Some(
+        ids.iter().map(i64::to_string).collect::<Vec<_>>().join(","),
+    ))
+}
+
+pub(crate) const ITEM_PRIORITIES: [&str; 3] = ["high", "medium", "low"];
+
+/// Normalize a priority argument. `none` and empty input yield an empty string,
+/// which clears the priority on update and is omitted on create.
+pub(crate) fn parse_priority(raw: &str) -> Result<String, String> {
+    let value = raw.trim().to_lowercase();
+    if value.is_empty() || value == "none" {
+        return Ok(String::new());
+    }
+    if ITEM_PRIORITIES.contains(&value.as_str()) {
+        return Ok(value);
+    }
+    Err(tr_args(
+        "cli-priority-invalid",
+        &[
+            ("value", raw.trim().to_string()),
+            ("allowed", ITEM_PRIORITIES.join(", ")),
+        ],
+    ))
 }
 
 fn get_api() -> Result<ApiClient, String> {
@@ -8872,6 +9218,7 @@ async fn run_items(cmd: ItemCmd, as_json: bool) -> Result<(), String> {
             newest,
             oldest,
             limit,
+            filters,
         } => {
             run_items_list(
                 &api,
@@ -8885,6 +9232,7 @@ async fn run_items(cmd: ItemCmd, as_json: bool) -> Result<(), String> {
                     newest,
                     oldest,
                     limit,
+                    filters,
                 },
             )
             .await?
@@ -8967,6 +9315,8 @@ async fn run_items(cmd: ItemCmd, as_json: bool) -> Result<(), String> {
             health_threshold,
             health_workout_type,
             clear_health_goal,
+            parent,
+            no_parent,
         } => {
             run_items_update(
                 &api,
@@ -8994,6 +9344,8 @@ async fn run_items(cmd: ItemCmd, as_json: bool) -> Result<(), String> {
                     health_threshold,
                     health_workout_type,
                     clear_health_goal,
+                    parent,
+                    no_parent,
                 },
             )
             .await?
@@ -9023,6 +9375,7 @@ struct ItemListArgs {
     newest: bool,
     oldest: bool,
     limit: Option<usize>,
+    filters: ItemFilterArgs,
 }
 
 async fn run_items_list(api: &ApiClient, as_json: bool, args: ItemListArgs) -> Result<(), String> {
@@ -9035,7 +9388,9 @@ async fn run_items_list(api: &ApiClient, as_json: bool, args: ItemListArgs) -> R
         newest,
         oldest,
         limit,
+        filters,
     } = args;
+    let attribute_filter = filters.into_filter(api, list_id).await?;
     let list = if as_json {
         None
     } else {
@@ -9086,7 +9441,7 @@ async fn run_items_list(api: &ApiClient, as_json: bool, args: ItemListArgs) -> R
                 completed,
                 state_filter.as_deref(),
                 contains_filter.as_deref(),
-            )
+            ) && attribute_filter.matches(item)
         })
         .collect();
 
@@ -9225,10 +9580,15 @@ struct ItemAddArgs {
     health_workout_type: Option<String>,
 }
 
-async fn run_items_add(api: &ApiClient, as_json: bool, args: ItemAddArgs) -> Result<(), String> {
+async fn run_items_add(
+    api: &ApiClient,
+    as_json: bool,
+    mut args: ItemAddArgs,
+) -> Result<(), String> {
     let list_id = args.list_id;
     let list: Value = api.get(&format!("/lists/{list_id}")).await?;
     ensure_task_list(&list)?;
+    args.assign = normalize_assign_arg(api, Scope::List(list_id), args.assign.take()).await?;
     let val = build_item_add_payload(args)?;
     let item: ListItem = api.post(&format!("/lists/{list_id}/items"), &val).await?;
     if as_json {
@@ -9320,7 +9680,7 @@ fn build_item_add_payload(args: ItemAddArgs) -> Result<Value, String> {
         reminder_days_before,
         reminder_offsets,
         travel_time_minutes,
-        priority,
+        priority: priority.filter(|value| !value.is_empty()),
         tags: tag_vec,
         parent_item_id: parent,
         is_habit: None,
@@ -9376,14 +9736,17 @@ struct ItemUpdateArgs {
     health_threshold: Option<f64>,
     health_workout_type: Option<String>,
     clear_health_goal: bool,
+    parent: Option<i64>,
+    no_parent: bool,
 }
 
 async fn run_items_update(
     api: &ApiClient,
     as_json: bool,
-    args: ItemUpdateArgs,
+    mut args: ItemUpdateArgs,
 ) -> Result<(), String> {
     let id = args.id;
+    args.assign = normalize_assign_arg(api, Scope::Item(id), args.assign.take()).await?;
     let tags_provided = args.tags.is_some();
     let body = build_item_update_payload(args)?;
     let mut item: ListItem = api.put(&format!("/items/{id}"), &body).await?;
@@ -9423,9 +9786,16 @@ fn build_item_update_payload(
         health_threshold,
         health_workout_type,
         clear_health_goal,
+        parent,
+        no_parent,
         ..
     } = args;
     let mut body = serde_json::Map::new();
+    if no_parent {
+        body.insert("parent_item_id".into(), Value::Null);
+    } else if let Some(parent_id) = parent {
+        body.insert("parent_item_id".into(), Value::from(parent_id));
+    }
     let reminder = effective_reminder_value(
         reminder,
         reminder_details_provided(&reminder_time, reminder_days_before, &reminder_offsets),
@@ -11029,6 +11399,8 @@ mod health_goal_cli_tests {
             health_threshold: None,
             health_workout_type: None,
             clear_health_goal: true,
+            parent: None,
+            no_parent: false,
         })
         .expect("payload");
         assert_eq!(body.get("health_goal"), Some(&Value::Null));

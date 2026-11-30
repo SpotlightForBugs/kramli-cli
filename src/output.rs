@@ -1308,6 +1308,8 @@ mod tests {
             image_url: None,
             image_filename: None,
             attachments: None,
+            user_id: None,
+            last_edited_by: None,
             is_habit: None,
             health_goal: None,
             health_last_value: None,
@@ -1773,6 +1775,8 @@ mod tests {
                 email: Some("ada@example.test".to_string()),
                 role: Some("owner".to_string()),
                 member_type: Some("member".to_string()),
+                kramli_id: None,
+                nickname: None,
             },
             Member {
                 user_id: None,
@@ -1780,6 +1784,8 @@ mod tests {
                 email: None,
                 role: Some("viewer".to_string()),
                 member_type: Some("invite".to_string()),
+                kramli_id: None,
+                nickname: None,
             },
         ]);
 

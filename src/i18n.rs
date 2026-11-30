@@ -9,6 +9,7 @@ static_loader! {
     pub(crate) static LOCALES = {
         locales: "./locales",
         fallback_language: "en",
+        customise: |bundle| bundle.set_use_isolating(false),
     };
 }
 

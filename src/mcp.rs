@@ -14,7 +14,7 @@ use crate::attachments::{
 use crate::config::Config;
 use crate::i18n::{tr, tr_args};
 use crate::internal_links::{LinkPreview, LinkPreviewActionKind, LinkPreviewResolver};
-use crate::models::{parse_health_goal_parts, ListItem, ShoppingList};
+use crate::models::{parse_health_goal_parts, ItemAttributeFilter, ListItem, ShoppingList};
 use crate::note::{ensure_task_list, normalize_list_type, safe_update_payload};
 use crate::telemetry;
 
@@ -132,6 +132,13 @@ async fn handle_tool_call(params: &Value) -> Result<Value, String> {
     span.set_tag("action", mcp_tool_trace_name(name));
     span.set_data_i64("argument.count", args.len() as i64);
 
+    if name == "get_item_attachment" {
+        let result = get_item_attachment(&api, &args).await;
+        span.set_status(result.is_ok());
+        span.finish();
+        return Ok(result.unwrap_or_else(|message| tool_text_result(message, true)));
+    }
+
     let result = match name {
         "list_lists" => list_lists(&api).await,
         "create_list" => create_list(&api, &args).await,
@@ -146,6 +153,10 @@ async fn handle_tool_call(params: &Value) -> Result<Value, String> {
         "get_item" => get_item(&api, &args).await,
         "search" => search(&api, &args).await,
         "activity" => activity(&api, &args).await,
+        "list_item_comments" => list_item_comments(&api, &args).await,
+        "add_item_comment" => add_item_comment(&api, &args).await,
+        "invite_member" => invite_member(&api, &args).await,
+        "list_item_attachments" => list_item_attachments(&api, &args).await,
         "inspect_invite" => inspect_invite(&api, &args).await,
         "accept_invite" => accept_invite(&api, &args).await,
         _ => Err(tr_args("mcp-unknown-tool", &[("name", name.to_string())])),
@@ -180,7 +191,13 @@ async fn handle_tool_call(params: &Value) -> Result<Value, String> {
 fn tool_resolves_link_previews(name: &str) -> bool {
     matches!(
         name,
-        "list_lists" | "list_items" | "get_list" | "get_item" | "search" | "activity"
+        "list_lists"
+            | "list_items"
+            | "get_list"
+            | "get_item"
+            | "search"
+            | "activity"
+            | "list_item_comments"
     )
 }
 
@@ -209,6 +226,11 @@ fn mcp_tool_trace_name(name: &str) -> &'static str {
         "get_item" => "get_item",
         "search" => "search",
         "activity" => "activity",
+        "list_item_comments" => "list_item_comments",
+        "add_item_comment" => "add_item_comment",
+        "invite_member" => "invite_member",
+        "list_item_attachments" => "list_item_attachments",
+        "get_item_attachment" => "get_item_attachment",
         "inspect_invite" => "inspect_invite",
         "accept_invite" => "accept_invite",
         _ => "unknown",
@@ -275,7 +297,6 @@ async fn update_list(api: &ApiClient, args: &Map<String, Value>) -> Result<Value
 
 async fn list_items(api: &ApiClient, args: &Map<String, Value>) -> Result<Value, String> {
     let list_id = required_i64(args, "list_id")?;
-    let items: Vec<ListItem> = api.get(&format!("/lists/{list_id}/items")).await?;
     let open = optional_bool(args, "open")?.unwrap_or(false);
     let completed = optional_bool(args, "completed")?.unwrap_or(false);
     let state = optional_string(args, "state")?.map(|value| value.to_ascii_lowercase());
@@ -285,10 +306,15 @@ async fn list_items(api: &ApiClient, args: &Map<String, Value>) -> Result<Value,
     let limit = optional_i64(args, "limit")?
         .map(|value| value.max(0) as usize)
         .filter(|value| *value > 0);
+    let attribute_filter = item_attribute_filter(api, list_id, args).await?;
+    let items: Vec<ListItem> = api.get(&format!("/lists/{list_id}/items")).await?;
 
     let mut filtered: Vec<ListItem> = items
         .into_iter()
         .filter(|item| {
+            if !attribute_filter.matches(item) {
+                return false;
+            }
             let is_done = item.is_done.unwrap_or(false);
             if open && is_done {
                 return false;
@@ -329,6 +355,57 @@ async fn list_items(api: &ApiClient, args: &Map<String, Value>) -> Result<Value,
     serde_json::to_value(filtered).map_err(|e| e.to_string())
 }
 
+async fn item_attribute_filter(
+    api: &ApiClient,
+    list_id: i64,
+    args: &Map<String, Value>,
+) -> Result<ItemAttributeFilter, String> {
+    let priority = optional_string(args, "priority")?
+        .map(|value| crate::cli::parse_priority(&value))
+        .transpose()?;
+    let assignee = match user_refs(args, "assignee")? {
+        Some(references) => {
+            crate::cli::resolve_user_refs(api, crate::cli::Scope::List(list_id), &references)
+                .await?
+                .first()
+                .copied()
+        }
+        None => None,
+    };
+    Ok(ItemAttributeFilter {
+        tag: optional_string(args, "tag")?,
+        untagged: optional_bool(args, "untagged")?.unwrap_or(false),
+        parent: optional_i64(args, "parent_item_id")?,
+        top_level: optional_bool(args, "top_level")?.unwrap_or(false),
+        assignee,
+        priority,
+    })
+}
+
+/// Read `name` as a single reference or an array of references, where each
+/// reference is a numeric id or a string (handle, email or name).
+fn user_refs(args: &Map<String, Value>, name: &str) -> Result<Option<Vec<String>>, String> {
+    let reference = |value: &Value| match value {
+        Value::Number(number) => number.as_i64().map(|id| id.to_string()),
+        Value::String(text) if !text.trim().is_empty() => Some(text.trim().to_string()),
+        _ => None,
+    };
+    match args.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(values)) => values
+            .iter()
+            .map(|value| {
+                reference(value)
+                    .ok_or_else(|| tr_args("mcp-argument-must-int-array", &[("name", name.into())]))
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some),
+        Some(value) => reference(value)
+            .map(|single| Some(vec![single]))
+            .ok_or_else(|| tr_args("mcp-argument-must-int", &[("name", name.into())])),
+    }
+}
+
 async fn create_item(api: &ApiClient, args: &Map<String, Value>) -> Result<Value, String> {
     let list_id = required_i64(args, "list_id")?;
     let list: Value = api.get(&format!("/lists/{list_id}")).await?;
@@ -342,13 +419,26 @@ async fn create_item(api: &ApiClient, args: &Map<String, Value>) -> Result<Value
     insert_optional_string(args, &mut body, "planned_date", "planned_date")?;
     insert_optional_string(args, &mut body, "planned_time", "planned_time")?;
     insert_reminder_fields(args, &mut body)?;
-    insert_optional_string(args, &mut body, "priority", "priority")?;
+    if let Some(priority) = optional_clearable_string(args, "priority")? {
+        let priority = crate::cli::parse_priority(&priority)?;
+        if !priority.is_empty() {
+            body.insert("priority".to_string(), Value::String(priority));
+        }
+    }
     insert_optional_string(args, &mut body, "progress", "progress")?;
     if let Some(tags) = optional_string_array(args, "tags")? {
         body.insert("tags".to_string(), Value::Array(tags));
     }
     if let Some(parent_item_id) = optional_i64(args, "parent_item_id")? {
         body.insert("parent_item_id".to_string(), Value::from(parent_item_id));
+    }
+    if let Some(references) = user_refs(args, "assigned_to")? {
+        let ids = crate::cli::resolve_user_refs(api, crate::cli::Scope::List(list_id), &references)
+            .await?;
+        body.insert(
+            "assigned_to".to_string(),
+            Value::Array(ids.into_iter().map(Value::from).collect()),
+        );
     }
     insert_habit_health_fields(args, &mut body, false)?;
 
@@ -367,14 +457,35 @@ async fn update_item(api: &ApiClient, args: &Map<String, Value>) -> Result<Value
     insert_clearable_string(args, &mut body, "planned_time", "planned_time")?;
     insert_reminder_fields(args, &mut body)?;
     insert_clearable_string(args, &mut body, "reminder_time", "reminder_time")?;
-    insert_clearable_string(args, &mut body, "priority", "priority")?;
+    if let Some(priority) = optional_clearable_string(args, "priority")? {
+        body.insert(
+            "priority".to_string(),
+            Value::String(crate::cli::parse_priority(&priority)?),
+        );
+    }
     insert_clearable_string(args, &mut body, "color", "color")?;
     insert_clearable_string(args, &mut body, "progress", "progress")?;
     if let Some(tags) = optional_string_array(args, "tags")? {
         body.insert("tags".to_string(), Value::Array(tags));
     }
-    if let Some(assigned_to) = optional_i64_array(args, "assigned_to")? {
-        body.insert("assigned_to".to_string(), Value::Array(assigned_to));
+    if let Some(references) = user_refs(args, "assigned_to")? {
+        let ids =
+            crate::cli::resolve_user_refs(api, crate::cli::Scope::Item(id), &references).await?;
+        body.insert(
+            "assigned_to".to_string(),
+            Value::Array(ids.into_iter().map(Value::from).collect()),
+        );
+    }
+    match args.get("parent_item_id") {
+        None => {}
+        Some(Value::Null) => {
+            body.insert("parent_item_id".to_string(), Value::Null);
+        }
+        Some(_) => {
+            if let Some(parent_item_id) = optional_i64(args, "parent_item_id")? {
+                body.insert("parent_item_id".to_string(), Value::from(parent_item_id));
+            }
+        }
     }
     insert_habit_health_fields(args, &mut body, true)?;
     if body.is_empty() {
@@ -413,6 +524,112 @@ async fn upload_item_attachment_tool(
     )
     .await?;
     serde_json::to_value(attachment).map_err(|error| error.to_string())
+}
+
+async fn list_item_comments(api: &ApiClient, args: &Map<String, Value>) -> Result<Value, String> {
+    let id = required_i64(args, "id")?;
+    api.get(&format!("/items/{id}/comments")).await
+}
+
+async fn add_item_comment(api: &ApiClient, args: &Map<String, Value>) -> Result<Value, String> {
+    let id = required_i64(args, "id")?;
+    let text = required_string(args, "text")?;
+    api.post(&format!("/items/{id}/comments"), &json!({"text": text}))
+        .await
+}
+
+async fn invite_member(api: &ApiClient, args: &Map<String, Value>) -> Result<Value, String> {
+    let list_id = required_i64(args, "list_id")?;
+    let email = required_string(args, "email")?;
+    let role = optional_string(args, "role")?.unwrap_or_else(|| "editor".to_string());
+    if !matches!(role.as_str(), "editor" | "viewer") {
+        return Err(tr_args("mcp-argument-invalid", &[("name", "role".into())]));
+    }
+    api.post(
+        &format!("/lists/{list_id}/invite"),
+        &json!({"email": email, "role": role}),
+    )
+    .await
+}
+
+async fn list_item_attachments(
+    api: &ApiClient,
+    args: &Map<String, Value>,
+) -> Result<Value, String> {
+    let id = required_i64(args, "id")?;
+    let item: ListItem = api.get(&format!("/items/{id}")).await?;
+    serde_json::to_value(item.attachments.unwrap_or_default()).map_err(|e| e.to_string())
+}
+
+const MCP_ATTACHMENT_IMAGE_LIMIT: usize = 4 * 1024 * 1024;
+
+/// Fetch one attachment. Images up to 4 MiB come back as an MCP image block;
+/// other files and larger images return metadata only. Attachments the owner
+/// marked sensitive need `include_sensitive`.
+async fn get_item_attachment(api: &ApiClient, args: &Map<String, Value>) -> Result<Value, String> {
+    let id = required_i64(args, "id")?;
+    let attachment_id = required_i64(args, "attachment_id")?;
+    let include_sensitive = optional_bool(args, "include_sensitive")?.unwrap_or(false);
+    let item: ListItem = api.get(&format!("/items/{id}")).await?;
+    let attachment = item
+        .attachments
+        .unwrap_or_default()
+        .into_iter()
+        .find(|attachment| attachment.id == attachment_id)
+        .ok_or_else(|| {
+            tr_args(
+                "mcp-attachment-not-found",
+                &[("id", attachment_id.to_string())],
+            )
+        })?;
+    let metadata = serde_json::to_string_pretty(&attachment).map_err(|e| e.to_string())?;
+    if attachment.sensitive.unwrap_or(false) && !include_sensitive {
+        return Err(tr("mcp-attachment-sensitive"));
+    }
+    let mime = attachment.mime_type.as_deref().unwrap_or_default();
+    let url = attachment
+        .url
+        .as_deref()
+        .filter(|url| !url.trim().is_empty());
+    let mut content = vec![json!({"type": "text", "text": metadata})];
+    if let (true, Some(url)) = (mime.starts_with("image/"), url) {
+        let known_size = attachment.file_size.unwrap_or(0).max(0) as usize;
+        if known_size <= MCP_ATTACHMENT_IMAGE_LIMIT {
+            let bytes = api.get_bytes(url).await?;
+            if bytes.len() <= MCP_ATTACHMENT_IMAGE_LIMIT {
+                content.push(json!({
+                    "type": "image",
+                    "data": base64_encode(&bytes),
+                    "mimeType": mime,
+                }));
+            }
+        }
+    }
+    Ok(json!({"content": content, "isError": false}))
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(ALPHABET[(triple >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(triple >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(triple >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[triple as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 async fn get_list(api: &ApiClient, args: &Map<String, Value>) -> Result<Value, String> {
@@ -528,6 +745,11 @@ fn tool_user_texts(name: &str, value: &Value) -> Vec<String> {
         }
         "get_item" => {
             push_item_texts(value, &mut texts);
+        }
+        "list_item_comments" => {
+            for comment in value.as_array().into_iter().flatten() {
+                push_string_field(comment, "text", &mut texts);
+            }
         }
         "get_list" => {
             push_string_field(value, "name", &mut texts);
@@ -1079,7 +1301,13 @@ fn tools() -> Vec<Value> {
                     "contains": {"type": "string"},
                     "newest": {"type": "boolean"},
                     "oldest": {"type": "boolean"},
-                    "limit": {"type": "integer"}
+                    "limit": {"type": "integer"},
+                    "tag": {"type": "string", "description": "Only items with this tag."},
+                    "untagged": {"type": "boolean", "description": "Only items without tags."},
+                    "parent_item_id": {"type": "integer", "description": "Only direct children of this item."},
+                    "top_level": {"type": "boolean", "description": "Only top-level items."},
+                    "assignee": {"type": ["integer", "string"], "description": "Only items assigned to this member (user ID, @handle, email or name)."},
+                    "priority": {"type": "string", "enum": ["high", "medium", "low", "none"], "description": "Only items with this priority."}
                 },
                 "required": ["list_id"],
                 "additionalProperties": false
@@ -1103,9 +1331,10 @@ fn tools() -> Vec<Value> {
                     "reminder_days_before": {"type": "integer", "description": "Days before due date for reminder."},
                     "reminder_offsets": {"type": "array", "items": {"type": "integer"}, "description": "Additional reminder offsets in minutes."},
                     "travel_time_minutes": {"type": "integer", "description": "Travel time in minutes (independent from reminders)."},
-                    "priority": {"type": "string"},
+                    "priority": {"type": "string", "enum": ["high", "medium", "low"], "description": "Item priority."},
                     "progress": {"type": "string"},
                     "tags": {"type": "array", "items": {"type": "string"}},
+                    "assigned_to": {"type": "array", "items": {"type": ["integer", "string"]}, "description": "Members to assign: user IDs, @handles, emails or names."},
                     "parent_item_id": {"type": "integer"},
                     "is_habit": {"type": "boolean", "description": "Mark as habit (streak tracking). Implies a daily repeat when unset."},
                     "health_goal": {
@@ -1145,11 +1374,12 @@ fn tools() -> Vec<Value> {
                     "reminder_days_before": {"type": "integer", "description": "Days before due date for reminder."},
                     "reminder_offsets": {"type": "array", "items": {"type": "integer"}, "description": "Additional reminder offsets in minutes."},
                     "travel_time_minutes": {"type": "integer", "description": "Travel time in minutes (independent from reminders)."},
-                    "priority": {"type": "string", "description": "Priority. Send an empty string to clear it."},
+                    "priority": {"type": "string", "enum": ["high", "medium", "low", "none", ""], "description": "Priority. Send none or an empty string to clear it."},
                     "color": {"type": "string", "description": "Color. Send an empty string to clear it."},
                     "progress": {"type": "string", "description": "Custom state. Send an empty string to clear it."},
                     "tags": {"type": "array", "items": {"type": "string"}},
-                    "assigned_to": {"type": "array", "items": {"type": "integer"}},
+                    "assigned_to": {"type": "array", "items": {"type": ["integer", "string"]}, "description": "Members to assign (replaces the current assignees): user IDs, @handles, emails or names."},
+                    "parent_item_id": {"type": ["integer", "null"], "description": "Move the item under this parent item in the same list. Send null to move it to the top level."},
                     "is_habit": {"type": "boolean", "description": "Mark as habit (streak tracking). Implies a daily repeat when unset."},
                     "health_goal": {
                         "type": ["object", "null"],
@@ -1246,6 +1476,67 @@ fn tools() -> Vec<Value> {
                     "limit": {"type": "integer"}
                 },
                 "required": ["list_id"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "list_item_comments",
+            "description": tr("mcp-tool-list-item-comments"),
+            "inputSchema": {
+                "type": "object",
+                "properties": {"id": {"type": "integer"}},
+                "required": ["id"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "add_item_comment",
+            "description": tr("mcp-tool-add-item-comment"),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer"},
+                    "text": {"type": "string"}
+                },
+                "required": ["id", "text"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "invite_member",
+            "description": tr("mcp-tool-invite-member"),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "list_id": {"type": "integer"},
+                    "email": {"type": "string"},
+                    "role": {"type": "string", "enum": ["editor", "viewer"], "description": "Defaults to editor."}
+                },
+                "required": ["list_id", "email"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "list_item_attachments",
+            "description": tr("mcp-tool-list-item-attachments"),
+            "inputSchema": {
+                "type": "object",
+                "properties": {"id": {"type": "integer"}},
+                "required": ["id"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "get_item_attachment",
+            "description": tr("mcp-tool-get-item-attachment"),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer", "description": "Item ID."},
+                    "attachment_id": {"type": "integer"},
+                    "include_sensitive": {"type": "boolean", "description": "Required to fetch attachments marked sensitive."}
+                },
+                "required": ["id", "attachment_id"],
                 "additionalProperties": false
             }
         }),
@@ -3375,5 +3666,266 @@ mod tests {
         })
         .await;
         result.expect("mcp mock server registration gate test should finish within 20s");
+    }
+
+    #[kramli_test_macros::test]
+    fn base64_encoder_matches_rfc_4648_vectors() {
+        for (input, expected) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+            ("fooba", "Zm9vYmE="),
+            ("foobar", "Zm9vYmFy"),
+        ] {
+            assert_eq!(super::base64_encode(input.as_bytes()), expected);
+        }
+        assert_eq!(super::base64_encode(&[0xff, 0xfe, 0xfd, 0x00]), "//79AA==");
+    }
+
+    #[kramli_test_macros::test]
+    fn new_tools_and_filters_are_advertised_with_required_arguments() {
+        let required = |name: &str| -> Vec<String> {
+            tools()
+                .into_iter()
+                .find(|tool| tool["name"] == name)
+                .unwrap_or_else(|| panic!("tool {name} must be listed"))["inputSchema"]["required"]
+                .as_array()
+                .expect("required list")
+                .iter()
+                .filter_map(|value| value.as_str().map(str::to_string))
+                .collect()
+        };
+        assert_eq!(required("list_item_comments"), ["id"]);
+        assert_eq!(required("add_item_comment"), ["id", "text"]);
+        assert_eq!(required("invite_member"), ["list_id", "email"]);
+        assert_eq!(required("list_item_attachments"), ["id"]);
+        assert_eq!(required("get_item_attachment"), ["id", "attachment_id"]);
+        let list_items = schedule_properties_for_tool("list_items");
+        for key in [
+            "tag",
+            "untagged",
+            "parent_item_id",
+            "top_level",
+            "assignee",
+            "priority",
+        ] {
+            assert!(list_items.contains_key(key), "list_items lacks {key}");
+        }
+        for tool in ["create_item", "update_item"] {
+            let properties = schedule_properties_for_tool(tool);
+            assert!(
+                properties.contains_key("assigned_to"),
+                "{tool} lacks assigned_to"
+            );
+            let allowed = properties["priority"]["enum"]
+                .as_array()
+                .expect("priority enum");
+            assert!(allowed.contains(&json!("high")), "{tool} lacks high");
+            assert!(!allowed.contains(&json!("max")), "{tool} offers max");
+        }
+        let update_priorities =
+            schedule_properties_for_tool("update_item")["priority"]["enum"].clone();
+        assert!(update_priorities
+            .as_array()
+            .expect("enum")
+            .contains(&json!("none")));
+        assert!(schedule_properties_for_tool("update_item").contains_key("parent_item_id"));
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn invalid_priority_is_rejected_before_any_request() {
+        let closed = ApiClient::for_tests("http://127.0.0.1:9");
+        let args = json!({"id": 5, "priority": "urgent"});
+        let error = update_item(&closed, args.as_object().expect("object"))
+            .await
+            .expect_err("update_item must reject unknown priorities");
+        assert!(error.contains("urgent"), "{error}");
+        let (api, requests) =
+            api_with_responses(vec![json!({"id": 7, "name": "Groceries"}).to_string()]).await;
+        let args = json!({"list_id": 7, "text": "Milk", "priority": "urgent"});
+        let error = create_item(&api, args.as_object().expect("object"))
+            .await
+            .expect_err("create_item must reject unknown priorities");
+        assert!(error.contains("urgent"), "{error}");
+        assert_eq!(requests.await.expect("server should finish").len(), 1);
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn comment_and_invite_tools_call_the_expected_endpoints() {
+        let (api, requests) = api_with_responses(vec![
+            json!([{"id": 1, "text": "first"}]).to_string(),
+            json!({"comment": {"id": 2, "text": "second"}}).to_string(),
+            json!({"ok": true}).to_string(),
+        ])
+        .await;
+        let object = |value: Value| value.as_object().expect("object").clone();
+        let listed = super::list_item_comments(&api, &object(json!({"id": 5})))
+            .await
+            .expect("comments list");
+        assert_eq!(listed[0]["text"], "first");
+        super::add_item_comment(&api, &object(json!({"id": 5, "text": "second"})))
+            .await
+            .expect("comment add");
+        super::invite_member(
+            &api,
+            &object(json!({"list_id": 7, "email": "new@example.test", "role": "viewer"})),
+        )
+        .await
+        .expect("invite");
+        let requests = requests.await.expect("server should finish");
+        assert!(
+            requests[0].starts_with("GET /api/items/5/comments "),
+            "{}",
+            requests[0]
+        );
+        assert!(
+            requests[1].starts_with("POST /api/items/5/comments "),
+            "{}",
+            requests[1]
+        );
+        assert!(
+            requests[1].contains(r#""text":"second""#),
+            "{}",
+            requests[1]
+        );
+        assert!(
+            requests[2].starts_with("POST /api/lists/7/invite "),
+            "{}",
+            requests[2]
+        );
+        assert!(
+            requests[2].contains(r#""role":"viewer""#),
+            "{}",
+            requests[2]
+        );
+        assert!(
+            requests[2].contains(r#""email":"new@example.test""#),
+            "{}",
+            requests[2]
+        );
+
+        let closed = ApiClient::for_tests("http://127.0.0.1:9");
+        let error = super::invite_member(
+            &closed,
+            &object(json!({"list_id": 7, "email": "a@example.test", "role": "owner"})),
+        )
+        .await
+        .expect_err("owner invites must be refused locally");
+        assert!(error.contains("role"), "{error}");
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn attachment_tools_return_image_blocks_and_guard_sensitive_files() {
+        let item = |sensitive: bool| {
+            json!({
+                "id": 20, "list_id": 7, "text": "Receipt",
+                "attachments": [
+                    {"id": 1, "filename": "a.png", "mime_type": "image/png",
+                     "url": "/lists/uploads/a.png", "file_size": 4, "sensitive": sensitive},
+                    {"id": 2, "filename": "b.pdf", "mime_type": "application/pdf",
+                     "url": "/lists/uploads/b.pdf", "file_size": 4}
+                ]
+            })
+            .to_string()
+        };
+        let object = |value: Value| value.as_object().expect("object").clone();
+
+        let (api, requests) = api_with_responses(vec![item(false)]).await;
+        let listed = super::list_item_attachments(&api, &object(json!({"id": 20})))
+            .await
+            .expect("attachments list");
+        assert_eq!(listed.as_array().map(Vec::len), Some(2));
+        requests.await.expect("server should finish");
+
+        let (api, requests) =
+            api_with_responses(vec![item(false), "\u{1}\u{2}\u{3}".to_string()]).await;
+        let fetched =
+            super::get_item_attachment(&api, &object(json!({"id": 20, "attachment_id": 1})))
+                .await
+                .expect("image attachment");
+        assert_eq!(fetched["isError"], false);
+        assert_eq!(fetched["content"][0]["type"], "text");
+        assert_eq!(fetched["content"][1]["type"], "image");
+        assert_eq!(fetched["content"][1]["mimeType"], "image/png");
+        assert_eq!(fetched["content"][1]["data"], "AQID");
+        let requests = requests.await.expect("server should finish");
+        assert!(
+            requests[1].starts_with("GET /lists/uploads/a.png "),
+            "{}",
+            requests[1]
+        );
+
+        let (api, requests) = api_with_responses(vec![item(false)]).await;
+        let pdf = super::get_item_attachment(&api, &object(json!({"id": 20, "attachment_id": 2})))
+            .await
+            .expect("non-image attachment returns metadata only");
+        assert_eq!(pdf["content"].as_array().map(Vec::len), Some(1));
+        requests.await.expect("server should finish");
+
+        let (api, requests) = api_with_responses(vec![item(true)]).await;
+        let blocked =
+            super::get_item_attachment(&api, &object(json!({"id": 20, "attachment_id": 1})))
+                .await
+                .expect_err("sensitive attachments need an explicit opt-in");
+        assert!(blocked.contains("include_sensitive"), "{blocked}");
+        assert_eq!(requests.await.expect("server should finish").len(), 1);
+
+        let (api, requests) =
+            api_with_responses(vec![item(true), "\u{1}\u{2}\u{3}".to_string()]).await;
+        let allowed = super::get_item_attachment(
+            &api,
+            &object(json!({"id": 20, "attachment_id": 1, "include_sensitive": true})),
+        )
+        .await
+        .expect("opt-in returns sensitive attachment");
+        assert_eq!(allowed["content"][1]["type"], "image");
+        requests.await.expect("server should finish");
+
+        let (api, requests) = api_with_responses(vec![item(false)]).await;
+        let missing =
+            super::get_item_attachment(&api, &object(json!({"id": 20, "attachment_id": 99})))
+                .await
+                .expect_err("unknown attachment id");
+        assert!(missing.contains("99"), "{missing}");
+        requests.await.expect("server should finish");
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn assigned_to_and_assignee_accept_names_and_resolve_against_members() {
+        let members = json!([
+            {"user_id": 4, "display_name": "Ada", "kramli_id": "ada"}
+        ])
+        .to_string();
+        let (api, requests) = api_with_responses(vec![
+            members.clone(),
+            json!([
+                {"id": 1, "text": "Mine", "assigned_to": [4]},
+                {"id": 2, "text": "Other", "assigned_to": [9]}
+            ])
+            .to_string(),
+        ])
+        .await;
+        let args = json!({"list_id": 7, "assignee": "@ada"});
+        let listed = list_items(&api, args.as_object().expect("object"))
+            .await
+            .expect("filtered list");
+        assert_eq!(listed.as_array().map(Vec::len), Some(1));
+        assert_eq!(listed[0]["id"], 1);
+        let requests = requests.await.expect("server should finish");
+        assert!(
+            requests[0].starts_with("GET /api/lists/7/members "),
+            "{}",
+            requests[0]
+        );
+
+        let (api, requests) = api_with_responses(vec![members]).await;
+        let args = json!({"list_id": 7, "assignee": "ghost"});
+        let error = list_items(&api, args.as_object().expect("object"))
+            .await
+            .expect_err("unknown assignee must fail, not return everything");
+        assert!(error.contains("ghost"), "{error}");
+        requests.await.expect("server should finish");
     }
 }
