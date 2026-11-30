@@ -65,12 +65,16 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn io_error_text(error: std::io::Error) -> String {
+    error.to_string()
+}
+
 fn run_with_cli(cli: Cli) -> ExitCode {
     run_with_cli_hooks(cli, ensure_first_run_preferences, || {
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
-            .map_err(|error| error.to_string())
+            .map_err(io_error_text)
     })
 }
 
@@ -270,7 +274,7 @@ mod tests {
                     tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
-                        .map_err(|error| error.to_string())
+                        .map_err(io_error_text)
                 },
             );
             assert_eq!(runtime_success, ExitCode::SUCCESS);
@@ -293,6 +297,14 @@ mod tests {
                 ExitCode::FAILURE
             );
         });
+    }
+
+    #[kramli_test_macros::test]
+    fn io_error_text_renders_the_error_message() {
+        assert_eq!(
+            io_error_text(std::io::Error::other("no threads")),
+            "no threads"
+        );
     }
 
     #[kramli_test_macros::test]
