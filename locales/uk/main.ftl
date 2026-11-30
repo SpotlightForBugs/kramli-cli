@@ -17,6 +17,8 @@ config-keychain-error = Помилка сховища ключів: { $error }
 config-read-key-error = Не вдалося прочитати API-ключ зі сховища ключів: { $error }
 config-store-key-error = Не вдалося зберегти API-ключ у сховищі ключів: { $error }
 config-not-logged-in = Ви не ввійшли. Виконайте `kramli login` або встановіть KRAMLI_API_KEY.
+config-key-url-mismatch = Збережений ключ API належить { $bound }, але запитано { $requested }. Ключ не надсилається на інший сервер. Виконайте `kramli login --url { $requested }`, щоб зберегти ключ для цього сервера.
+config-key-legacy-relogin = Збережений ключ API не прив'язаний до сервера і не може використовуватися з { $requested }. Виконайте `kramli login --url { $requested }`, щоб зберегти ключ для цього сервера.
 
 cli-list-reference-empty = Посилання на список порожнє.
 cli-list-reference-invalid = Не вдалося визначити посилання на список. Використайте числовий ID, короткий код на кшталт '1eSwyM' або URL на кшталт https://kramli.de/lists/l/1eSwyM.
@@ -160,7 +162,6 @@ label-role = Роль
 label-states = Стани
 label-folder-id = ID папки
 label-items = Елементи
-label-quantity = Кількість:
 label-due = Термін:
 label-due-lower = термін
 label-due-time = Час терміну:

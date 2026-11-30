@@ -17,6 +17,8 @@ config-keychain-error = Anahtar zinciri hatası: { $error }
 config-read-key-error = API anahtarı anahtar zincirinden okunamadı: { $error }
 config-store-key-error = API anahtarı anahtar zincirine kaydedilemedi: { $error }
 config-not-logged-in = Giriş yapılmadı. `kramli login` çalıştırın veya KRAMLI_API_KEY ayarlayın.
+config-key-url-mismatch = Kayıtlı API anahtarı { $bound } sunucusuna ait, ancak { $requested } istendi. Anahtar başka bir sunucuya gönderilmez. O sunucu için anahtar kaydetmek üzere `kramli login --url { $requested }` komutunu çalıştırın.
+config-key-legacy-relogin = Kayıtlı API anahtarı bir sunucuya bağlı değil ve { $requested } ile kullanılamaz. O sunucu için anahtar kaydetmek üzere `kramli login --url { $requested }` komutunu çalıştırın.
 
 cli-list-reference-empty = Liste başvurusu boş.
 cli-list-reference-invalid = Liste başvurusu çözümlenemedi. Sayısal bir kimlik, '1eSwyM' gibi bir kısa kod veya https://kramli.de/lists/l/1eSwyM gibi bir URL kullanın.
@@ -160,7 +162,6 @@ label-role = Rol
 label-states = Durumlar
 label-folder-id = Klasör ID
 label-items = Öğeler
-label-quantity = Miktar:
 label-due = Son tarih:
 label-due-lower = son tarih
 label-due-time = Bitiş saati:

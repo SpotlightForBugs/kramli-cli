@@ -17,6 +17,8 @@ config-keychain-error = Erreur de trousseau : { $error }
 config-read-key-error = Impossible de lire la clé API depuis le trousseau : { $error }
 config-store-key-error = Impossible d'enregistrer la clé API dans le trousseau : { $error }
 config-not-logged-in = Vous n'êtes pas connecté. Exécutez `kramli login` ou définissez KRAMLI_API_KEY.
+config-key-url-mismatch = La clé API enregistrée appartient à { $bound }, mais { $requested } a été demandé. La clé n'est pas envoyée à un autre serveur. Exécutez `kramli login --url { $requested }` pour enregistrer une clé pour ce serveur.
+config-key-legacy-relogin = La clé API enregistrée n'est liée à aucun serveur et ne peut pas être utilisée avec { $requested }. Exécutez `kramli login --url { $requested }` pour enregistrer une clé pour ce serveur.
 
 cli-list-reference-empty = La référence de liste est vide.
 cli-list-reference-invalid = Impossible de résoudre la référence de liste. Utilisez un ID numérique, un slug comme '1eSwyM' ou une URL comme https://kramli.de/lists/l/1eSwyM.
@@ -160,7 +162,6 @@ label-role = Rôle
 label-states = États
 label-folder-id = ID du dossier
 label-items = Éléments
-label-quantity = Quantité :
 label-due = Échéance :
 label-due-lower = échéance
 label-due-time = Heure d’échéance :

@@ -4,7 +4,7 @@ pub(super) async fn run_lists(cmd: ListCmd, as_json: bool) -> Result<(), String>
     let api = get_api()?;
     match cmd {
         ListCmd::List => {
-            let lists: Vec<ShoppingList> = api.get("/lists").await?;
+            let lists: Vec<ShoppingList> = api.lists_with_folder_names().await?;
             if as_json {
                 println!(
                     "{}",

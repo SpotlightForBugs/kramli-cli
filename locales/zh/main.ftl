@@ -17,6 +17,8 @@ config-keychain-error = 钥匙串错误：{ $error }
 config-read-key-error = 无法从钥匙串读取 API 密钥：{ $error }
 config-store-key-error = 无法将 API 密钥存入钥匙串：{ $error }
 config-not-logged-in = 未登录。请运行 `kramli login` 或设置 KRAMLI_API_KEY。
+config-key-url-mismatch = 已保存的 API 密钥属于 { $bound }，但请求的是 { $requested }。密钥不会发送到其他服务器。请运行 `kramli login --url { $requested }` 为该服务器保存密钥。
+config-key-legacy-relogin = 已保存的 API 密钥未绑定服务器，无法用于 { $requested }。请运行 `kramli login --url { $requested }` 为该服务器保存密钥。
 
 cli-list-reference-empty = 列表引用为空。
 cli-list-reference-invalid = 无法解析列表引用。请使用数字 ID、如 '1eSwyM' 的短码，或如 https://kramli.de/lists/l/1eSwyM 的 URL。
@@ -160,7 +162,6 @@ label-role = 角色
 label-states = 状态
 label-folder-id = 文件夹 ID
 label-items = 条目
-label-quantity = 数量：
 label-due = 截止：
 label-due-lower = 截止
 label-due-time = 截止时间：

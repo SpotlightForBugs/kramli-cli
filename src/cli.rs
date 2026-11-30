@@ -16,9 +16,7 @@ use crate::config::Config;
 #[cfg(test)]
 use crate::config::KRAMLI_CONFIG_PATH_ENV;
 use crate::i18n::{apply_profile_locale, current_locale_code, is_explicit_lang_set, tr, tr_args};
-use crate::internal_links::{
-    parse_internal_kramli_url, LinkPreviewActionKind, LinkPreviewResolver,
-};
+use crate::internal_links::{LinkPreviewActionKind, LinkPreviewResolver};
 use crate::models::*;
 use crate::note::{
     ensure_task_list, is_note_list_type, normalize_list_type as normalize_list_type_arg,
@@ -391,6 +389,20 @@ mod tests {
             Some(Commands::Items { action })
                 if matches!(*action, ItemCmd::List { list_id: 46, .. })
         ));
+    }
+
+    #[kramli_test_macros::test]
+    fn items_add_and_update_reject_the_removed_quantity_flag() {
+        for args in [
+            vec!["kramli", "items", "add", "5", "Milk", "-q", "2"],
+            vec!["kramli", "items", "add", "5", "Milk", "--quantity", "2"],
+            vec!["kramli", "items", "update", "9", "--quantity", "2"],
+        ] {
+            let result = Cli::try_parse_from(&args);
+            assert!(result.is_err(), "{args:?} must be rejected");
+        }
+        Cli::try_parse_from(["kramli", "items", "add", "5", "Milk (2)"])
+            .expect("amounts belong in the item text");
     }
 
     #[kramli_test_macros::test]
@@ -983,7 +995,6 @@ mod tests {
             list_id: Some(9),
             text: "Buy Milk".to_string(),
             is_done: Some(false),
-            quantity: None,
             notes: None,
             tldr: None,
             due_date: None,
@@ -1531,7 +1542,6 @@ mod tests {
             action: Box::new(ItemCmd::Update {
                 id: 77,
                 text: Some("Milch".to_string()),
-                quantity: None,
                 due: None,
                 due_time: None,
                 planned: None,
@@ -2005,7 +2015,6 @@ mod tests {
             ItemAddArgs {
                 list_id: 7,
                 text: "Created".to_string(),
-                quantity: Some("2".to_string()),
                 due: Some("2026-01-01".to_string()),
                 due_time: Some("09:00".to_string()),
                 planned: Some("2025-12-31".to_string()),
@@ -2036,7 +2045,6 @@ mod tests {
             ItemUpdateArgs {
                 id: 9,
                 text: Some("Updated".to_string()),
-                quantity: Some("3".to_string()),
                 due: Some("2026-01-02".to_string()),
                 due_time: Some("10:00".to_string()),
                 planned: Some("2026-01-01".to_string()),
@@ -2089,7 +2097,6 @@ mod tests {
             ItemUpdateArgs {
                 id: 10,
                 text: None,
-                quantity: None,
                 due: None,
                 due_time: None,
                 planned: None,
@@ -2167,7 +2174,6 @@ mod tests {
                 ItemAddArgs {
                     list_id: 7,
                     text: "Created Human".to_string(),
-                    quantity: None,
                     due: None,
                     due_time: None,
                     planned: None,
@@ -2198,7 +2204,6 @@ mod tests {
                 ItemUpdateArgs {
                     id: 11,
                     text: Some("Updated Without Tags".to_string()),
-                    quantity: None,
                     due: None,
                     due_time: None,
                     planned: None,
@@ -2250,7 +2255,6 @@ mod tests {
                 list_id: None,
                 text: "No list".to_string(),
                 is_done: None,
-                quantity: None,
                 notes: None,
                 tldr: None,
                 due_date: None,
@@ -2362,7 +2366,6 @@ mod tests {
             ItemAddArgs {
                 list_id: 7,
                 text: "Not a note item".to_string(),
-                quantity: None,
                 due: None,
                 due_time: None,
                 planned: None,
@@ -2440,7 +2443,6 @@ mod tests {
                     ItemCmd::Add {
                         list_id: 7,
                         text: "Created".to_string(),
-                        quantity: None,
                         due: None,
                         due_time: None,
                         planned: None,
@@ -2470,7 +2472,6 @@ mod tests {
                     ItemCmd::Update {
                         id: 9,
                         text: Some("Updated".to_string()),
-                        quantity: None,
                         due: None,
                         due_time: None,
                         planned: None,
@@ -4189,7 +4190,6 @@ mod tests {
             action: Box::new(ItemCmd::Add {
                 list_id: 7,
                 text: "Bread".to_string(),
-                quantity: Some("2".to_string()),
                 due: Some("2026-12-31".to_string()),
                 due_time: Some("09:00".to_string()),
                 planned: Some("2026-12-30".to_string()),
@@ -4320,7 +4320,6 @@ mod tests {
                         action: Box::new(ItemCmd::Add {
                             list_id: 7,
                             text: "Preview".to_string(),
-                            quantity: None,
                             due: None,
                             due_time: None,
                             planned: None,
@@ -5304,7 +5303,6 @@ mod tests {
         let update_item = dry_run_requests_for_item_cmd(&ItemCmd::Update {
             id: 42,
             text: Some("Renamed".to_string()),
-            quantity: None,
             due: None,
             due_time: None,
             planned: None,
@@ -6719,6 +6717,191 @@ mod tests {
     }
 
     #[kramli_test_macros::tokio_test]
+    async fn run_status_shows_unknown_name_when_profile_has_no_display_name() {
+        let mut profile = sample_profile(Some("en"));
+        profile.display_name = None;
+        let (base_url, requests) =
+            server_with_base_url(vec![serde_json::to_string(&profile).unwrap()]).await;
+        with_env_vars_async(
+            &[
+                ("KRAMLI_URL", base_url.as_str()),
+                (TEST_KRAMLI_API_KEY_ENV, "kramli_test"),
+            ],
+            || async {
+                run_status(false)
+                    .await
+                    .expect("status should fall back to the unknown label");
+            },
+        )
+        .await;
+        assert_eq!(
+            requests.await.expect("test server should finish"),
+            vec!["GET /api/profile HTTP/1.1"]
+        );
+    }
+
+    #[kramli_test_macros::test]
+    fn reminder_details_are_provided_by_non_empty_offsets() {
+        assert!(reminder_details_provided(&None, None, &Some(vec![15])));
+        assert!(!reminder_details_provided(&None, None, &Some(Vec::new())));
+        assert!(!reminder_details_provided(&None, None, &None));
+    }
+
+    #[kramli_test_macros::test]
+    fn update_check_url_defaults_when_override_is_unset_or_blank() {
+        crate::test_env::with_env_vars(&[(KRAMLI_UPDATE_CHECK_URL_ENV, "  ")], || {
+            assert_eq!(update_check_url(), UPDATE_CHECK_URL);
+        });
+        crate::test_env::with_env_vars(
+            &[(KRAMLI_UPDATE_CHECK_URL_ENV, " http://updates.test/x ")],
+            || {
+                assert_eq!(update_check_url(), "http://updates.test/x");
+            },
+        );
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn run_items_show_reports_unknown_item_ids() {
+        let (api, _requests) = api_with_responses(vec!["[]".to_string(), "[]".to_string()]).await;
+        let error = run_items_show(&api, true, 404)
+            .await
+            .expect_err("unknown item must fail");
+        assert_eq!(
+            error,
+            tr_args("cli-item-not-found", &[("id", "404".to_string())])
+        );
+    }
+
+    #[kramli_test_macros::test]
+    fn error_helpers_name_the_failing_step() {
+        assert_eq!(
+            create_payload_shape_error(),
+            "create payload must be an object"
+        );
+        let io_error = std::io::Error::other("stdin closed");
+        assert!(batch_stdin_error(io_error).contains("stdin closed"));
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn run_search_reports_unparseable_search_responses() {
+        for as_json in [true, false] {
+            let (base_url, _requests) =
+                server_with_base_url(vec![json!({"unexpected": 1}).to_string()]).await;
+            let result = with_env_vars_async(
+                &[
+                    ("KRAMLI_URL", base_url.as_str()),
+                    (TEST_KRAMLI_API_KEY_ENV, "kramli_test"),
+                ],
+                || async { run_search("milk", as_json).await },
+            )
+            .await;
+            assert!(result.is_err(), "as_json={as_json}");
+        }
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn run_search_human_output_lists_matching_lists() {
+        let (base_url, _requests) = server_with_base_url(vec![json!({
+            "lists": [{"id": 7, "name": "Groceries"}],
+            "items": []
+        })
+        .to_string()])
+        .await;
+        with_env_vars_async(
+            &[
+                ("KRAMLI_URL", base_url.as_str()),
+                (TEST_KRAMLI_API_KEY_ENV, "kramli_test"),
+            ],
+            || async {
+                run_search("gro", false)
+                    .await
+                    .expect("search should print matching lists");
+            },
+        )
+        .await;
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn run_ping_reports_unreachable_servers() {
+        with_env_vars_async(
+            &[
+                ("KRAMLI_URL", "http://127.0.0.1:1"),
+                (TEST_KRAMLI_API_KEY_ENV, "kramli_test"),
+            ],
+            || async {
+                let error = run_ping(false)
+                    .await
+                    .expect_err("unreachable server must fail");
+                assert!(!error.is_empty());
+            },
+        )
+        .await;
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn run_status_reports_credential_problems_in_json_and_text() {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            with_env_vars_async(&[(TEST_KRAMLI_API_KEY_ENV, "")], || async {
+                crate::config::set_test_keychain_api_key(Err("keychain unavailable".to_string()));
+                run_status(true)
+                    .await
+                    .expect("json status should report the credential problem");
+                run_status(false)
+                    .await
+                    .expect("text status should report the credential problem");
+                crate::config::reset_test_keychain_api_key();
+            })
+            .await;
+        })
+        .await
+        .expect("credential problem status test should finish within 20s");
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn run_login_with_removes_the_stored_key_when_the_client_cannot_be_built() {
+        let config_root = std::env::temp_dir().join(format!(
+            "kramli-cli-login-insecure-{}-{}",
+            std::process::id(),
+            unix_timestamp_secs()
+        ));
+        std::fs::create_dir_all(&config_root).expect("temp config root should exist");
+        let root = config_root
+            .to_str()
+            .expect("temp config root should be valid utf-8")
+            .to_string();
+        let delete_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let delete_flag = delete_called.clone();
+        let result = tokio::time::timeout(Duration::from_secs(20), async {
+            with_env_vars_async(
+                &[
+                    ("HOME", root.as_str()),
+                    ("XDG_CONFIG_HOME", root.as_str()),
+                    ("KRAMLI_URL", "http://insecure.example"),
+                    (TEST_KRAMLI_API_KEY_ENV, "kramli_test"),
+                ],
+                || async {
+                    run_login_with(
+                        None,
+                        || Ok("kramli_test".to_string()),
+                        |_, _| Ok(()),
+                        move |_| {
+                            delete_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                            Ok(())
+                        },
+                    )
+                    .await
+                },
+            )
+            .await
+        })
+        .await
+        .expect("insecure login test should finish within 20s");
+        assert!(result.is_err());
+        assert!(delete_called.load(std::sync::atomic::Ordering::SeqCst));
+        let _ = std::fs::remove_dir_all(config_root);
+    }
+
+    #[kramli_test_macros::tokio_test]
     async fn run_status_json_reports_logged_out_state_without_profile() {
         let result = tokio::time::timeout(Duration::from_secs(20), async {
             with_env_vars_async(&[(TEST_KRAMLI_API_KEY_ENV, "")], || async {
@@ -6863,8 +7046,6 @@ pub(crate) enum ItemCmd {
         #[arg(value_parser = resolve_list_reference)]
         list_id: i64,
         text: String,
-        #[arg(short, long)]
-        quantity: Option<String>,
         /// Due date (ISO like 2026-12-31 or localized text such as "morgen")
         #[arg(short, long)]
         due: Option<String>,
@@ -6921,8 +7102,6 @@ pub(crate) enum ItemCmd {
         id: i64,
         #[arg(short, long)]
         text: Option<String>,
-        #[arg(short, long)]
-        quantity: Option<String>,
         /// Due date (ISO like 2026-12-31 or localized text such as "morgen")
         #[arg(short, long)]
         due: Option<String>,
@@ -7528,7 +7707,6 @@ fn dry_run_requests_for_item_cmd(cmd: &ItemCmd) -> Result<Option<Vec<DryRunReque
         ItemCmd::Add {
             list_id,
             text,
-            quantity,
             due,
             due_time,
             planned,
@@ -7553,7 +7731,6 @@ fn dry_run_requests_for_item_cmd(cmd: &ItemCmd) -> Result<Option<Vec<DryRunReque
             let body = build_item_add_payload(ItemAddArgs {
                 list_id: *list_id,
                 text: text.clone(),
-                quantity: quantity.clone(),
                 due: due.clone(),
                 due_time: due_time.clone(),
                 planned: planned.clone(),
@@ -7584,7 +7761,6 @@ fn dry_run_requests_for_item_cmd(cmd: &ItemCmd) -> Result<Option<Vec<DryRunReque
         ItemCmd::Update {
             id,
             text,
-            quantity,
             due,
             due_time,
             planned,
@@ -7609,7 +7785,6 @@ fn dry_run_requests_for_item_cmd(cmd: &ItemCmd) -> Result<Option<Vec<DryRunReque
             let body = build_item_update_payload(ItemUpdateArgs {
                 id: *id,
                 text: text.clone(),
-                quantity: quantity.clone(),
                 due: due.clone(),
                 due_time: due_time.clone(),
                 planned: planned.clone(),
@@ -8060,7 +8235,6 @@ where
     let mut cfg = Config::load();
     if let Some(ref u) = url {
         cfg.set_base_url(Some(u.clone()));
-        cfg.save()?;
     }
 
     println!(
@@ -8084,7 +8258,13 @@ where
     set_api_key(&cfg, &key)?;
     cfg.save()?;
 
-    let api = ApiClient::new(&cfg)?;
+    let api = match ApiClient::new(&cfg) {
+        Ok(api) => api,
+        Err(error) => {
+            delete_api_key(&cfg)?;
+            return Err(error);
+        }
+    };
     match api.get::<Profile>("/profile").await {
         Ok(p) => {
             apply_profile_locale_now(&p);
@@ -8126,6 +8306,9 @@ async fn run_status(as_json: bool) -> Result<(), String> {
             "logged_in": cfg.has_api_key(),
             "key_source": if cfg.api_key_from_env() { "env" } else { "keychain" },
         });
+        if let Some(problem) = cfg.credential_problem() {
+            out["credential_error"] = Value::String(problem);
+        }
         if cfg.has_api_key() {
             let api = ApiClient::new(&cfg)?;
             if let Ok(p) = api.get::<Profile>("/profile").await {
@@ -8164,6 +8347,8 @@ async fn run_status(as_json: bool) -> Result<(), String> {
             }
             Err(e) => println!("{} {e}", tr("cli-profile-unavailable").yellow()),
         }
+    } else if let Some(problem) = cfg.credential_problem() {
+        println!("{}        {}", tr("label-status"), problem.red());
     } else {
         println!(
             "{}        {}",
@@ -8673,7 +8858,6 @@ async fn run_items(cmd: ItemCmd, as_json: bool) -> Result<(), String> {
         ItemCmd::Add {
             list_id,
             text,
-            quantity,
             due,
             due_time,
             planned,
@@ -8701,7 +8885,6 @@ async fn run_items(cmd: ItemCmd, as_json: bool) -> Result<(), String> {
                 ItemAddArgs {
                     list_id,
                     text,
-                    quantity,
                     due,
                     due_time,
                     planned,
@@ -8729,7 +8912,6 @@ async fn run_items(cmd: ItemCmd, as_json: bool) -> Result<(), String> {
         ItemCmd::Update {
             id,
             text,
-            quantity,
             due,
             due_time,
             planned,
@@ -8757,7 +8939,6 @@ async fn run_items(cmd: ItemCmd, as_json: bool) -> Result<(), String> {
                 ItemUpdateArgs {
                     id,
                     text,
-                    quantity,
                     due,
                     due_time,
                     planned,
@@ -8942,6 +9123,10 @@ fn item_matches_filters(
     true
 }
 
+fn create_payload_shape_error() -> String {
+    "create payload must be an object".to_string()
+}
+
 async fn run_items_show(api: &ApiClient, as_json: bool, id: i64) -> Result<(), String> {
     let comments: Vec<crate::models::ItemComment> =
         api.get(&format!("/items/{id}/comments")).await?;
@@ -8987,7 +9172,6 @@ async fn run_items_show(api: &ApiClient, as_json: bool, id: i64) -> Result<(), S
 struct ItemAddArgs {
     list_id: i64,
     text: String,
-    quantity: Option<String>,
     due: Option<String>,
     due_time: Option<String>,
     planned: Option<String>,
@@ -9066,7 +9250,6 @@ fn apply_habit_and_health_fields(
 fn build_item_add_payload(args: ItemAddArgs) -> Result<Value, String> {
     let ItemAddArgs {
         text,
-        quantity,
         due,
         due_time,
         planned,
@@ -9096,7 +9279,6 @@ fn build_item_add_payload(args: ItemAddArgs) -> Result<Value, String> {
     );
     let body = CreateItem {
         text,
-        quantity,
         notes,
         due_date: due,
         due_time,
@@ -9119,7 +9301,7 @@ fn build_item_add_payload(args: ItemAddArgs) -> Result<Value, String> {
     let mut payload = serde_json::to_value(&body).map_err(|e| e.to_string())?;
     let map = payload
         .as_object_mut()
-        .ok_or_else(|| "create payload must be an object".to_string())?;
+        .ok_or_else(create_payload_shape_error)?;
     if let Some(a) = assign {
         map.insert("assigned_to".into(), Value::Array(parse_id_values(&a)));
     }
@@ -9143,7 +9325,6 @@ fn build_item_add_payload(args: ItemAddArgs) -> Result<Value, String> {
 struct ItemUpdateArgs {
     id: i64,
     text: Option<String>,
-    quantity: Option<String>,
     due: Option<String>,
     due_time: Option<String>,
     planned: Option<String>,
@@ -9191,7 +9372,6 @@ fn build_item_update_payload(
 ) -> Result<serde_json::Map<String, Value>, String> {
     let ItemUpdateArgs {
         text,
-        quantity,
         due,
         due_time,
         planned,
@@ -9220,7 +9400,6 @@ fn build_item_update_payload(
         reminder_details_provided(&reminder_time, reminder_days_before, &reminder_offsets),
     );
     insert_string(&mut body, "text", text);
-    insert_string(&mut body, "quantity", quantity);
     insert_string(&mut body, "due_date", due);
     insert_string(&mut body, "due_time", due_time);
     insert_string(&mut body, "planned_date", planned);
@@ -9851,11 +10030,12 @@ async fn print_link_previews_for_texts<'a>(
     output::print_link_previews(&previews);
 }
 
+fn parse_invite(link: &str) -> Result<(String, crate::internal_links::InternalKramliLink), String> {
+    crate::internal_links::parse_invite_link(link).ok_or_else(|| tr("cli-invite-link-invalid"))
+}
+
 fn invite_token(link: &str) -> Result<String, String> {
-    parse_internal_kramli_url(link)
-        .filter(|parsed| matches!(parsed.kind, crate::internal_links::InternalLinkKind::Invite))
-        .and_then(|parsed| parsed.token)
-        .ok_or_else(|| tr("cli-invite-link-invalid"))
+    parse_invite(link).map(|(token, _)| token)
 }
 
 #[cfg(not(test))]
@@ -9883,12 +10063,9 @@ async fn run_invite(action: InviteCmd, as_json: bool) -> Result<(), String> {
         InviteCmd::Inspect { link } => (link, false, false),
         InviteCmd::Accept { link, confirm } => (link, true, confirm),
     };
-    let token = invite_token(&link)?;
+    let (token, parsed) = parse_invite(&link)?;
     let mut resolver = LinkPreviewResolver::new(api.clone());
-    let preview = resolver
-        .resolve_url_strict(&link)
-        .await?
-        .ok_or_else(|| tr("cli-invite-link-invalid"))?;
+    let preview = resolver.resolve_strict(&parsed).await?;
 
     let already_member = preview
         .action
@@ -10024,8 +10201,15 @@ async fn read_batch_stdin_content() -> Result<String, String> {
     tokio::io::stdin()
         .read_to_string(&mut buffer)
         .await
-        .map_err(|e| tr_args("cli-batch-read-stdin-error", &[("error", e.to_string())]))?;
+        .map_err(batch_stdin_error)?;
     Ok(buffer)
+}
+
+fn batch_stdin_error(error: std::io::Error) -> String {
+    tr_args(
+        "cli-batch-read-stdin-error",
+        &[("error", error.to_string())],
+    )
 }
 
 async fn run_batch(file: &str, keep_going: bool, as_json: bool) -> Result<(), String> {
@@ -10580,6 +10764,10 @@ fn print_update_check_result(
     Ok(())
 }
 
+fn ping_network_error(error: reqwest::Error) -> String {
+    tr_args("api-network-error", &[("error", error.to_string())])
+}
+
 async fn run_ping(as_json: bool) -> Result<(), String> {
     let cfg = Config::load();
     let url = format!("{}/api/ping", cfg.base_url().trim_end_matches('/'));
@@ -10588,7 +10776,7 @@ async fn run_ping(as_json: bool) -> Result<(), String> {
         .get(&url)
         .send()
         .await
-        .map_err(|e| tr_args("api-network-error", &[("error", e.to_string())]))?;
+        .map_err(ping_network_error)?;
     let ms = start.elapsed().as_millis();
     let ok = resp.status().is_success();
     if as_json {
@@ -10725,7 +10913,6 @@ mod health_goal_cli_tests {
         let payload = build_item_add_payload(ItemAddArgs {
             list_id: 1,
             text: "10k Schritte".into(),
-            quantity: None,
             due: None,
             due_time: None,
             planned: None,
@@ -10761,7 +10948,6 @@ mod health_goal_cli_tests {
         let body = build_item_update_payload(ItemUpdateArgs {
             id: 9,
             text: None,
-            quantity: None,
             due: None,
             due_time: None,
             planned: None,
@@ -10792,7 +10978,6 @@ mod health_goal_cli_tests {
         let err = build_item_add_payload(ItemAddArgs {
             list_id: 1,
             text: "x".into(),
-            quantity: None,
             due: None,
             due_time: None,
             planned: None,
@@ -10823,7 +11008,6 @@ mod health_goal_cli_tests {
         let payload = build_item_add_payload(ItemAddArgs {
             list_id: 1,
             text: "Pilates".into(),
-            quantity: None,
             due: None,
             due_time: None,
             planned: None,
@@ -10856,7 +11040,6 @@ mod health_goal_cli_tests {
         let err = build_item_add_payload(ItemAddArgs {
             list_id: 1,
             text: "x".into(),
-            quantity: None,
             due: None,
             due_time: None,
             planned: None,

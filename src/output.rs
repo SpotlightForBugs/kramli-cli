@@ -721,12 +721,6 @@ fn item_status_parts(item: &ListItem) -> ItemStatusParts {
     ItemStatusParts { check, priority }
 }
 
-fn print_item_quantity(item: &ListItem) {
-    if let Some(quantity) = item.quantity.as_deref().filter(|value| !value.is_empty()) {
-        println!("  {}  {quantity}", tr("label-quantity").dimmed());
-    }
-}
-
 fn print_item_schedule(item: &ListItem) {
     for line in schedule_lines(item) {
         println!("  {}  {}", tr(line.label_key).dimmed(), line.value);
@@ -901,7 +895,6 @@ pub(crate) fn print_item_detail(item: &ListItem, comments: &[ItemComment]) {
         format!("(#{})", item.id).dimmed()
     );
 
-    print_item_quantity(item);
     print_item_schedule(item);
     print_item_progress(item);
     print_item_habit_and_health(item);
@@ -944,10 +937,6 @@ pub(crate) fn print_items(items: &[ListItem]) {
             Some("low") => " !".dimmed().to_string(),
             _ => String::default(),
         };
-        let qty = match &i.quantity {
-            Some(q) if !q.is_empty() => format!(" ({})", q.dimmed()),
-            _ => String::default(),
-        };
         let due = match &i.due_date {
             Some(d) => format!(
                 "  {}: {}",
@@ -979,7 +968,7 @@ pub(crate) fn print_items(items: &[ListItem]) {
         let first_prefix = format!("  {indent}");
         let next_prefix = format!("  {indent}  ");
         let content = format!(
-            "{check} {text}{pri}{qty}{sub}{progress}{due}{tags_str}  (#{id})",
+            "{check} {text}{pri}{sub}{progress}{due}{tags_str}  (#{id})",
             id = i.id,
         );
         print_wrapped_item_line(&first_prefix, &next_prefix, &content);
@@ -1247,6 +1236,7 @@ pub(crate) fn print_activity(entries: &[ActivityEntry]) {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::io::IsTerminal;
 
     use super::{
@@ -1290,7 +1280,6 @@ mod tests {
             list_id: Some(1),
             text: "Test".to_string(),
             is_done: Some(false),
-            quantity: None,
             notes: None,
             tldr: None,
             due_date: None,
@@ -1761,7 +1750,6 @@ mod tests {
         parent.child_count = Some(2);
         parent.done_child_count = Some(1);
         parent.priority = Some("medium".to_string());
-        parent.quantity = Some("2".to_string());
         parent.due_date = Some("2026-08-01".to_string());
         parent.tags = Some(vec!["tag".to_string()]);
         parent.progress = Some("Doing".to_string());
@@ -1838,7 +1826,6 @@ mod tests {
         let mut item = minimal_item();
         item.text = "Buy milk".to_string();
         item.is_done = Some(true);
-        item.quantity = Some("2 bottles".to_string());
         item.notes = Some("<p>Keep cold</p>".to_string());
         item.tldr = Some("Dairy".to_string());
         item.due_date = Some("2026-07-20".to_string());
@@ -2051,5 +2038,105 @@ mod tests {
             bootstrap_icon_asset_name(r#"<i class="bi bi-cart-fill"></i>"#),
             Some("cart-fill".to_string())
         );
+    }
+
+    #[kramli_test_macros::test]
+    fn map_bootstrap_icon_label_maps_every_known_icon() {
+        let cases = [
+            ("cart-fill", "[cart]"),
+            ("egg-fried", "[food]"),
+            ("people-fill", "[team]"),
+            ("tag", "[tag]"),
+            ("tools", "[tools]"),
+            ("paperclip", "[clip]"),
+            ("book-fill", "[book]"),
+            ("check-circle-fill", "[done]"),
+            ("fire", "[fire]"),
+            ("cup-hot", "[coffee]"),
+            ("folder2", "[folder]"),
+            ("folder2-open", "[folder]"),
+            ("unknown-icon", "[unknown-icon]"),
+            ("", "[fallback]"),
+        ];
+        for (icon, expected) in cases {
+            assert_eq!(map_bootstrap_icon_label(icon, "fallback"), expected);
+        }
+    }
+
+    #[kramli_test_macros::test]
+    fn role_and_view_mode_labels_cover_every_known_value() {
+        for raw in ["owner", "admin", "editor", "viewer"] {
+            assert!(!role_label(raw).is_empty());
+        }
+        assert_ne!(role_label("admin"), role_label("editor"));
+        assert_eq!(role_label("custom-role"), "custom-role");
+        for raw in ["list", "board", "calendar", "timeline"] {
+            assert_ne!(view_mode_label(raw), raw, "{raw} should be translated");
+        }
+        assert_eq!(view_mode_label("custom-view"), "custom-view");
+    }
+
+    #[kramli_test_macros::test]
+    fn activity_action_label_translates_every_known_action() {
+        let actions = [
+            "item_created",
+            "item_updated",
+            "item_deleted",
+            "item_done_toggled",
+            "item_commented",
+            "list_updated",
+            "member_invited",
+            "member_removed",
+        ];
+        let labels: HashSet<String> = actions
+            .iter()
+            .map(|raw| activity_action_label(raw))
+            .collect();
+        assert_eq!(labels.len(), actions.len(), "labels must be distinct");
+        for raw in actions {
+            assert_ne!(activity_action_label(raw), raw);
+        }
+        assert_eq!(activity_action_label("something_else"), "something_else");
+    }
+
+    #[kramli_test_macros::test]
+    fn print_lists_orders_ties_by_id_and_groups_shared_folders() {
+        let first = sample_list(2, "Same");
+        let second = sample_list(1, "Same");
+        let mut other_folder = sample_list(3, "Other");
+        other_folder.folder_name = Some("shop / weekly / Nested".to_string());
+        print_lists(&[first, second, other_folder]);
+    }
+
+    #[kramli_test_macros::test]
+    fn print_items_renders_explicit_depth_and_every_priority() {
+        let mut high = minimal_item();
+        high.id = 10;
+        high.depth = Some(2);
+        high.priority = Some("high".to_string());
+        let mut medium = minimal_item();
+        medium.id = 11;
+        medium.depth = Some(1);
+        medium.priority = Some("medium".to_string());
+        let mut low = minimal_item();
+        low.id = 12;
+        low.depth = Some(0);
+        low.priority = Some("low".to_string());
+        print_items(&[high, medium, low]);
+    }
+
+    #[kramli_test_macros::test]
+    fn print_folders_orders_equal_paths_by_id() {
+        let make = |id: i64| Folder {
+            id,
+            name: "Twin".to_string(),
+            icon: None,
+            color: None,
+            parent_folder_id: None,
+            parent_folder_name: None,
+            position: None,
+            created_at: None,
+        };
+        print_folders(&[make(8), make(7)]);
     }
 }

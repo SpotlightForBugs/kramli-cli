@@ -17,6 +17,8 @@ config-keychain-error = Schlüsselbund-Fehler: { $error }
 config-read-key-error = API-Schlüssel konnte nicht aus dem Schlüsselbund gelesen werden: { $error }
 config-store-key-error = API-Schlüssel konnte nicht im Schlüsselbund gespeichert werden: { $error }
 config-not-logged-in = Nicht angemeldet. `kramli login` ausführen oder KRAMLI_API_KEY setzen.
+config-key-url-mismatch = Der gespeicherte API-Schlüssel gehört zu { $bound }, angefragt wurde aber { $requested }. Der Schlüssel wird nicht an einen anderen Server gesendet. `kramli login --url { $requested }` ausführen, um einen Schlüssel für diesen Server zu speichern.
+config-key-legacy-relogin = Der gespeicherte API-Schlüssel ist an keinen Server gebunden und kann nicht mit { $requested } verwendet werden. `kramli login --url { $requested }` ausführen, um einen Schlüssel für diesen Server zu speichern.
 
 cli-list-reference-empty = Listenreferenz ist leer.
 cli-list-reference-invalid = Listenreferenz konnte nicht aufgelöst werden. Verwende eine numerische ID, einen Slug wie '1eSwyM' oder eine URL wie https://kramli.de/lists/l/1eSwyM.
@@ -160,7 +162,6 @@ label-role = Rolle
 label-states = Status
 label-folder-id = Ordner-ID
 label-items = Einträge
-label-quantity = Menge:
 label-due = Fällig:
 label-due-lower = fällig
 label-due-time = Fälligkeitszeit:

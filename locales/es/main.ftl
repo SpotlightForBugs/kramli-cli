@@ -17,6 +17,8 @@ config-keychain-error = Error del llavero: { $error }
 config-read-key-error = No se pudo leer la clave API del llavero: { $error }
 config-store-key-error = No se pudo guardar la clave API en el llavero: { $error }
 config-not-logged-in = No has iniciado sesión. Ejecuta `kramli login` o define KRAMLI_API_KEY.
+config-key-url-mismatch = La clave de API guardada pertenece a { $bound }, pero se solicitó { $requested }. La clave no se envía a otro servidor. Ejecuta `kramli login --url { $requested }` para guardar una clave para ese servidor.
+config-key-legacy-relogin = La clave de API guardada no está vinculada a ningún servidor y no se puede usar con { $requested }. Ejecuta `kramli login --url { $requested }` para guardar una clave para ese servidor.
 
 cli-list-reference-empty = La referencia de lista está vacía.
 cli-list-reference-invalid = No se pudo resolver la referencia de lista. Usa un ID numérico, un slug como '1eSwyM' o una URL como https://kramli.de/lists/l/1eSwyM.
@@ -160,7 +162,6 @@ label-role = Rol
 label-states = Estados
 label-folder-id = ID de carpeta
 label-items = Elementos
-label-quantity = Cantidad:
 label-due = Vencimiento:
 label-due-lower = vence
 label-due-time = Hora de vencimiento:

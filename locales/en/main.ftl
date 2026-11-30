@@ -17,6 +17,8 @@ config-keychain-error = Keychain error: { $error }
 config-read-key-error = Could not read API key from keychain: { $error }
 config-store-key-error = Could not store API key in keychain: { $error }
 config-not-logged-in = Not logged in. Run `kramli login` or set KRAMLI_API_KEY.
+config-key-url-mismatch = The stored API key belongs to { $bound }, but { $requested } was requested. The key is not sent to a different server. Run `kramli login --url { $requested }` to store a key for that server.
+config-key-legacy-relogin = The stored API key is not tied to a server and cannot be used with { $requested }. Run `kramli login --url { $requested }` to store a key for that server.
 
 cli-list-reference-empty = List reference is empty.
 cli-list-reference-invalid = Could not resolve list reference. Use a numeric ID, a slug like '1eSwyM', or a URL like https://kramli.de/lists/l/1eSwyM.
@@ -160,7 +162,6 @@ label-role = Role
 label-states = States
 label-folder-id = Folder ID
 label-items = Items
-label-quantity = Quantity:
 label-due = Due:
 label-due-lower = due
 label-due-time = Due time:
