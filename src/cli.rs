@@ -2142,6 +2142,7 @@ mod tests {
                 contains: Some("milk".to_string()),
                 newest: true,
                 oldest: false,
+                offset: None,
                 limit: Some(1),
                 filters: ItemFilterArgs::default(),
             },
@@ -2488,6 +2489,7 @@ mod tests {
                     contains: None,
                     newest: false,
                     oldest: false,
+                    offset: None,
                     limit: None,
                     filters: ItemFilterArgs::default(),
                 },
@@ -2578,6 +2580,7 @@ mod tests {
                         contains: None,
                         newest: false,
                         oldest: false,
+                        offset: None,
                         limit: None,
                         filters: ItemFilterArgs::default(),
                     },
@@ -3109,6 +3112,7 @@ mod tests {
                             contains: None,
                             newest: false,
                             oldest: true,
+                            offset: None,
                             limit: None,
                             filters: ItemFilterArgs::default(),
                         }),
@@ -4172,6 +4176,7 @@ mod tests {
                         contains: None,
                         newest: false,
                         oldest: false,
+                        offset: None,
                         limit: None,
                         filters: ItemFilterArgs::default(),
                     },
@@ -4215,6 +4220,7 @@ mod tests {
                         contains: None,
                         newest: false,
                         oldest: false,
+                        offset: None,
                         limit: None,
                         filters: ItemFilterArgs::default(),
                     },
@@ -4441,6 +4447,7 @@ mod tests {
                 contains: None,
                 newest: false,
                 oldest: false,
+                offset: None,
                 limit: None,
                 filters: ItemFilterArgs::default(),
             }),
@@ -4583,6 +4590,7 @@ mod tests {
                             contains: None,
                             newest: false,
                             oldest: false,
+                            offset: None,
                             limit: None,
                             filters: ItemFilterArgs::default(),
                         }),
@@ -7490,6 +7498,126 @@ mod tests {
             }
         });
     }
+
+    #[kramli_test_macros::test]
+    fn page_items_applies_offset_before_limit() {
+        let mut items = vec![1, 2, 3, 4, 5];
+        page_items(&mut items, Some(1), Some(2));
+        assert_eq!(items, vec![2, 3]);
+        let mut items = vec![1, 2, 3];
+        page_items(&mut items, Some(10), None);
+        assert!(items.is_empty());
+        let mut items = vec![1, 2, 3];
+        page_items(&mut items, None, Some(2));
+        assert_eq!(items, vec![1, 2]);
+    }
+
+    #[kramli_test_macros::test]
+    fn reorder_target_requires_exactly_one_position() {
+        assert_eq!(
+            reorder_target(Some(4), None, None),
+            Ok(ReorderTarget::Before(4))
+        );
+        assert_eq!(
+            reorder_target(None, Some(4), None),
+            Ok(ReorderTarget::After(4))
+        );
+        assert_eq!(
+            reorder_target(None, None, Some(0)),
+            Ok(ReorderTarget::Index(0))
+        );
+        assert!(reorder_target(None, None, None).is_err());
+        assert!(reorder_target(Some(1), Some(2), None).is_err());
+        assert!(reorder_target(None, None, Some(-1)).is_err());
+    }
+
+    #[kramli_test_macros::test]
+    fn items_reorder_parses_one_target_and_rejects_none_or_many() {
+        let cli = Cli::try_parse_from(["kramli", "items", "reorder", "5", "--after", "9"])
+            .expect("reorder with a single target should parse");
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Items { action }) if matches!(
+                *action,
+                ItemCmd::Reorder { id: 5, after: Some(9), before: None, index: None }
+            )
+        ));
+        assert!(Cli::try_parse_from(["kramli", "items", "reorder", "5"]).is_err());
+        assert!(Cli::try_parse_from([
+            "kramli", "items", "reorder", "5", "--before", "1", "--index", "0"
+        ])
+        .is_err());
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn items_reorder_dry_run_previews_put_without_sending_it() {
+        let responses = vec![json!({
+            "id": 5, "list_id": 7, "text": "Child", "parent_item_id": 3
+        })
+        .to_string()];
+        let (base_url, requests) = server_with_base_url(responses).await;
+        let previewed = with_env_vars_async(
+            &[
+                ("KRAMLI_URL", base_url.as_str()),
+                (TEST_KRAMLI_API_KEY_ENV, "kramli_test"),
+            ],
+            || async {
+                dry_run_requests_for_command(&Commands::Items {
+                    action: Box::new(ItemCmd::Reorder {
+                        id: 5,
+                        before: None,
+                        after: Some(9),
+                        index: None,
+                    }),
+                })
+                .await
+                .expect("preview should resolve")
+                .expect("reorder has a preview")
+            },
+        )
+        .await;
+        assert_eq!(requests.await.unwrap(), vec!["GET /api/items/5 HTTP/1.1"]);
+        assert_eq!(previewed.len(), 1);
+        assert_eq!(previewed[0].method, "PUT");
+        assert_eq!(previewed[0].path, "/api/lists/7/reorder");
+        assert_eq!(
+            previewed[0].body,
+            Some(json!({"item_id": 5, "parent_item_id": 3, "after_id": 9}))
+        );
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn items_reorder_puts_the_target_for_the_items_parent() {
+        let responses = vec![
+            json!({"id": 5, "list_id": 7, "text": "Child", "parent_item_id": 3}).to_string(),
+            json!({"ok": true}).to_string(),
+        ];
+        let (base_url, requests) = server_with_base_url(responses).await;
+        with_env_vars_async(
+            &[
+                ("KRAMLI_URL", base_url.as_str()),
+                (TEST_KRAMLI_API_KEY_ENV, "kramli_test"),
+                (TEST_KRAMLI_AUTO_HANDOFF_ENV, "0"),
+            ],
+            || async {
+                run_items(
+                    ItemCmd::Reorder {
+                        id: 5,
+                        before: Some(8),
+                        after: None,
+                        index: None,
+                    },
+                    true,
+                )
+                .await
+                .expect("reorder should succeed");
+            },
+        )
+        .await;
+        let requests = requests.await.unwrap();
+        assert_eq!(requests[0], "GET /api/items/5 HTTP/1.1");
+        assert_eq!(requests[1], "PUT /api/lists/7/reorder HTTP/1.1");
+    }
 }
 
 #[derive(Subcommand, Clone)]
@@ -7518,6 +7646,9 @@ pub(crate) enum ItemCmd {
         /// Sort by creation date (oldest first)
         #[arg(long, conflicts_with = "newest")]
         oldest: bool,
+        /// Skip this many items after filtering/sorting (use with --limit to page)
+        #[arg(long)]
+        offset: Option<usize>,
         /// Limit number of returned items after filtering/sorting
         #[arg(long)]
         limit: Option<usize>,
@@ -7646,6 +7777,20 @@ pub(crate) enum ItemCmd {
         /// Move the item back to the top level
         #[arg(long)]
         no_parent: bool,
+    },
+    /// Move an item among its siblings
+    #[command(group = clap::ArgGroup::new("target").required(true).multiple(false).args(["before", "after", "index"]))]
+    Reorder {
+        id: i64,
+        /// Place the item directly before this sibling item ID
+        #[arg(long)]
+        before: Option<i64>,
+        /// Place the item directly after this sibling item ID
+        #[arg(long)]
+        after: Option<i64>,
+        /// Place the item at this 0-based position among its siblings
+        #[arg(long)]
+        index: Option<i64>,
     },
     /// Toggle an item between done and not done
     #[command(alias = "check")]
@@ -8167,6 +8312,21 @@ async fn dry_run_requests_for_command(
                 ItemCmd::Update { id, assign, .. } => {
                     *assign = preview_assign_arg(Scope::Item(*id), assign.take()).await?;
                 }
+                ItemCmd::Reorder {
+                    id,
+                    before,
+                    after,
+                    index,
+                } => {
+                    let target = reorder_target(*before, *after, *index)?;
+                    let item: ListItem = get_api()?.get(&format!("/items/{id}")).await?;
+                    let (path, body) = reorder_request(&item, target)?;
+                    return Ok(Some(vec![dry_run_request(
+                        "PUT",
+                        format!("/api{path}"),
+                        Some(body),
+                    )]));
+                }
                 _ => {}
             }
             dry_run_requests_for_item_cmd(&resolved)
@@ -8435,6 +8595,9 @@ fn dry_run_requests_for_item_cmd(cmd: &ItemCmd) -> Result<Option<Vec<DryRunReque
                 format!("/api/items/{id}"),
                 Some(Value::Object(body)),
             )]))
+        }
+        ItemCmd::Reorder { .. } => {
+            Err("reorder preview must be resolved against the item first".to_string())
         }
         ItemCmd::Done { id } => Ok(Some(vec![dry_run_request(
             "PATCH",
@@ -9664,6 +9827,7 @@ async fn run_items_query(
             contains,
             newest,
             oldest,
+            offset,
             limit,
             filters,
         } => {
@@ -9678,6 +9842,7 @@ async fn run_items_query(
                     contains: contains.clone(),
                     newest: *newest,
                     oldest: *oldest,
+                    offset: *offset,
                     limit: *limit,
                     filters: filters.clone(),
                 },
@@ -9814,6 +9979,15 @@ async fn run_items_mutate(api: &ApiClient, cmd: ItemCmd, as_json: bool) -> Resul
             )
             .await?
         }
+        ItemCmd::Reorder {
+            id,
+            before,
+            after,
+            index,
+        } => {
+            let target = reorder_target(before, after, index)?;
+            run_items_reorder(api, as_json, id, target).await?
+        }
         ItemCmd::Done { id } => run_items_done(api, as_json, id).await?,
         ItemCmd::Vote { id } => run_items_vote(api, as_json, id).await?,
         ItemCmd::Delete { id } => run_items_delete(api, as_json, id).await?,
@@ -9837,6 +10011,7 @@ struct ItemListArgs {
     contains: Option<String>,
     newest: bool,
     oldest: bool,
+    offset: Option<usize>,
     limit: Option<usize>,
     filters: ItemFilterArgs,
 }
@@ -9850,6 +10025,7 @@ async fn run_items_list(api: &ApiClient, as_json: bool, args: ItemListArgs) -> R
         contains,
         newest,
         oldest,
+        offset,
         limit,
         filters,
     } = args;
@@ -9914,9 +10090,7 @@ async fn run_items_list(api: &ApiClient, as_json: bool, args: ItemListArgs) -> R
         filtered.sort_by(|a, b| a.created_at.cmp(&b.created_at));
     }
 
-    if let Some(max) = limit {
-        filtered.truncate(max);
-    }
+    page_items(&mut filtered, offset, limit);
 
     json_or!(
         as_json,
@@ -10333,6 +10507,82 @@ fn parse_id_values(raw: &str) -> Vec<Value> {
 
 fn empty_json_object() -> Value {
     Value::Object(serde_json::Map::new())
+}
+
+/// Drop the first `offset` items, then keep at most `limit` of the rest.
+pub(crate) fn page_items<T>(items: &mut Vec<T>, offset: Option<usize>, limit: Option<usize>) {
+    if let Some(skip) = offset {
+        items.drain(..skip.min(items.len()));
+    }
+    if let Some(max) = limit {
+        items.truncate(max);
+    }
+}
+
+/// Where to place a reordered item among its siblings.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ReorderTarget {
+    Before(i64),
+    After(i64),
+    Index(i64),
+}
+
+/// Require exactly one of before/after/index.
+pub(crate) fn reorder_target(
+    before: Option<i64>,
+    after: Option<i64>,
+    index: Option<i64>,
+) -> Result<ReorderTarget, String> {
+    match (before, after, index) {
+        (Some(id), None, None) => Ok(ReorderTarget::Before(id)),
+        (None, Some(id), None) => Ok(ReorderTarget::After(id)),
+        (None, None, Some(position)) if position >= 0 => Ok(ReorderTarget::Index(position)),
+        _ => Err(tr("cli-reorder-target-exactly-one")),
+    }
+}
+
+/// Build the `PUT /lists/<id>/reorder` path and body that move `item` to `target`.
+fn reorder_request(item: &ListItem, target: ReorderTarget) -> Result<(String, Value), String> {
+    let list_id = item
+        .list_id
+        .ok_or_else(|| tr_args("cli-item-not-found", &[("id", item.id.to_string())]))?;
+    let mut body = json!({"item_id": item.id, "parent_item_id": item.parent_item_id});
+    let (key, value) = match target {
+        ReorderTarget::Before(sibling) => ("before_id", sibling),
+        ReorderTarget::After(sibling) => ("after_id", sibling),
+        ReorderTarget::Index(position) => ("index", position),
+    };
+    body[key] = json!(value);
+    Ok((format!("/lists/{list_id}/reorder"), body))
+}
+
+/// Move an item within its sibling group via `PUT /lists/<id>/reorder`.
+pub(crate) async fn reorder_item(
+    api: &ApiClient,
+    id: i64,
+    target: ReorderTarget,
+) -> Result<Value, String> {
+    let item: ListItem = api.get(&format!("/items/{id}")).await?;
+    let (path, body) = reorder_request(&item, target)?;
+    api.put(&path, &body).await
+}
+
+async fn run_items_reorder(
+    api: &ApiClient,
+    as_json: bool,
+    id: i64,
+    target: ReorderTarget,
+) -> Result<(), String> {
+    let resp: Value = reorder_item(api, id, target).await?;
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).unwrap_or_default()
+        );
+    } else {
+        println!("{} {}", "✓".green(), tr("cli-item-reordered"));
+    }
+    Ok(())
 }
 
 async fn run_items_done(api: &ApiClient, as_json: bool, id: i64) -> Result<(), String> {

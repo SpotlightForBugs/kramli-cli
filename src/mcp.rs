@@ -123,6 +123,7 @@ async fn dispatch_named_tool(
         "create_item" => create_item(api, args).await,
         "update_item" => update_item(api, args).await,
         "toggle_item_done" => toggle_item_done(api, args).await,
+        "reorder_item" => reorder_item(api, args).await,
         "delete_item" => delete_item(api, args).await,
         "upload_item_attachment" => upload_item_attachment_tool(api, args).await,
         "get_list" => get_list(api, args).await,
@@ -228,6 +229,7 @@ fn mcp_tool_trace_name(name: &str) -> &'static str {
         "create_item" => "create_item",
         "update_item" => "update_item",
         "toggle_item_done" => "toggle_item_done",
+        "reorder_item" => "reorder_item",
         "delete_item" => "delete_item",
         "upload_item_attachment" => "upload_item_attachment",
         "get_list" => "get_list",
@@ -311,6 +313,9 @@ async fn list_items(api: &ApiClient, args: &Map<String, Value>) -> Result<Value,
     let contains = optional_string(args, "contains")?.map(|value| value.to_lowercase());
     let newest = optional_bool(args, "newest")?.unwrap_or(false);
     let oldest = optional_bool(args, "oldest")?.unwrap_or(false);
+    let offset = optional_i64(args, "offset")?
+        .map(|value| value.max(0) as usize)
+        .filter(|value| *value > 0);
     let limit = optional_i64(args, "limit")?
         .map(|value| value.max(0) as usize)
         .filter(|value| *value > 0);
@@ -356,9 +361,7 @@ async fn list_items(api: &ApiClient, args: &Map<String, Value>) -> Result<Value,
         filtered.sort_by(|a, b| a.created_at.cmp(&b.created_at));
     }
 
-    if let Some(max) = limit {
-        filtered.truncate(max);
-    }
+    crate::cli::page_items(&mut filtered, offset, limit);
 
     serde_json::to_value(filtered).map_err(|e| e.to_string())
 }
@@ -526,6 +529,16 @@ async fn toggle_item_done(api: &ApiClient, args: &Map<String, Value>) -> Result<
     let id = required_i64(args, "id")?;
     api.patch_json(&format!("/items/{id}/done"), &empty_json_object())
         .await
+}
+
+async fn reorder_item(api: &ApiClient, args: &Map<String, Value>) -> Result<Value, String> {
+    let id = required_i64(args, "id")?;
+    let target = crate::cli::reorder_target(
+        optional_i64(args, "before_id")?,
+        optional_i64(args, "after_id")?,
+        optional_i64(args, "index")?,
+    )?;
+    crate::cli::reorder_item(api, id, target).await
 }
 
 async fn delete_item(api: &ApiClient, args: &Map<String, Value>) -> Result<Value, String> {
@@ -1323,6 +1336,7 @@ fn tools() -> Vec<Value> {
                     "contains": {"type": "string"},
                     "newest": {"type": "boolean"},
                     "oldest": {"type": "boolean"},
+                    "offset": {"type": "integer", "description": "Skip this many items after filtering and sorting."},
                     "limit": {"type": "integer"},
                     "tag": {"type": "string", "description": "Only items with this tag."},
                     "untagged": {"type": "boolean", "description": "Only items without tags."},
@@ -1429,6 +1443,26 @@ fn tools() -> Vec<Value> {
                 "type": "object",
                 "properties": {"id": {"type": "integer"}},
                 "required": ["id"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "reorder_item",
+            "description": tr("mcp-tool-reorder-item"),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer"},
+                    "before_id": {"type": "integer", "description": "Place the item directly before this sibling item ID."},
+                    "after_id": {"type": "integer", "description": "Place the item directly after this sibling item ID."},
+                    "index": {"type": "integer", "description": "Place the item at this 0-based position among its siblings."}
+                },
+                "required": ["id"],
+                "oneOf": [
+                    {"required": ["before_id"]},
+                    {"required": ["after_id"]},
+                    {"required": ["index"]}
+                ],
                 "additionalProperties": false
             }
         }),
@@ -1616,9 +1650,9 @@ mod tests {
         insert_optional_string, insert_reminder_fields, list_items, mcp_method_trace_name,
         mcp_tool_trace_name, optional_bool, optional_clearable_string, optional_i64,
         optional_i64_array, optional_preserved_string, optional_string, optional_string_array,
-        read_message, required_i64, required_string, run_stdio, run_with_io, toggle_item_done,
-        tool_result, tool_text_result, tools, try_parse_message, update_item, update_list,
-        write_message, MessageFraming,
+        read_message, reorder_item, required_i64, required_string, run_stdio, run_with_io,
+        toggle_item_done, tool_result, tool_text_result, tools, try_parse_message, update_item,
+        update_list, write_message, MessageFraming,
     };
     use crate::api::ApiClient;
     use crate::attachments::initialize_mcp_file_policy;
@@ -2645,6 +2679,106 @@ mod tests {
         assert!(requests[4].contains("\"due_date\":\"\""));
         assert!(requests[4].contains("\"reminder_time\":\"\""));
         assert!(requests[4].contains("\"color\":\"\""));
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn list_items_offset_skips_after_filtering_and_before_limit() {
+        let items = (1..=5)
+            .map(|id| json!({"id": id, "list_id": 7, "text": format!("item {id}"), "is_done": false}))
+            .collect::<Vec<_>>();
+        let (api, _requests) = api_with_responses(vec![
+            json!(items).to_string(),
+            json!(items).to_string(),
+            json!(items).to_string(),
+        ])
+        .await;
+
+        let page = |args: Value| {
+            let api = &api;
+            async move {
+                let args = args.as_object().cloned().expect("args object");
+                let value = list_items(api, &args).await.expect("list_items");
+                value
+                    .as_array()
+                    .expect("array")
+                    .iter()
+                    .map(|item| item["id"].as_i64().expect("id"))
+                    .collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(
+            page(json!({"list_id": 7, "offset": 1, "limit": 2})).await,
+            vec![2, 3]
+        );
+        assert_eq!(page(json!({"list_id": 7, "offset": 4})).await, vec![5]);
+        assert!(page(json!({"list_id": 7, "offset": 99})).await.is_empty());
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn reorder_item_sends_parent_and_target_to_the_list_reorder_endpoint() {
+        let (api, requests) = api_with_responses(vec![
+            json!({"id": 5, "list_id": 7, "text": "Child", "parent_item_id": 3}).to_string(),
+            json!({"ok": true}).to_string(),
+            json!({"id": 6, "list_id": 7, "text": "Top"}).to_string(),
+            json!({"ok": true}).to_string(),
+        ])
+        .await;
+
+        let after = json!({"id": 5, "after_id": 9})
+            .as_object()
+            .cloned()
+            .expect("args object");
+        assert_eq!(
+            reorder_item(&api, &after).await.expect("reorder after")["ok"],
+            true
+        );
+        let index = json!({"id": 6, "index": 0})
+            .as_object()
+            .cloned()
+            .expect("args object");
+        reorder_item(&api, &index).await.expect("reorder index");
+
+        let none = json!({"id": 5}).as_object().cloned().expect("args object");
+        assert!(reorder_item(&api, &none).await.is_err());
+        let two = json!({"id": 5, "before_id": 1, "index": 0})
+            .as_object()
+            .cloned()
+            .expect("args object");
+        assert!(reorder_item(&api, &two).await.is_err());
+        let negative = json!({"id": 5, "index": -1})
+            .as_object()
+            .cloned()
+            .expect("args object");
+        assert!(reorder_item(&api, &negative).await.is_err());
+
+        let requests = requests.await.expect("server should finish");
+        let first_lines = requests
+            .iter()
+            .map(|request| request.lines().next().unwrap_or_default().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            first_lines,
+            vec![
+                "GET /api/items/5 HTTP/1.1",
+                "PUT /api/lists/7/reorder HTTP/1.1",
+                "GET /api/items/6 HTTP/1.1",
+                "PUT /api/lists/7/reorder HTTP/1.1",
+            ]
+        );
+        for fragment in ["\"item_id\":5", "\"parent_item_id\":3", "\"after_id\":9"] {
+            assert!(
+                requests[1].contains(fragment),
+                "{fragment}: {}",
+                requests[1]
+            );
+        }
+        for fragment in ["\"item_id\":6", "\"parent_item_id\":null", "\"index\":0"] {
+            assert!(
+                requests[3].contains(fragment),
+                "{fragment}: {}",
+                requests[3]
+            );
+        }
     }
 
     #[kramli_test_macros::tokio_test]

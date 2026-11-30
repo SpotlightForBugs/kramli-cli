@@ -53,6 +53,8 @@ cli-item-toggled = Статус элемента изменён.
 cli-item-upvoted = Голос за элемент #{ $id } добавлен ({ $count } голосов).
 cli-item-vote-removed = Голос с элемента #{ $id } удалён ({ $count } голосов).
 cli-item-deleted = Элемент удалён.
+cli-item-reordered = Элемент перемещён.
+cli-reorder-target-exactly-one = Укажите ровно один из параметров --before, --after или --index (0 или больше).
 cli-no-completed-items = Нет завершённых элементов.
 cli-comment-added = Комментарий добавлен.
 cli-check-all-done = Все элементы отмечены как выполненные.
@@ -228,6 +230,7 @@ mcp-tool-create-item = Создать элемент в списке Kramli.
 mcp-tool-update-item = Обновить поля существующего элемента Kramli.
 mcp-tool-toggle-item = Переключить элемент Kramli между открытым и выполненным.
 mcp-tool-delete-item = Удалить элемент Kramli.
+mcp-tool-reorder-item = Переместить элемент Kramli на новую позицию среди элементов того же уровня.
 
 models-search-object-shape-unsupported = Неподдерживаемая форма объекта в ответе поиска
 models-search-array-shape-unsupported = Неподдерживаемая форма массива в ответе поиска

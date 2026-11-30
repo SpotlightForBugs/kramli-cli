@@ -53,6 +53,8 @@ cli-item-toggled = Itemstatus omgeschakeld.
 cli-item-upvoted = Upvote toegevoegd aan item #{ $id } ({ $count } stemmen).
 cli-item-vote-removed = Stem verwijderd van item #{ $id } ({ $count } stemmen).
 cli-item-deleted = Item verwijderd.
+cli-item-reordered = Item verplaatst.
+cli-reorder-target-exactly-one = Geef precies één van --before, --after of --index (0 of hoger) op.
 cli-no-completed-items = Geen voltooide items.
 cli-comment-added = Reactie toegevoegd.
 cli-check-all-done = Alle items als voltooid gemarkeerd.
@@ -228,6 +230,7 @@ mcp-tool-create-item = Maak een item aan in een Kramli-lijst.
 mcp-tool-update-item = Werk velden van een bestaand Kramli-item bij.
 mcp-tool-toggle-item = Wissel een Kramli-item tussen open en voltooid.
 mcp-tool-delete-item = Verwijder een Kramli-item.
+mcp-tool-reorder-item = Verplaats een Kramli-item naar een nieuwe positie tussen zijn broers en zussen.
 
 models-search-object-shape-unsupported = Niet-ondersteunde objectvorm in zoekantwoord
 models-search-array-shape-unsupported = Niet-ondersteunde arrayvorm in zoekantwoord

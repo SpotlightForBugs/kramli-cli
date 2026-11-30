@@ -53,6 +53,8 @@ cli-item-toggled = Status umgeschaltet.
 cli-item-upvoted = Eintrag #{ $id } hochgestimmt ({ $count } Stimmen).
 cli-item-vote-removed = Stimme für Eintrag #{ $id } entfernt ({ $count } Stimmen).
 cli-item-deleted = Eintrag gelöscht.
+cli-item-reordered = Eintrag verschoben.
+cli-reorder-target-exactly-one = Genau eine der Optionen --before, --after oder --index (0 oder höher) angeben.
 cli-no-completed-items = Keine erledigten Einträge.
 cli-comment-added = Kommentar hinzugefügt.
 cli-check-all-done = Alle Einträge als erledigt markiert.
@@ -228,6 +230,7 @@ mcp-tool-create-item = Eintrag in einer Kramli-Liste erstellen.
 mcp-tool-update-item = Felder eines bestehenden Kramli-Eintrags aktualisieren.
 mcp-tool-toggle-item = Einen Kramli-Eintrag zwischen offen und erledigt umschalten.
 mcp-tool-delete-item = Einen Kramli-Eintrag löschen.
+mcp-tool-reorder-item = Einen Kramli-Eintrag an eine neue Position unter seinen Geschwistern verschieben.
 
 models-search-object-shape-unsupported = Suchantwort-Objektformat wird nicht unterstützt
 models-search-array-shape-unsupported = Suchantwort-Arrayformat wird nicht unterstützt

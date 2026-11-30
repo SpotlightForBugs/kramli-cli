@@ -53,6 +53,8 @@ cli-item-toggled = Öğe durumu değiştirildi.
 cli-item-upvoted = #{ $id } öğesine oy verildi ({ $count } oy).
 cli-item-vote-removed = #{ $id } öğesindeki oy kaldırıldı ({ $count } oy).
 cli-item-deleted = Öğe silindi.
+cli-item-reordered = Öğe taşındı.
+cli-reorder-target-exactly-one = --before, --after veya --index (0 ya da üzeri) seçeneklerinden yalnızca birini verin.
 cli-no-completed-items = Tamamlanmış öğe yok.
 cli-comment-added = Yorum eklendi.
 cli-check-all-done = Tüm öğeler tamamlandı olarak işaretlendi.
@@ -228,6 +230,7 @@ mcp-tool-create-item = Bir Kramli listesinde öğe oluştur.
 mcp-tool-update-item = Var olan bir Kramli öğesinin alanlarını güncelle.
 mcp-tool-toggle-item = Bir Kramli öğesini açık ve tamamlandı arasında değiştir.
 mcp-tool-delete-item = Bir Kramli öğesini sil.
+mcp-tool-reorder-item = Bir Kramli öğesini aynı düzeydeki öğeler arasında yeni bir konuma taşı.
 
 models-search-object-shape-unsupported = Desteklenmeyen arama yanıtı nesne biçimi
 models-search-array-shape-unsupported = Desteklenmeyen arama yanıtı dizi biçimi
