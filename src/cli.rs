@@ -4524,6 +4524,28 @@ mod tests {
         assert!(missing.is_err(), "dry-run must validate attachment paths");
     }
 
+    #[kramli_test_macros::test]
+    fn action_result_json_merges_fields_with_ok_and_action() {
+        let out = action_result_json("member_removed", &json!({"list_id": 4, "user_id": 9}));
+        assert_eq!(
+            out,
+            json!({"ok": true, "action": "member_removed", "list_id": 4, "user_id": 9})
+        );
+        assert_eq!(
+            action_result_json("undo", &Value::Null),
+            json!({"ok": true, "action": "undo"})
+        );
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn json_output_scope_is_active_only_inside_json_commands() {
+        assert!(!json_output_active());
+        let seen = JSON_OUTPUT_ACTIVE
+            .scope(true, async { json_output_active() })
+            .await;
+        assert!(seen);
+    }
+
     #[kramli_test_macros::tokio_test]
     async fn dry_run_login_previews_without_prompting_or_storing_credentials() {
         let requests = dry_run_requests_for_command(&Commands::Login {
@@ -7383,6 +7405,31 @@ struct CommandContext {
 
 tokio::task_local! {
     static DRY_RUN_ACTIVE: bool;
+    static JSON_OUTPUT_ACTIVE: bool;
+}
+
+fn json_output_active() -> bool {
+    JSON_OUTPUT_ACTIVE
+        .try_with(|active| *active)
+        .unwrap_or(false)
+}
+
+/// Print a machine-readable success object (`--json`) or the human `✓` line.
+fn action_result_json(action: &str, fields: &Value) -> Value {
+    let mut out = json!({"ok": true, "action": action});
+    if let (Some(target), Some(extra)) = (out.as_object_mut(), fields.as_object()) {
+        target.extend(extra.clone());
+    }
+    out
+}
+
+fn print_action_result(as_json: bool, action: &str, fields: Value, human: String) {
+    if as_json {
+        let out = action_result_json(action, &fields);
+        println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+    } else {
+        println!("{} {}", "✓".green(), human);
+    }
 }
 
 /// True while the current command (or a batch line it spawned) runs under `--dry-run`.
@@ -7414,8 +7461,11 @@ async fn run_command_with_context(
     command: Commands,
     context: CommandContext,
 ) -> Result<(), String> {
-    DRY_RUN_ACTIVE
-        .scope(context.dry_run, run_command_scoped(command, context))
+    JSON_OUTPUT_ACTIVE
+        .scope(
+            context.as_json,
+            DRY_RUN_ACTIVE.scope(context.dry_run, run_command_scoped(command, context)),
+        )
         .await
 }
 
@@ -8210,16 +8260,18 @@ where
         cfg.set_base_url(Some(u.clone()));
     }
 
-    println!(
-        "{}",
-        tr_args(
-            "cli-login-generate-api-key",
-            &[(
-                "url",
-                format!("{}/settings#api-keys", cfg.base_url().trim_end_matches('/')),
-            )],
-        )
+    let instructions = tr_args(
+        "cli-login-generate-api-key",
+        &[(
+            "url",
+            format!("{}/settings#api-keys", cfg.base_url().trim_end_matches('/')),
+        )],
     );
+    if json_output_active() {
+        eprintln!("{instructions}");
+    } else {
+        println!("{instructions}");
+    }
 
     let key: String = prompt_key()?;
 
@@ -8246,8 +8298,19 @@ where
                 .clone()
                 .or_else(|| p.email.clone())
                 .unwrap_or_else(|| tr("common-unknown"));
-            println!("{} {} {}", "✓".green(), tr("cli-logged-in-as"), name.bold());
-            println!("  {}", tr("cli-api-key-stored"));
+            if json_output_active() {
+                let out = json!({
+                    "ok": true,
+                    "action": "login",
+                    "server": cfg.base_url(),
+                    "logged_in": true,
+                    "profile": profile_json_with_lang(&p),
+                });
+                println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+            } else {
+                println!("{} {} {}", "✓".green(), tr("cli-logged-in-as"), name.bold());
+                println!("  {}", tr("cli-api-key-stored"));
+            }
         }
         Err(e) => {
             delete_api_key(&cfg)?;
@@ -8267,7 +8330,12 @@ where
     DeleteKey: FnOnce(&Config) -> Result<(), String>,
 {
     delete_api_key(cfg)?;
-    println!("{} {}", "✓".green(), tr("cli-logged-out"));
+    print_action_result(
+        json_output_active(),
+        "logout",
+        json!({"server": cfg.base_url(), "logged_in": false}),
+        tr("cli-logged-out"),
+    );
     Ok(())
 }
 
@@ -8602,10 +8670,7 @@ async fn fetch_latest_release() -> Result<GitHubRelease, String> {
         Err(error) => {
             span.set_status(false);
             span.finish();
-            return Err(tr_args(
-                "api-network-error",
-                &[("error", error.to_string())],
-            ));
+            return Err(crate::error_report::network_error(error.to_string()));
         }
     };
 
@@ -8627,15 +8692,12 @@ async fn fetch_latest_release() -> Result<GitHubRelease, String> {
         Err(error) => {
             span.set_status(false);
             span.finish();
-            return Err(tr_args(
-                "api-network-error",
-                &[("error", error.to_string())],
-            ));
+            return Err(crate::error_report::network_error(error.to_string()));
         }
     };
     span.set_data_i64("api.response_bytes", text.len() as i64);
     let result = serde_json::from_str::<GitHubRelease>(&text)
-        .map_err(|e| tr_args("api-network-error", &[("error", e.to_string())]));
+        .map_err(|e| crate::error_report::network_error(e.to_string()));
     span.set_status(result.is_ok());
     span.finish();
     result
@@ -9713,7 +9775,12 @@ async fn run_folders(cmd: FolderCmd, as_json: bool) -> Result<(), String> {
         }
         FolderCmd::Delete { id } => {
             let _: OkResponse = api.delete(&format!("/folders/{id}")).await?;
-            println!("{} {}", "✓".green(), tr("cli-folder-deleted"));
+            print_action_result(
+                as_json,
+                "folder_deleted",
+                json!({"folder_id": id}),
+                tr("cli-folder-deleted"),
+            );
         }
     }
     Ok(())
@@ -9739,16 +9806,22 @@ async fn run_members(cmd: MemberCmd, as_json: bool) -> Result<(), String> {
                     &json!({"email": email, "role": role}),
                 )
                 .await?;
-            println!(
-                "{} {}",
-                "✓".green(),
-                tr_args("cli-member-invited", &[("email", email)])
+            print_action_result(
+                as_json,
+                "member_invited",
+                json!({"list_id": list_id, "email": email, "role": role}),
+                tr_args("cli-member-invited", &[("email", email.clone())]),
             );
         }
         MemberCmd::Remove { list_id, user_id } => {
             api.delete_ok(&format!("/lists/{list_id}/members/{user_id}"))
                 .await?;
-            println!("{} {}", "✓".green(), tr("cli-member-removed"));
+            print_action_result(
+                as_json,
+                "member_removed",
+                json!({"list_id": list_id, "user_id": user_id}),
+                tr("cli-member-removed"),
+            );
         }
         MemberCmd::Role {
             list_id,
@@ -9761,7 +9834,12 @@ async fn run_members(cmd: MemberCmd, as_json: bool) -> Result<(), String> {
                     &json!({"role": role}),
                 )
                 .await?;
-            println!("{} {}", "✓".green(), tr("cli-member-role-updated"));
+            print_action_result(
+                as_json,
+                "member_role_updated",
+                json!({"list_id": list_id, "user_id": user_id, "role": role}),
+                tr("cli-member-role-updated"),
+            );
         }
         MemberCmd::InviteLink { list_id } => {
             let resp: Value = api
@@ -9786,13 +9864,23 @@ async fn run_members(cmd: MemberCmd, as_json: bool) -> Result<(), String> {
         }
         MemberCmd::Unshare { list_id } => {
             api.delete_ok(&format!("/lists/{list_id}/share")).await?;
-            println!("{} {}", "✓".green(), tr("cli-public-link-removed"));
+            print_action_result(
+                as_json,
+                "public_link_removed",
+                json!({"list_id": list_id}),
+                tr("cli-public-link-removed"),
+            );
         }
         MemberCmd::Leave { list_id } => {
             let _: Value = api
                 .post(&format!("/lists/{list_id}/leave"), &empty_json_object())
                 .await?;
-            println!("{} {}", "✓".green(), tr("cli-list-left"));
+            print_action_result(
+                as_json,
+                "list_left",
+                json!({"list_id": list_id}),
+                tr("cli-list-left"),
+            );
         }
     }
     Ok(())
@@ -9887,10 +9975,11 @@ async fn run_keys(cmd: KeyCmd, as_json: bool) -> Result<(), String> {
         }
         KeyCmd::Revoke { key_id } => {
             let _: Value = api.delete(&format!("/api-keys/{key_id}")).await?;
-            println!(
-                "{} {}",
-                "✓".green(),
-                tr_args("cli-api-key-revoked", &[("id", key_id.to_string())])
+            print_action_result(
+                as_json,
+                "api_key_revoked",
+                json!({"key_id": key_id}),
+                tr_args("cli-api-key-revoked", &[("id", key_id.to_string())]),
             );
         }
     }
@@ -10082,7 +10171,12 @@ async fn run_undo(list_id: i64) -> Result<(), String> {
     let _: Value = api
         .post(&format!("/lists/{list_id}/undo"), &empty_json_object())
         .await?;
-    println!("{} {}", "✓".green(), tr("cli-undo-done"));
+    print_action_result(
+        json_output_active(),
+        "undo",
+        json!({"list_id": list_id}),
+        tr("cli-undo-done"),
+    );
     Ok(())
 }
 
@@ -10091,7 +10185,12 @@ async fn run_redo(list_id: i64) -> Result<(), String> {
     let _: Value = api
         .post(&format!("/lists/{list_id}/redo"), &empty_json_object())
         .await?;
-    println!("{} {}", "✓".green(), tr("cli-redo-done"));
+    print_action_result(
+        json_output_active(),
+        "redo",
+        json!({"list_id": list_id}),
+        tr("cli-redo-done"),
+    );
     Ok(())
 }
 
@@ -10455,6 +10554,7 @@ async fn run_batch_json(file: &str, keep_going: bool) -> Result<(), String> {
     if failed == 0 {
         Ok(())
     } else {
+        crate::error_report::mark_reported();
         Err(first_error.unwrap_or_else(|| tr("cli-batch-failed")))
     }
 }
@@ -10737,7 +10837,7 @@ async fn run_ping(as_json: bool) -> Result<(), String> {
         .get(&url)
         .send()
         .await
-        .map_err(|e| tr_args("api-network-error", &[("error", e.to_string())]))?;
+        .map_err(|e| crate::error_report::network_error(e.to_string()))?;
     let ms = start.elapsed().as_millis();
     let ok = resp.status().is_success();
     if as_json {

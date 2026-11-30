@@ -4,6 +4,7 @@ mod api;
 mod attachments;
 mod cli;
 mod config;
+mod error_report;
 mod i18n;
 mod internal_links;
 mod mcp;
@@ -28,7 +29,35 @@ use std::process::ExitCode;
 
 #[cfg(not(test))]
 fn main() -> ExitCode {
-    run_with_cli(Cli::parse())
+    match Cli::try_parse() {
+        Ok(cli) => run_with_cli(cli),
+        Err(error) => exit_with_parse_error(error, std::env::args_os()),
+    }
+}
+
+#[cfg(not(test))]
+fn exit_with_parse_error(
+    error: clap::Error,
+    args: impl Iterator<Item = std::ffi::OsString>,
+) -> ExitCode {
+    use clap::error::ErrorKind;
+
+    let wants_json = args.into_iter().any(|arg| arg == "--json");
+    if wants_json
+        && !matches!(
+            error.kind(),
+            ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+        )
+    {
+        let message = error.render().to_string();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&error_report::json_usage_error(message.trim()))
+                .unwrap_or_default()
+        );
+        return ExitCode::from(2);
+    }
+    error.exit()
 }
 
 #[cfg(test)]
@@ -67,11 +96,22 @@ where
         }
     };
 
+    let as_json = cli.json;
+    error_report::clear();
     if let Err(e) = runtime.block_on(cli::run(cli)) {
         if guard.is_some() && telemetry::should_capture_command_error(&e) {
             telemetry::capture_command_error(&e);
         }
-        eprintln!("\x1b[31m{}\x1b[0m {e}", tr("main-error-prefix"));
+        if as_json {
+            if !error_report::take_reported() {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&error_report::json_error(&e)).unwrap_or_default()
+                );
+            }
+        } else {
+            eprintln!("\x1b[31m{}\x1b[0m {e}", tr("main-error-prefix"));
+        }
         return ExitCode::FAILURE;
     }
 
