@@ -861,10 +861,7 @@ async fn read_message<R: AsyncRead + Unpin>(
         }
 
         let mut chunk = [0_u8; 8192];
-        let bytes_read = reader
-            .read(&mut chunk)
-            .await
-            .map_err(|e| tr_args("mcp-read-message-error", &[("error", e.to_string())]))?;
+        let bytes_read = reader.read(&mut chunk).await.map_err(read_message_error)?;
         if bytes_read == 0 {
             if buffer.iter().all(u8::is_ascii_whitespace) {
                 buffer.clear();
@@ -918,6 +915,18 @@ fn try_parse_message(buffer: &mut Vec<u8>) -> Result<Option<IncomingMessage>, St
     Ok(None)
 }
 
+fn read_message_error(error: std::io::Error) -> String {
+    tr_args("mcp-read-message-error", &[("error", error.to_string())])
+}
+
+fn write_response_error(error: std::io::Error) -> String {
+    tr_args("mcp-write-response-error", &[("error", error.to_string())])
+}
+
+fn flush_response_error(error: std::io::Error) -> String {
+    tr_args("mcp-flush-response-error", &[("error", error.to_string())])
+}
+
 async fn write_message<W: AsyncWrite + Unpin>(
     writer: &mut W,
     message: &Value,
@@ -928,30 +937,24 @@ async fn write_message<W: AsyncWrite + Unpin>(
         writer
             .write_all(&body)
             .await
-            .map_err(|e| tr_args("mcp-write-response-error", &[("error", e.to_string())]))?;
+            .map_err(write_response_error)?;
         writer
             .write_all(b"\n")
             .await
-            .map_err(|e| tr_args("mcp-write-response-error", &[("error", e.to_string())]))?;
-        return writer
-            .flush()
-            .await
-            .map_err(|e| tr_args("mcp-flush-response-error", &[("error", e.to_string())]));
+            .map_err(write_response_error)?;
+        return writer.flush().await.map_err(flush_response_error);
     }
 
     let header = format!("Content-Length: {}\r\n\r\n", body.len());
     writer
         .write_all(header.as_bytes())
         .await
-        .map_err(|e| tr_args("mcp-write-response-error", &[("error", e.to_string())]))?;
+        .map_err(write_response_error)?;
     writer
         .write_all(&body)
         .await
-        .map_err(|e| tr_args("mcp-write-response-error", &[("error", e.to_string())]))?;
-    writer
-        .flush()
-        .await
-        .map_err(|e| tr_args("mcp-flush-response-error", &[("error", e.to_string())]))
+        .map_err(write_response_error)?;
+    writer.flush().await.map_err(flush_response_error)
 }
 
 fn trim_leading_ascii_whitespace(buffer: &mut Vec<u8>) {
@@ -3340,5 +3343,126 @@ mod tests {
         })
         .await;
         result.expect("mcp mock server registration gate test should finish within 20s");
+    }
+
+    #[kramli_test_macros::test]
+    fn required_invite_link_rejects_tokens_that_do_not_form_an_invite_url() {
+        let mut args = serde_json::Map::new();
+        args.insert("token".to_string(), serde_json::json!("bad token/x"));
+        let error = super::required_invite_link(&args).expect_err("invalid token must fail");
+        assert_eq!(error, super::tr("cli-invite-link-invalid"));
+    }
+
+    #[kramli_test_macros::test]
+    fn optional_i64_rejects_non_integer_numbers() {
+        let mut args = serde_json::Map::new();
+        args.insert("limit".to_string(), serde_json::json!(1.5));
+        let error = super::optional_i64(&args, "limit").expect_err("float must be rejected");
+        assert!(error.contains("limit"));
+    }
+
+    #[kramli_test_macros::test]
+    fn io_error_helpers_name_the_failing_step() {
+        let make = || std::io::Error::other("pipe closed");
+        assert!(super::read_message_error(make()).contains("pipe closed"));
+        assert!(super::write_response_error(make()).contains("pipe closed"));
+        assert!(super::flush_response_error(make()).contains("pipe closed"));
+    }
+
+    struct BrokenWriter {
+        writes_before_failure: usize,
+        fail_flush: bool,
+    }
+
+    impl tokio::io::AsyncWrite for BrokenWriter {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if self.writes_before_failure == 0 {
+                return std::task::Poll::Ready(Err(std::io::Error::other("write failed")));
+            }
+            self.writes_before_failure -= 1;
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if self.fail_flush {
+                return std::task::Poll::Ready(Err(std::io::Error::other("flush failed")));
+            }
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn write_message_reports_write_and_flush_failures_for_both_framings() {
+        let message = serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": {}});
+        for framing in [
+            super::MessageFraming::JsonLine,
+            super::MessageFraming::ContentLength,
+        ] {
+            for writes_before_failure in 0..2 {
+                let mut writer = BrokenWriter {
+                    writes_before_failure,
+                    fail_flush: false,
+                };
+                let error = super::write_message(&mut writer, &message, framing)
+                    .await
+                    .expect_err("write must fail");
+                assert!(error.contains("write failed"), "{error}");
+            }
+            let mut writer = BrokenWriter {
+                writes_before_failure: 2,
+                fail_flush: true,
+            };
+            let error = super::write_message(&mut writer, &message, framing)
+                .await
+                .expect_err("flush must fail");
+            assert!(error.contains("flush failed"), "{error}");
+
+            let mut healthy = BrokenWriter {
+                writes_before_failure: 2,
+                fail_flush: false,
+            };
+            super::write_message(&mut healthy, &message, framing)
+                .await
+                .expect("healthy writer must succeed");
+            tokio::io::AsyncWriteExt::shutdown(&mut healthy)
+                .await
+                .expect("shutdown must succeed");
+        }
+    }
+
+    struct BrokenReader;
+
+    impl tokio::io::AsyncRead for BrokenReader {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Err(std::io::Error::other("read failed")))
+        }
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn read_message_reports_reader_failures() {
+        let mut buffer = Vec::new();
+        let error = super::read_message(&mut BrokenReader, &mut buffer)
+            .await
+            .err()
+            .expect("reader failure must surface");
+        assert!(error.contains("read failed"), "{error}");
     }
 }

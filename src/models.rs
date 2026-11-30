@@ -1023,6 +1023,27 @@ mod tests {
             );
         }
     }
+
+    #[kramli_test_macros::test]
+    fn health_goal_label_handles_missing_threshold_and_workout_type() {
+        let no_threshold = super::HealthGoal::new("steps".to_string(), None, None);
+        assert_eq!(no_threshold.display_label(), "steps ≥ ?");
+        let empty_workout = super::HealthGoal::new(
+            "workout_minutes".to_string(),
+            Some(30.0),
+            Some(String::new()),
+        );
+        assert_eq!(empty_workout.display_label(), "workout_minutes ≥ 30");
+        let with_workout = super::HealthGoal::new(
+            "workout_minutes".to_string(),
+            Some(30.0),
+            Some("running".to_string()),
+        );
+        assert_eq!(
+            with_workout.display_label(),
+            "workout_minutes / running ≥ 30"
+        );
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]

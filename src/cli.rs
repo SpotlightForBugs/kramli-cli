@@ -6717,6 +6717,128 @@ mod tests {
     }
 
     #[kramli_test_macros::tokio_test]
+    async fn run_status_shows_unknown_name_when_profile_has_no_display_name() {
+        let mut profile = sample_profile(Some("en"));
+        profile.display_name = None;
+        let (base_url, requests) =
+            server_with_base_url(vec![serde_json::to_string(&profile).unwrap()]).await;
+        with_env_vars_async(
+            &[
+                ("KRAMLI_URL", base_url.as_str()),
+                (TEST_KRAMLI_API_KEY_ENV, "kramli_test"),
+            ],
+            || async {
+                run_status(false)
+                    .await
+                    .expect("status should fall back to the unknown label");
+            },
+        )
+        .await;
+        assert_eq!(
+            requests.await.expect("test server should finish"),
+            vec!["GET /api/profile HTTP/1.1"]
+        );
+    }
+
+    #[kramli_test_macros::test]
+    fn reminder_details_are_provided_by_non_empty_offsets() {
+        assert!(reminder_details_provided(&None, None, &Some(vec![15])));
+        assert!(!reminder_details_provided(&None, None, &Some(Vec::new())));
+        assert!(!reminder_details_provided(&None, None, &None));
+    }
+
+    #[kramli_test_macros::test]
+    fn update_check_url_defaults_when_override_is_unset_or_blank() {
+        crate::test_env::with_env_vars(&[(KRAMLI_UPDATE_CHECK_URL_ENV, "  ")], || {
+            assert_eq!(update_check_url(), UPDATE_CHECK_URL);
+        });
+        crate::test_env::with_env_vars(
+            &[(KRAMLI_UPDATE_CHECK_URL_ENV, " http://updates.test/x ")],
+            || {
+                assert_eq!(update_check_url(), "http://updates.test/x");
+            },
+        );
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn run_items_show_reports_unknown_item_ids() {
+        let (api, _requests) = api_with_responses(vec!["[]".to_string(), "[]".to_string()]).await;
+        let error = run_items_show(&api, true, 404)
+            .await
+            .expect_err("unknown item must fail");
+        assert_eq!(
+            error,
+            tr_args("cli-item-not-found", &[("id", "404".to_string())])
+        );
+    }
+
+    #[kramli_test_macros::test]
+    fn error_helpers_name_the_failing_step() {
+        assert_eq!(
+            create_payload_shape_error(),
+            "create payload must be an object"
+        );
+        let io_error = std::io::Error::other("stdin closed");
+        assert!(batch_stdin_error(io_error).contains("stdin closed"));
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn run_search_reports_unparseable_search_responses() {
+        for as_json in [true, false] {
+            let (base_url, _requests) =
+                server_with_base_url(vec![json!({"unexpected": 1}).to_string()]).await;
+            let result = with_env_vars_async(
+                &[
+                    ("KRAMLI_URL", base_url.as_str()),
+                    (TEST_KRAMLI_API_KEY_ENV, "kramli_test"),
+                ],
+                || async { run_search("milk", as_json).await },
+            )
+            .await;
+            assert!(result.is_err(), "as_json={as_json}");
+        }
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn run_search_human_output_lists_matching_lists() {
+        let (base_url, _requests) = server_with_base_url(vec![json!({
+            "lists": [{"id": 7, "name": "Groceries"}],
+            "items": []
+        })
+        .to_string()])
+        .await;
+        with_env_vars_async(
+            &[
+                ("KRAMLI_URL", base_url.as_str()),
+                (TEST_KRAMLI_API_KEY_ENV, "kramli_test"),
+            ],
+            || async {
+                run_search("gro", false)
+                    .await
+                    .expect("search should print matching lists");
+            },
+        )
+        .await;
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn run_ping_reports_unreachable_servers() {
+        with_env_vars_async(
+            &[
+                ("KRAMLI_URL", "http://127.0.0.1:1"),
+                (TEST_KRAMLI_API_KEY_ENV, "kramli_test"),
+            ],
+            || async {
+                let error = run_ping(false)
+                    .await
+                    .expect_err("unreachable server must fail");
+                assert!(!error.is_empty());
+            },
+        )
+        .await;
+    }
+
+    #[kramli_test_macros::tokio_test]
     async fn run_status_reports_credential_problems_in_json_and_text() {
         tokio::time::timeout(Duration::from_secs(20), async {
             with_env_vars_async(&[(TEST_KRAMLI_API_KEY_ENV, "")], || async {
@@ -9001,6 +9123,10 @@ fn item_matches_filters(
     true
 }
 
+fn create_payload_shape_error() -> String {
+    "create payload must be an object".to_string()
+}
+
 async fn run_items_show(api: &ApiClient, as_json: bool, id: i64) -> Result<(), String> {
     let comments: Vec<crate::models::ItemComment> =
         api.get(&format!("/items/{id}/comments")).await?;
@@ -9175,7 +9301,7 @@ fn build_item_add_payload(args: ItemAddArgs) -> Result<Value, String> {
     let mut payload = serde_json::to_value(&body).map_err(|e| e.to_string())?;
     let map = payload
         .as_object_mut()
-        .ok_or_else(|| "create payload must be an object".to_string())?;
+        .ok_or_else(create_payload_shape_error)?;
     if let Some(a) = assign {
         map.insert("assigned_to".into(), Value::Array(parse_id_values(&a)));
     }
@@ -10075,8 +10201,15 @@ async fn read_batch_stdin_content() -> Result<String, String> {
     tokio::io::stdin()
         .read_to_string(&mut buffer)
         .await
-        .map_err(|e| tr_args("cli-batch-read-stdin-error", &[("error", e.to_string())]))?;
+        .map_err(batch_stdin_error)?;
     Ok(buffer)
+}
+
+fn batch_stdin_error(error: std::io::Error) -> String {
+    tr_args(
+        "cli-batch-read-stdin-error",
+        &[("error", error.to_string())],
+    )
 }
 
 async fn run_batch(file: &str, keep_going: bool, as_json: bool) -> Result<(), String> {
@@ -10631,6 +10764,10 @@ fn print_update_check_result(
     Ok(())
 }
 
+fn ping_network_error(error: reqwest::Error) -> String {
+    tr_args("api-network-error", &[("error", error.to_string())])
+}
+
 async fn run_ping(as_json: bool) -> Result<(), String> {
     let cfg = Config::load();
     let url = format!("{}/api/ping", cfg.base_url().trim_end_matches('/'));
@@ -10639,7 +10776,7 @@ async fn run_ping(as_json: bool) -> Result<(), String> {
         .get(&url)
         .send()
         .await
-        .map_err(|e| tr_args("api-network-error", &[("error", e.to_string())]))?;
+        .map_err(ping_network_error)?;
     let ms = start.elapsed().as_millis();
     let ok = resp.status().is_success();
     if as_json {
