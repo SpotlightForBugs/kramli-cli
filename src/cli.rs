@@ -8087,8 +8087,7 @@ async fn run_session_command(command: Commands, as_json: bool) -> Result<(), Str
         Commands::Mcp => run_mcp_command().await,
         Commands::Batch { file, keep_going } => run_batch(&file, keep_going, as_json).await,
         Commands::Completions { shell } => {
-            let mut cmd = Cli::command();
-            generate(shell, &mut cmd, "kramli", &mut std::io::stdout());
+            write_shell_completions(shell);
             Ok(())
         }
         Commands::Lists { .. }
@@ -8104,6 +8103,18 @@ async fn run_session_command(command: Commands, as_json: bool) -> Result<(), Str
             Err("resource command routed to the session dispatcher".to_string())
         }
     }
+}
+
+fn write_shell_completions(shell: Shell) {
+    // `source <(kramli completions zsh)` closes the pipe as soon as the shell
+    // finishes reading. clap_complete writes straight to stdout and panics on
+    // SIGPIPE, which aborts the script before compdef runs.
+    let mut script = Vec::new();
+    let mut cmd = Cli::command();
+    generate(shell, &mut cmd, "kramli", &mut script);
+    let mut stdout = std::io::stdout();
+    let _ = std::io::Write::write_all(&mut stdout, &script);
+    let _ = std::io::Write::flush(&mut stdout);
 }
 
 fn print_dry_run_preview(command: &str, requests: &[DryRunRequest], as_json: bool) {
