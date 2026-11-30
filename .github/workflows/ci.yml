@@ -27,14 +27,19 @@ jobs:
       - run: cargo clippy -- -D warnings
 
   deepsource-coverage:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # Same-repo PRs only: fork PRs get no OIDC token. The long-lived DSN secret is
+    # exposed to pushes on main alone, so PR code never sees it.
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.head.repo.full_name == github.repository)
     needs: test
     runs-on: ubuntu-22.04
     permissions:
       contents: read
       id-token: write
     env:
-      DEEPSOURCE_DSN: ${{ secrets.DEEPSOURCE_DSN }}
+      DEEPSOURCE_DSN: ${{ github.event_name == 'push' && secrets.DEEPSOURCE_DSN || '' }}
     steps:
       - name: Harden the runner (Audit all outbound calls)
         uses: step-security/harden-runner@9af89fc71515a100421586dfdb3dc9c984fbf411 # v2.19.4
