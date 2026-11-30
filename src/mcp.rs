@@ -2809,7 +2809,9 @@ mod tests {
         )
         .await
         .expect("reorder_item should be routed");
-        assert_eq!(routed["structuredContent"]["data"]["ok"], true);
+        assert!(routed["structuredContent"]["data"]["ok"]
+            .as_bool()
+            .unwrap_or(false));
         let requests = requests.await.expect("server should finish");
         assert!(requests[1].starts_with("PUT /api/lists/7/reorder HTTP/1.1"));
     }
