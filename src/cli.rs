@@ -9247,7 +9247,7 @@ fn apply_safe_note_update(
 
 async fn run_items(cmd: ItemCmd, as_json: bool) -> Result<(), String> {
     let api = get_api()?;
-    if let Some(()) = run_items_query(&api, &cmd, as_json).await? {
+    if run_items_query(&api, &cmd, as_json).await?.is_some() {
         return Ok(());
     }
     run_items_mutate(&api, cmd, as_json).await

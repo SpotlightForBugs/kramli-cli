@@ -2884,95 +2884,15 @@ impl App {
             return Ok(());
         };
 
-        let mut body = Map::new();
-        body.insert("text".to_string(), Value::String(text));
-        body.insert("due_date".to_string(), Value::String(due_date));
-        body.insert(
-            "due_time".to_string(),
-            Value::String(editor.due_time.trim().to_string()),
-        );
-        body.insert(
-            "planned_date".to_string(),
-            Value::String(editor.planned_date.trim().to_string()),
-        );
-        body.insert(
-            "planned_time".to_string(),
-            Value::String(editor.planned_time.trim().to_string()),
-        );
-        let reminder = parse_editor_bool_input(&editor.reminder);
-        let reminder_time = editor.reminder_time.trim();
-        let reminder_offsets = parse_i64_csv(&editor.reminder_offsets);
-        let travel_time = editor.travel_time_minutes.trim();
-        let travel_time_minutes = travel_time.parse::<i64>().ok();
-        if let Some(reminder) = reminder.or_else(|| {
-            editor_reminder_details_provided(reminder_time, &reminder_offsets).then_some(true)
-        }) {
-            body.insert("reminder".to_string(), Value::Bool(reminder));
-        }
-        if !reminder_time.is_empty() {
-            body.insert(
-                "reminder_time".to_string(),
-                Value::String(reminder_time.to_string()),
-            );
-        }
-        if !reminder_offsets.is_empty() {
-            body.insert(
-                "reminder_offsets".to_string(),
-                Value::Array(reminder_offsets.into_iter().map(Value::from).collect()),
-            );
-        }
-        if let Some(minutes) = travel_time_minutes {
-            body.insert("travel_time_minutes".to_string(), Value::from(minutes));
-        }
-        body.insert(
-            "priority".to_string(),
-            Value::String(crate::cli::parse_priority(&editor.priority)?),
-        );
-        body.insert("tags".to_string(), tags_value(&editor.tags));
-        if editor.mode == EditorMode::Create || current_progress != progress {
-            body.insert("progress".to_string(), Value::String(progress));
-        }
-        if let Some(habit) = parse_editor_bool_input(&editor.habit) {
-            body.insert("is_habit".to_string(), Value::Bool(habit));
-            if habit {
-                body.insert("repeat_type".to_string(), Value::String("interval".into()));
-                body.insert("repeat_interval_value".to_string(), Value::from(1));
-                body.insert(
-                    "repeat_interval_unit".to_string(),
-                    Value::String("day".into()),
-                );
-            }
-        }
-        let health_metric = editor.health_metric.trim();
-        let health_threshold = editor.health_threshold.trim();
-        let health_workout_type = editor.health_workout_type.trim();
-        let health_threshold = if health_threshold.is_empty() {
-            None
-        } else {
-            Some(
-                health_threshold
-                    .parse::<f64>()
-                    .map_err(|_| tr("cli-health-threshold-positive"))?,
-            )
-        };
-        let health_goal = parse_health_goal_parts(
-            (!health_metric.is_empty()).then(|| health_metric.to_string()),
-            health_threshold,
-            (!health_workout_type.is_empty()).then(|| health_workout_type.to_string()),
-        )?;
-        if let Some(goal) = health_goal {
-            body.insert(
-                "health_goal".to_string(),
-                serde_json::to_value(goal).map_err(|e| e.to_string())?,
-            );
-        } else if editor.mode == EditorMode::Edit {
-            body.insert("health_goal".to_string(), Value::Null);
-        }
-        body.insert(
-            "notes".to_string(),
-            Value::String(editor.notes.trim().to_string()),
-        );
+        let body = build_item_editor_body(&editor, &text, &due_date, &progress, &current_progress)?;
+        self.persist_item_editor(&editor, body).await
+    }
 
+    async fn persist_item_editor(
+        &mut self,
+        editor: &EditorState,
+        body: Map<String, Value>,
+    ) -> Result<(), String> {
         let updated: ListItem = if editor.mode == EditorMode::Create {
             let Some(list_id) = self.selected_list_id() else {
                 return Ok(());
@@ -6519,6 +6439,121 @@ fn draw_list_mode(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     frame.render_stateful_widget(list_widget, list_rect, &mut state);
 
     draw_item_detail(frame, app, detail_rect);
+}
+
+fn build_item_editor_body(
+    editor: &EditorState,
+    text: &str,
+    due_date: &str,
+    progress: &str,
+    current_progress: &str,
+) -> Result<Map<String, Value>, String> {
+    let mut body = Map::new();
+    body.insert("text".to_string(), Value::String(text.to_string()));
+    body.insert("due_date".to_string(), Value::String(due_date.to_string()));
+    body.insert(
+        "due_time".to_string(),
+        Value::String(editor.due_time.trim().to_string()),
+    );
+    body.insert(
+        "planned_date".to_string(),
+        Value::String(editor.planned_date.trim().to_string()),
+    );
+    body.insert(
+        "planned_time".to_string(),
+        Value::String(editor.planned_time.trim().to_string()),
+    );
+    insert_editor_reminder_fields(editor, &mut body);
+    body.insert(
+        "priority".to_string(),
+        Value::String(crate::cli::parse_priority(&editor.priority)?),
+    );
+    body.insert("tags".to_string(), tags_value(&editor.tags));
+    if editor.mode == EditorMode::Create || current_progress != progress {
+        body.insert("progress".to_string(), Value::String(progress.to_string()));
+    }
+    insert_editor_habit_fields(editor, &mut body);
+    insert_editor_health_fields(editor, &mut body)?;
+    body.insert(
+        "notes".to_string(),
+        Value::String(editor.notes.trim().to_string()),
+    );
+    Ok(body)
+}
+
+fn insert_editor_reminder_fields(editor: &EditorState, body: &mut Map<String, Value>) {
+    let reminder = parse_editor_bool_input(&editor.reminder);
+    let reminder_time = editor.reminder_time.trim();
+    let reminder_offsets = parse_i64_csv(&editor.reminder_offsets);
+    let travel_time_minutes = editor.travel_time_minutes.trim().parse::<i64>().ok();
+    if let Some(reminder) = reminder.or_else(|| {
+        editor_reminder_details_provided(reminder_time, &reminder_offsets).then_some(true)
+    }) {
+        body.insert("reminder".to_string(), Value::Bool(reminder));
+    }
+    if !reminder_time.is_empty() {
+        body.insert(
+            "reminder_time".to_string(),
+            Value::String(reminder_time.to_string()),
+        );
+    }
+    if !reminder_offsets.is_empty() {
+        body.insert(
+            "reminder_offsets".to_string(),
+            Value::Array(reminder_offsets.into_iter().map(Value::from).collect()),
+        );
+    }
+    if let Some(minutes) = travel_time_minutes {
+        body.insert("travel_time_minutes".to_string(), Value::from(minutes));
+    }
+}
+
+fn insert_editor_habit_fields(editor: &EditorState, body: &mut Map<String, Value>) {
+    let Some(habit) = parse_editor_bool_input(&editor.habit) else {
+        return;
+    };
+    body.insert("is_habit".to_string(), Value::Bool(habit));
+    if !habit {
+        return;
+    }
+    body.insert("repeat_type".to_string(), Value::String("interval".into()));
+    body.insert("repeat_interval_value".to_string(), Value::from(1));
+    body.insert(
+        "repeat_interval_unit".to_string(),
+        Value::String("day".into()),
+    );
+}
+
+fn insert_editor_health_fields(
+    editor: &EditorState,
+    body: &mut Map<String, Value>,
+) -> Result<(), String> {
+    let health_metric = editor.health_metric.trim();
+    let health_threshold = editor.health_threshold.trim();
+    let health_workout_type = editor.health_workout_type.trim();
+    let health_threshold = if health_threshold.is_empty() {
+        None
+    } else {
+        Some(
+            health_threshold
+                .parse::<f64>()
+                .map_err(|_| tr("cli-health-threshold-positive"))?,
+        )
+    };
+    let health_goal = parse_health_goal_parts(
+        (!health_metric.is_empty()).then(|| health_metric.to_string()),
+        health_threshold,
+        (!health_workout_type.is_empty()).then(|| health_workout_type.to_string()),
+    )?;
+    if let Some(goal) = health_goal {
+        body.insert(
+            "health_goal".to_string(),
+            serde_json::to_value(goal).map_err(|e| e.to_string())?,
+        );
+    } else if editor.mode == EditorMode::Edit {
+        body.insert("health_goal".to_string(), Value::Null);
+    }
+    Ok(())
 }
 
 fn draw_item_detail_image(
