@@ -7618,6 +7618,110 @@ mod tests {
         assert_eq!(requests[0], "GET /api/items/5 HTTP/1.1");
         assert_eq!(requests[1], "PUT /api/lists/7/reorder HTTP/1.1");
     }
+
+    #[kramli_test_macros::test]
+    fn reorder_request_requires_the_item_to_know_its_list() {
+        let item = ListItem {
+            id: 5,
+            list_id: None,
+            parent_item_id: Some(3),
+            ..serde_json::from_value(json!({"id": 5, "text": "Loose"})).unwrap()
+        };
+        assert!(reorder_request(&item, ReorderTarget::Index(0)).is_err());
+        let item = ListItem {
+            list_id: Some(7),
+            ..item
+        };
+        let (path, body) = reorder_request(&item, ReorderTarget::Before(9)).unwrap();
+        assert_eq!(path, "/lists/7/reorder");
+        assert_eq!(
+            body,
+            json!({"item_id": 5, "parent_item_id": 3, "before_id": 9})
+        );
+        let (_, body) = reorder_request(&item, ReorderTarget::Index(2)).unwrap();
+        assert_eq!(body["index"], 2);
+    }
+
+    #[kramli_test_macros::test]
+    fn reorder_preview_is_never_built_without_resolving_the_item() {
+        let error = dry_run_requests_for_item_cmd(&ItemCmd::Reorder {
+            id: 5,
+            before: Some(1),
+            after: None,
+            index: None,
+        })
+        .expect_err("an unresolved reorder must not produce a request");
+        assert!(error.contains("reorder"));
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn items_reorder_human_output_confirms_the_move() {
+        let responses = vec![
+            json!({"id": 5, "list_id": 7, "text": "Child"}).to_string(),
+            json!({"ok": true}).to_string(),
+        ];
+        let (base_url, requests) = server_with_base_url(responses).await;
+        with_env_vars_async(
+            &[
+                ("KRAMLI_URL", base_url.as_str()),
+                (TEST_KRAMLI_API_KEY_ENV, "kramli_test"),
+                (TEST_KRAMLI_AUTO_HANDOFF_ENV, "0"),
+            ],
+            || async {
+                run_items(
+                    ItemCmd::Reorder {
+                        id: 5,
+                        before: None,
+                        after: None,
+                        index: Some(0),
+                    },
+                    false,
+                )
+                .await
+                .expect("human reorder should succeed");
+            },
+        )
+        .await;
+        assert_eq!(requests.await.unwrap().len(), 2);
+    }
+
+    #[kramli_test_macros::test]
+    fn habit_and_health_fields_reject_clearing_a_goal_while_setting_one() {
+        let mut body = serde_json::Map::new();
+        let error = apply_habit_and_health_fields(
+            &mut body,
+            None,
+            Some("steps".to_string()),
+            Some(1000.0),
+            None,
+            true,
+        )
+        .expect_err("setting and clearing a goal together must fail");
+        assert_eq!(error, tr("cli-health-clear-conflict"));
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn folders_list_human_output_prints_each_folder() {
+        let responses = vec![json!([
+            {"id": 3, "name": "Home", "icon": "bi-house"},
+            {"id": 4, "name": "Work", "parent_id": 3}
+        ])
+        .to_string()];
+        let (base_url, requests) = server_with_base_url(responses).await;
+        with_env_vars_async(
+            &[
+                ("KRAMLI_URL", base_url.as_str()),
+                (TEST_KRAMLI_API_KEY_ENV, "kramli_test"),
+            ],
+            || async {
+                run_folders(FolderCmd::List, false)
+                    .await
+                    .expect("human folder list should succeed");
+            },
+        )
+        .await;
+        assert_eq!(requests.await.unwrap(), vec!["GET /api/folders HTTP/1.1"]);
+    }
 }
 
 #[derive(Subcommand, Clone)]
@@ -8296,41 +8400,45 @@ fn dry_run_request(method: &str, path: impl Into<String>, body: Option<Value>) -
     }
 }
 
+async fn dry_run_requests_for_item_command(
+    action: &ItemCmd,
+) -> Result<Option<Vec<DryRunRequest>>, String> {
+    let mut resolved = action.clone();
+    match &mut resolved {
+        ItemCmd::Add {
+            list_id, assign, ..
+        } => {
+            *assign = preview_assign_arg(Scope::List(*list_id), assign.take()).await?;
+        }
+        ItemCmd::Update { id, assign, .. } => {
+            *assign = preview_assign_arg(Scope::Item(*id), assign.take()).await?;
+        }
+        ItemCmd::Reorder {
+            id,
+            before,
+            after,
+            index,
+        } => {
+            let target = reorder_target(*before, *after, *index)?;
+            let item: ListItem = get_api()?.get(&format!("/items/{id}")).await?;
+            let (path, body) = reorder_request(&item, target)?;
+            return Ok(Some(vec![dry_run_request(
+                "PUT",
+                format!("/api{path}"),
+                Some(body),
+            )]));
+        }
+        _ => {}
+    }
+    dry_run_requests_for_item_cmd(&resolved)
+}
+
 async fn dry_run_requests_for_command(
     command: &Commands,
 ) -> Result<Option<Vec<DryRunRequest>>, String> {
     match command {
         Commands::Lists { action } => dry_run_requests_for_list_cmd(action).await,
-        Commands::Items { action } => {
-            let mut resolved = (**action).clone();
-            match &mut resolved {
-                ItemCmd::Add {
-                    list_id, assign, ..
-                } => {
-                    *assign = preview_assign_arg(Scope::List(*list_id), assign.take()).await?;
-                }
-                ItemCmd::Update { id, assign, .. } => {
-                    *assign = preview_assign_arg(Scope::Item(*id), assign.take()).await?;
-                }
-                ItemCmd::Reorder {
-                    id,
-                    before,
-                    after,
-                    index,
-                } => {
-                    let target = reorder_target(*before, *after, *index)?;
-                    let item: ListItem = get_api()?.get(&format!("/items/{id}")).await?;
-                    let (path, body) = reorder_request(&item, target)?;
-                    return Ok(Some(vec![dry_run_request(
-                        "PUT",
-                        format!("/api{path}"),
-                        Some(body),
-                    )]));
-                }
-                _ => {}
-            }
-            dry_run_requests_for_item_cmd(&resolved)
-        }
+        Commands::Items { action } => dry_run_requests_for_item_command(action).await,
         Commands::Folders { action } => dry_run_requests_for_folder_cmd(action),
         Commands::Members { action } => Ok(dry_run_requests_for_member_cmd(action)),
         Commands::Keys { action } => Ok(dry_run_requests_for_key_cmd(action)),

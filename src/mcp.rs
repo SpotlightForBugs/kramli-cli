@@ -2782,6 +2782,39 @@ mod tests {
     }
 
     #[kramli_test_macros::tokio_test]
+    async fn reorder_item_is_routed_by_name_and_listed_with_a_trace_name() {
+        assert_eq!(mcp_tool_trace_name("reorder_item"), "reorder_item");
+        assert!(tools()
+            .iter()
+            .any(|tool| tool["name"] == "reorder_item" && tool["inputSchema"]["oneOf"].is_array()));
+
+        let (api, requests) = api_with_responses(vec![
+            json!({"id": 5, "list_id": 7, "text": "Item"}).to_string(),
+            json!({"ok": true}).to_string(),
+        ])
+        .await;
+        let base_url = api.base_url_for_tests().to_string();
+        let routed = with_env_vars_async(
+            &[
+                ("KRAMLI_URL", base_url.as_str()),
+                ("KRAMLI_API_KEY", "kramli_test"),
+            ],
+            || async {
+                handle_tool_call(&json!({
+                    "name": "reorder_item",
+                    "arguments": {"id": 5, "before_id": 8}
+                }))
+                .await
+            },
+        )
+        .await
+        .expect("reorder_item should be routed");
+        assert_eq!(routed["structuredContent"]["data"]["ok"], true);
+        let requests = requests.await.expect("server should finish");
+        assert!(requests[1].starts_with("PUT /api/lists/7/reorder HTTP/1.1"));
+    }
+
+    #[kramli_test_macros::tokio_test]
     async fn io_loop_and_tool_dispatch_cover_remaining_paths() {
         let (stream_client, stream_server) = tokio::io::duplex(4096);
         let (mut reader, mut writer) = tokio::io::split(stream_server);
