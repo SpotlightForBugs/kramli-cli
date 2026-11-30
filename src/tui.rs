@@ -51,6 +51,7 @@ const CANCEL_BG: Color = Color::Rgb(96, 104, 122);
 const SAVE_BG: Color = Color::Rgb(38, 132, 78);
 const DRAG_TARGET_COLOR: Color = Color::Yellow;
 const BOOTSTRAP_ICON_BASE_URL: &str = "https://icons.getbootstrap.com/assets/icons";
+const MAX_ICON_PIXELS: u32 = 4096;
 const KRAMLI_BOOTSTRAP_ICON_BASE_URL_ENV: &str = "KRAMLI_BOOTSTRAP_ICON_BASE_URL";
 const DEFAULT_LIST_ICON: &str = "tag";
 const ARCHIVED_LIST_ICON: &str = "archive";
@@ -2147,10 +2148,8 @@ impl App {
                 }
             }
             LinkPreviewActionKind::Accept => {
-                let token =
-                    crate::internal_links::parse_internal_kramli_url(&preview.canonical_url)
-                        .and_then(|link| link.token)
-                        .ok_or_else(|| tr("cli-invite-link-invalid"))?;
+                let (token, _) = crate::internal_links::parse_invite_link(&preview.canonical_url)
+                    .ok_or_else(|| tr("cli-invite-link-invalid"))?;
                 self.invite_confirmation = Some(PendingInviteAcceptance {
                     token,
                     list_id: preview.list_id.and_then(|id| i64::try_from(id).ok()),
@@ -4288,10 +4287,11 @@ impl App {
             .iter()
             .position(|column| !column.is_done)
             .unwrap_or(0);
+        let last_column = columns.len().saturating_sub(1);
         let done_column = columns
             .iter()
             .position(|column| column.is_done)
-            .unwrap_or_else(|| columns.len().saturating_sub(1));
+            .unwrap_or(last_column);
 
         let visible_indices = self.visible_item_indices();
         for idx in visible_indices {
@@ -4420,115 +4420,36 @@ impl App {
             return false;
         }
 
-        let Some(active_field) = self.editor.as_ref().map(|editor| editor.active_field) else {
+        let on_off = vec![tr("label-off"), tr("label-on")];
+        let metrics: Vec<String> = HEALTH_METRICS.iter().map(|v| (*v).to_string()).collect();
+        let workouts: Vec<String> = HEALTH_WORKOUT_TYPE_SUGGESTIONS
+            .iter()
+            .map(|v| (*v).to_string())
+            .collect();
+        let progress = self.progress_suggestions();
+        let tags = self.tag_suggestions();
+        let Some(editor) = self.editor.as_mut() else {
             return false;
         };
-
-        match active_field {
-            EditorField::Reminder => {
-                let suggestions = vec![tr("label-off"), tr("label-on")];
-                let current = self
-                    .editor
-                    .as_ref()
-                    .map(|editor| editor.reminder.clone())
-                    .unwrap_or_default();
-                let Some(next) = cycle_suggestion_value(&current, &suggestions, delta) else {
-                    return false;
-                };
-                if let Some(editor) = self.editor.as_mut() {
-                    editor.reminder = next;
-                    return true;
-                }
-                false
-            }
-            EditorField::Habit => {
-                let suggestions = vec![tr("label-off"), tr("label-on")];
-                let current = self
-                    .editor
-                    .as_ref()
-                    .map(|editor| editor.habit.clone())
-                    .unwrap_or_default();
-                let Some(next) = cycle_suggestion_value(&current, &suggestions, delta) else {
-                    return false;
-                };
-                if let Some(editor) = self.editor.as_mut() {
-                    editor.habit = next;
-                    return true;
-                }
-                false
-            }
-            EditorField::HealthMetric => {
-                let suggestions: Vec<String> = HEALTH_METRICS
-                    .iter()
-                    .map(|value| (*value).to_string())
-                    .collect();
-                let current = self
-                    .editor
-                    .as_ref()
-                    .map(|editor| editor.health_metric.clone())
-                    .unwrap_or_default();
-                let Some(next) = cycle_suggestion_value(&current, &suggestions, delta) else {
-                    return false;
-                };
-                if let Some(editor) = self.editor.as_mut() {
-                    editor.health_metric = next;
-                    return true;
-                }
-                false
-            }
-            EditorField::HealthWorkoutType => {
-                let suggestions: Vec<String> = HEALTH_WORKOUT_TYPE_SUGGESTIONS
-                    .iter()
-                    .map(|value| (*value).to_string())
-                    .collect();
-                let current = self
-                    .editor
-                    .as_ref()
-                    .map(|editor| editor.health_workout_type.clone())
-                    .unwrap_or_default();
-                let Some(next) = cycle_suggestion_value(&current, &suggestions, delta) else {
-                    return false;
-                };
-                if let Some(editor) = self.editor.as_mut() {
-                    editor.health_workout_type = next;
-                    return true;
-                }
-                false
-            }
-            EditorField::Progress => {
-                let suggestions = self.progress_suggestions();
-                let current = self
-                    .editor
-                    .as_ref()
-                    .map(|editor| editor.progress.clone())
-                    .unwrap_or_default();
-                let Some(next) = cycle_suggestion_value(&current, &suggestions, delta) else {
-                    return false;
-                };
-                if let Some(editor) = self.editor.as_mut() {
-                    editor.progress = next;
-                    return true;
-                }
-                false
-            }
-            EditorField::Tags => {
-                let suggestions = self.tag_suggestions();
-                let current = self
-                    .editor
-                    .as_ref()
-                    .map(|editor| editor.tags.clone())
-                    .unwrap_or_default();
-                let Some(next) = autocomplete_last_tag(&current, &suggestions, delta) else {
-                    return false;
-                };
-                if let Some(editor) = self.editor.as_mut() {
-                    editor.tags = next;
-                    return true;
-                }
-                false
-            }
-            _ => false,
-        }
+        let (slot, suggestions, is_tags) = match editor.active_field {
+            EditorField::Reminder => (&mut editor.reminder, &on_off, false),
+            EditorField::Habit => (&mut editor.habit, &on_off, false),
+            EditorField::HealthMetric => (&mut editor.health_metric, &metrics, false),
+            EditorField::HealthWorkoutType => (&mut editor.health_workout_type, &workouts, false),
+            EditorField::Progress => (&mut editor.progress, &progress, false),
+            EditorField::Tags => (&mut editor.tags, &tags, true),
+            _ => return false,
+        };
+        let next = if is_tags {
+            autocomplete_last_tag(slot, suggestions, delta)
+        } else {
+            cycle_suggestion_value(slot, suggestions, delta)
+        };
+        let Some(next) = next else {
+            return false;
+        };
+        *slot = next;
+        true
     }
 
     fn move_kanban_column_selection(&mut self, delta: isize) -> bool {
@@ -8674,18 +8595,18 @@ async fn fetch_bootstrap_icon_image(icon: &str) -> Result<DynamicImage, String> 
     let response = reqwest::Client::builder()
         .timeout(Duration::from_secs(6))
         .build()
-        .map_err(|error| error.to_string())?
+        .map_err(stringify_error)?
         .get(&url)
         .send()
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(stringify_error)?;
     if !response.status().is_success() {
         return Err(format!(
             "bootstrap icon http {}",
             response.status().as_u16()
         ));
     }
-    let bytes = response.bytes().await.map_err(|error| error.to_string())?;
+    let bytes = response.bytes().await.map_err(stringify_error)?;
     write_cached_bootstrap_icon(&icon, &bytes).await;
     render_bootstrap_svg_icon(&bytes)
 }
@@ -8734,21 +8655,23 @@ fn load_oriented_image(bytes: &[u8]) -> image::ImageResult<DynamicImage> {
 fn render_bootstrap_svg_icon_with_color(svg: &[u8], color: &str) -> Result<DynamicImage, String> {
     let svg = String::from_utf8_lossy(svg).replace("currentColor", color);
     let options = resvg::usvg::Options::default();
-    let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &options)
-        .map_err(|error| error.to_string())?;
+    let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &options).map_err(stringify_error)?;
     let size = tree.size().to_int_size();
     let scale = 4.0;
     let width = size.width().saturating_mul(4).max(16);
     let height = size.height().saturating_mul(4).max(16);
+    if width > MAX_ICON_PIXELS || height > MAX_ICON_PIXELS {
+        return Err("icon is too large to render".to_string());
+    }
     let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)
-        .ok_or_else(|| "cannot create icon pixmap".to_string())?;
+        .ok_or("cannot create icon pixmap".to_string())?;
     resvg::render(
         &tree,
         resvg::tiny_skia::Transform::from_scale(scale, scale),
         &mut pixmap.as_mut(),
     );
-    let png = pixmap.encode_png().map_err(|error| error.to_string())?;
-    load_from_memory(&png).map_err(|error| error.to_string())
+    let png = pixmap.encode_png().map_err(stringify_error)?;
+    load_from_memory(&png).map_err(stringify_error)
 }
 
 fn icon_svg_color() -> String {
@@ -8957,9 +8880,13 @@ async fn fetch_and_open_image(api: ApiClient, source: String) -> Result<String, 
     let path = temp_image_path(&source);
     tokio::fs::write(&path, bytes)
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(stringify_error)?;
     open_path(&path).await?;
     Ok(path.display().to_string())
+}
+
+fn stringify_error(error: impl ToString) -> String {
+    error.to_string()
 }
 
 fn temp_image_path(source: &str) -> PathBuf {
@@ -10920,10 +10847,7 @@ mod tests {
         run_tui_with_terminal_factory(
             ApiClient::for_tests("https://kramli.test"),
             true,
-            || {
-                Terminal::new(ratatui::backend::TestBackend::new(80, 24))
-                    .map_err(|error| error.to_string())
-            },
+            || Ok(Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap()),
             |_| Ok(()),
             |app| {
                 app.should_quit = true;
@@ -12564,7 +12488,7 @@ mod tests {
             .progress_suggestions()
             .into_iter()
             .next()
-            .unwrap_or_else(|| "Open".to_string());
+            .unwrap_or_default();
         app.editor.as_mut().unwrap().progress = progress_seed;
         app.handle_editor_key(KeyEvent::new(KeyCode::Down, KeyModifiers::empty()))
             .await
@@ -15100,11 +15024,33 @@ mod tests {
             .expect("event loop should exit after redraw");
     }
 
-    #[kramli_test_macros::tokio_test]
-    async fn init_terminal_factory_uses_real_stdout_when_available() {
+    #[kramli_test_macros::test]
+    fn init_terminal_factory_uses_real_stdout_when_available() {
         if !std::io::IsTerminal::is_terminal(&io::stdout()) {
             return;
         }
+        init_terminal_factory_tty_case();
+    }
+
+    #[kramli_test_macros::test]
+    fn init_terminal_factory_runs_under_pseudo_terminal() {
+        run_tui_test_in_pseudo_terminal("init_terminal_factory_tty_case");
+    }
+
+    #[kramli_test_macros::test]
+    fn init_terminal_factory_guard_runs_under_pseudo_terminal() {
+        run_tui_test_in_pseudo_terminal("init_terminal_factory_guard_tty_case");
+    }
+
+    #[kramli_test_macros::test]
+    #[ignore = "runs in a pseudo-terminal subprocess"]
+    fn init_terminal_factory_guard_tty_case() {
+        init_terminal_factory_uses_real_stdout_when_available();
+    }
+
+    #[kramli_test_macros::tokio_test]
+    #[ignore = "runs in a pseudo-terminal subprocess"]
+    async fn init_terminal_factory_tty_case() {
         run_tui_with_terminal_factory(
             ApiClient::for_tests("https://kramli.test"),
             true,
@@ -19846,11 +19792,11 @@ mod tests {
         where
             I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>,
         {
-            self.inner.draw(content).map_err(|never| match never {})
+            Ok(self.inner.draw(content).unwrap())
         }
 
         fn hide_cursor(&mut self) -> Result<(), Self::Error> {
-            self.inner.hide_cursor().map_err(|never| match never {})
+            Ok(self.inner.hide_cursor().unwrap())
         }
 
         fn show_cursor(&mut self) -> Result<(), Self::Error> {
@@ -19858,43 +19804,37 @@ mod tests {
         }
 
         fn get_cursor_position(&mut self) -> Result<Position, Self::Error> {
-            self.inner
-                .get_cursor_position()
-                .map_err(|never| match never {})
+            Ok(self.inner.get_cursor_position().unwrap())
         }
 
         fn set_cursor_position<P: Into<Position>>(
             &mut self,
             position: P,
         ) -> Result<(), Self::Error> {
-            self.inner
-                .set_cursor_position(position)
-                .map_err(|never| match never {})
+            Ok(self.inner.set_cursor_position(position).unwrap())
         }
 
         fn clear(&mut self) -> Result<(), Self::Error> {
-            self.inner.clear().map_err(|never| match never {})
+            Ok(self.inner.clear().unwrap())
         }
 
         fn clear_region(
             &mut self,
             clear_type: ratatui::backend::ClearType,
         ) -> Result<(), Self::Error> {
-            self.inner
-                .clear_region(clear_type)
-                .map_err(|never| match never {})
+            Ok(self.inner.clear_region(clear_type).unwrap())
         }
 
         fn size(&self) -> Result<Size, Self::Error> {
-            self.inner.size().map_err(|never| match never {})
+            Ok(self.inner.size().unwrap())
         }
 
         fn window_size(&mut self) -> Result<ratatui::backend::WindowSize, Self::Error> {
-            self.inner.window_size().map_err(|never| match never {})
+            Ok(self.inner.window_size().unwrap())
         }
 
         fn flush(&mut self) -> Result<(), Self::Error> {
-            self.inner.flush().map_err(|never| match never {})
+            Ok(self.inner.flush().unwrap())
         }
     }
 
@@ -19941,10 +19881,7 @@ mod tests {
                 let outcome = run_tui_with_terminal_factory(
                     ApiClient::for_tests("http://127.0.0.1:9"),
                     false,
-                    || {
-                        Terminal::new(ratatui::backend::TestBackend::new(80, 24))
-                            .map_err(|error| error.to_string())
-                    },
+                    || Ok(Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap()),
                     |_| Ok(()),
                     |app| {
                         app.beta_consent_pending = false;
@@ -20392,5 +20329,343 @@ mod tests {
         }
         let mut terminal = init_terminal().expect("init should succeed on stdout tty");
         restore_terminal(&mut terminal).expect("restore should succeed on stdout tty");
+    }
+
+    fn blank_editor(active_field: EditorField) -> EditorState {
+        EditorState {
+            mode: EditorMode::Edit,
+            item_id: Some(1),
+            text: "Task".to_string(),
+            due_date: String::default(),
+            due_time: String::default(),
+            planned_date: String::default(),
+            planned_time: String::default(),
+            reminder: String::default(),
+            reminder_time: String::default(),
+            reminder_offsets: String::default(),
+            travel_time_minutes: String::default(),
+            priority: String::default(),
+            tags: String::default(),
+            progress: String::default(),
+            habit: String::default(),
+            health_metric: String::default(),
+            health_threshold: String::default(),
+            health_workout_type: String::default(),
+            notes: String::default(),
+            active_field,
+        }
+    }
+
+    fn rendered_text(terminal: &Terminal<ratatui::backend::TestBackend>) -> String {
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    #[kramli_test_macros::test]
+    fn key_bindings_label_falls_back_to_chip_shortcut_when_unbound() {
+        let bindings = KeyBindings {
+            bindings: Vec::new(),
+        };
+        assert_eq!(
+            bindings.label_for(FooterAction::Attach),
+            FooterAction::Attach.chip_shortcut()
+        );
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn run_event_loop_reports_draw_failures_from_the_redraw_step() {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let mut terminal = fail_on_draw_terminal(1);
+            let mut app = test_app();
+            app.beta_consent_pending = false;
+            let poll = |_: Duration| Ok(false);
+            let read = || -> Result<Event, String> { Err("read must not be called".to_string()) };
+            assert_eq!(poll(Duration::ZERO), Ok(false));
+            assert!(read().is_err());
+            let outcome = run_event_loop_with_io(&mut terminal, &mut app, poll, read).await;
+            assert_eq!(outcome.unwrap_err(), "draw failed");
+        })
+        .await
+        .expect("test timed out after 20s");
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn activate_link_preview_rejects_accept_action_for_non_invite_links() {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let mut app = test_app();
+            app.lists = vec![test_list()];
+            app.items = vec![sample_item(1, "Links")];
+            app.link_previews.insert(
+                item_preview_owner(1),
+                vec![test_link_preview(
+                    "https://kramli.de/privacy",
+                    Some(LinkPreviewActionKind::Accept),
+                    None,
+                )],
+            );
+            let error = app
+                .activate_link_preview()
+                .await
+                .expect_err("accepting a non-invite link must fail");
+            assert_eq!(error, tr("cli-invite-link-invalid"));
+            assert!(app.invite_confirmation.is_none());
+        })
+        .await
+        .expect("test timed out after 20s");
+    }
+
+    #[kramli_test_macros::test]
+    fn open_editor_prefills_travel_time_reminder_offsets_and_health_goal() {
+        let mut app = test_app();
+        app.lists = vec![test_list()];
+        let mut item = sample_item(1, "Run");
+        item.travel_time_minutes = Some(15);
+        item.reminder_offsets = Some(vec![30, 60]);
+        item.health_goal = Some(crate::models::HealthGoal::new(
+            "steps".to_string(),
+            Some(8000.0),
+            None,
+        ));
+        app.items = vec![item];
+        app.open_editor().unwrap();
+        let editor = app.editor.as_ref().expect("editor should open");
+        assert_eq!(editor.travel_time_minutes, "15");
+        assert_eq!(editor.reminder_offsets, "30, 60");
+        assert_eq!(editor.health_metric, "steps");
+        assert_eq!(editor.health_threshold, "8000");
+
+        let mut fractional = sample_item(2, "Swim");
+        fractional.health_goal = Some(crate::models::HealthGoal::new(
+            "workout_minutes".to_string(),
+            Some(7.5),
+            Some("swimming".to_string()),
+        ));
+        app.items = vec![fractional];
+        app.selected_item = 0;
+        app.open_editor().unwrap();
+        let editor = app.editor.as_ref().expect("editor should open");
+        assert_eq!(editor.health_threshold, "7.5");
+        assert_eq!(editor.health_workout_type, "swimming");
+    }
+
+    #[kramli_test_macros::test]
+    fn apply_editor_suggestion_cycles_habit_and_health_fields() {
+        let mut app = test_app();
+        app.lists = vec![test_list()];
+        app.items = vec![sample_item(1, "Task")];
+
+        app.editor = Some(blank_editor(EditorField::Habit));
+        assert!(app.apply_editor_suggestion(1));
+        assert_eq!(app.editor.as_ref().unwrap().habit, tr("label-off"));
+        app.editor.as_mut().unwrap().habit = "not-a-label".to_string();
+        assert!(!app.apply_editor_suggestion(1));
+
+        app.editor = Some(blank_editor(EditorField::HealthMetric));
+        assert!(app.apply_editor_suggestion(1));
+        assert_eq!(app.editor.as_ref().unwrap().health_metric, "steps");
+        app.editor.as_mut().unwrap().health_metric = "zzz".to_string();
+        assert!(!app.apply_editor_suggestion(1));
+
+        app.editor = Some(blank_editor(EditorField::HealthWorkoutType));
+        assert!(app.apply_editor_suggestion(1));
+        assert!(!app.editor.as_ref().unwrap().health_workout_type.is_empty());
+        app.editor.as_mut().unwrap().health_workout_type = "zzz".to_string();
+        assert!(!app.apply_editor_suggestion(1));
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn calendar_hour_move_uses_today_when_no_date_is_known() {
+        let mut app = test_app();
+        app.lists = vec![test_list()];
+        app.items = vec![sample_item(1, "Undated")];
+        app.mode = ViewMode::Calendar;
+        app.calendar_selected_date = None;
+        app.block_task_mutations = true;
+        assert!(app.move_selected_item_calendar_hours(2).await.unwrap());
+    }
+
+    #[kramli_test_macros::test]
+    fn parse_editor_bool_input_accepts_words_and_rejects_unknown_values() {
+        assert_eq!(parse_editor_bool_input("yes"), Some(true));
+        assert_eq!(parse_editor_bool_input("OFF"), Some(false));
+        assert_eq!(parse_editor_bool_input(&tr("label-on")), Some(true));
+        assert_eq!(parse_editor_bool_input(&tr("label-off")), Some(false));
+        assert_eq!(parse_editor_bool_input("maybe"), None);
+        assert_eq!(parse_editor_bool_input("  "), None);
+    }
+
+    #[kramli_test_macros::test]
+    fn invite_url_from_response_reads_url_then_invite_token_then_token() {
+        assert_eq!(
+            invite_url_from_response(&json!({"invite_url": "https://kram.li/i/a"})),
+            Some("https://kram.li/i/a".to_string())
+        );
+        assert_eq!(
+            invite_url_from_response(&json!({"invite_token": "b"})),
+            Some("https://kram.li/i/b".to_string())
+        );
+        assert_eq!(
+            invite_url_from_response(&json!({"token": "c"})),
+            Some("https://kram.li/i/c".to_string())
+        );
+        assert_eq!(invite_url_from_response(&json!({})), None);
+    }
+
+    #[kramli_test_macros::test]
+    fn default_handoff_device_label_trims_truncates_and_falls_back() {
+        crate::test_env::with_env_vars(&[(KRAMLI_DEVICE_LABEL_ENV, "  My CLI  ")], || {
+            assert_eq!(default_handoff_device_label(), "My CLI");
+        });
+        let long = "x".repeat(120);
+        crate::test_env::with_env_vars(&[(KRAMLI_DEVICE_LABEL_ENV, long.as_str())], || {
+            assert_eq!(default_handoff_device_label().chars().count(), 80);
+        });
+        crate::test_env::with_env_vars(&[(KRAMLI_DEVICE_LABEL_ENV, "   ")], || {
+            assert_eq!(default_handoff_device_label(), "Kramli CLI");
+        });
+    }
+
+    #[kramli_test_macros::test]
+    fn item_detail_lists_habit_and_health_goal_with_last_value() {
+        let mut app = test_app();
+        app.beta_consent_pending = false;
+        app.lists = vec![test_list()];
+        let mut item = sample_item(1, "Walk");
+        item.is_habit = Some(true);
+        item.health_goal = Some(crate::models::HealthGoal::new(
+            "steps".to_string(),
+            Some(8000.0),
+            None,
+        ));
+        item.health_last_value = Some(1234.0);
+        app.items = vec![item];
+
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(160, 50)).unwrap();
+        terminal.draw(|frame| draw_ui(frame, &mut app)).unwrap();
+        let text = rendered_text(&terminal);
+        assert!(text.contains("steps"), "health goal label is rendered");
+        assert!(text.contains("(1234)"), "last health value is rendered");
+    }
+
+    #[kramli_test_macros::test]
+    fn decode_html_entity_maps_quotes_and_unknown_names() {
+        assert_eq!(decode_html_entity("quot"), Some('"'));
+        assert_eq!(decode_html_entity("apos"), Some('\''));
+        assert_eq!(decode_html_entity("bogus"), None);
+    }
+
+    #[kramli_test_macros::test]
+    fn list_sorting_breaks_ties_by_name_then_id_and_panel_groups_folders() {
+        let mut first = test_shopping_list(2, "Same", None, Some(1), Some("Home"), false);
+        let mut second = test_shopping_list(1, "same", None, Some(1), Some("Home"), false);
+        first.name = "Same".to_string();
+        second.name = "same".to_string();
+        assert_eq!(compare_lists_for_tui(&first, &second), Ordering::Greater);
+
+        let mut lists = vec![first, second];
+        sort_lists_for_tui(&mut lists);
+        assert_eq!(lists[0].id, 1);
+
+        let rows = list_panel_rows(&lists);
+        assert!(rows.len() >= lists.len());
+    }
+
+    #[kramli_test_macros::test]
+    fn list_folder_parts_fall_back_to_folder_id_label() {
+        let list = test_shopping_list(1, "Loose", None, Some(7), None, false);
+        assert_eq!(list_folder_parts_for_tui(&list), vec!["#7".to_string()]);
+    }
+
+    #[kramli_test_macros::test]
+    fn bootstrap_icon_base_url_uses_override_or_default() {
+        crate::test_env::with_env_vars(&[(KRAMLI_BOOTSTRAP_ICON_BASE_URL_ENV, "")], || {
+            assert_eq!(bootstrap_icon_base_url(), BOOTSTRAP_ICON_BASE_URL);
+        });
+        crate::test_env::with_env_vars(
+            &[(KRAMLI_BOOTSTRAP_ICON_BASE_URL_ENV, "http://icons.test/")],
+            || {
+                assert_eq!(bootstrap_icon_base_url(), "http://icons.test/");
+            },
+        );
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn fetch_bootstrap_icon_image_reports_connection_failures() {
+        crate::test_env::with_env_lock_async(|| async {
+            std::env::set_var(KRAMLI_BOOTSTRAP_ICON_BASE_URL_ENV, "http://127.0.0.1:1");
+            let error = fetch_bootstrap_icon_image("kramli-test-unreachable")
+                .await
+                .expect_err("unreachable icon host must fail");
+            assert!(!error.is_empty());
+            std::env::remove_var(KRAMLI_BOOTSTRAP_ICON_BASE_URL_ENV);
+        })
+        .await;
+    }
+
+    #[kramli_test_macros::test]
+    fn stringify_error_renders_display_text() {
+        assert_eq!(stringify_error("boom"), "boom");
+        assert_eq!(
+            stringify_error(io::Error::new(io::ErrorKind::Other, "disk")),
+            "disk"
+        );
+    }
+
+    #[kramli_test_macros::test]
+    fn render_bootstrap_svg_icon_rejects_invalid_and_oversized_svgs() {
+        assert!(render_bootstrap_svg_icon_with_color(b"not svg", "#fff").is_err());
+        let huge = br#"<svg xmlns="http://www.w3.org/2000/svg" width="900000" height="900000"/>"#;
+        let error = render_bootstrap_svg_icon_with_color(huge, "#fff")
+            .expect_err("oversized icon must not allocate a pixmap");
+        assert_eq!(error, "icon is too large to render");
+    }
+
+    #[kramli_test_macros::test]
+    fn has_image_detects_attachments_and_inline_note_images() {
+        let mut item = sample_item(1, "Pic");
+        item.attachments = Some(vec![crate::models::Attachment {
+            id: 1,
+            filename: Some("photo.png".to_string()),
+            original_filename: None,
+            mime_type: None,
+            file_size: None,
+            url: Some("https://example.test/photo.png".to_string()),
+            position: None,
+            sensitive: None,
+            context: None,
+            alt_text: None,
+        }]);
+        assert!(has_image(&item));
+
+        let mut noted = sample_item(2, "Noted");
+        noted.notes = Some("<img src=\"https://example.test/a.png\">".to_string());
+        assert!(has_image(&noted));
+        assert!(!has_image(&sample_item(3, "Plain")));
+    }
+
+    #[kramli_test_macros::test]
+    fn fail_show_cursor_backend_forwards_everything_except_show_cursor() {
+        let mut terminal = Terminal::new(FailShowCursorBackend {
+            inner: ratatui::backend::TestBackend::new(80, 24),
+        })
+        .unwrap();
+        terminal.draw(|_| {}).unwrap();
+        let backend = terminal.backend_mut();
+        backend.hide_cursor().unwrap();
+        assert!(backend.show_cursor().is_err());
+        backend.set_cursor_position(Position::new(1, 1)).unwrap();
+        assert_eq!(backend.get_cursor_position().unwrap(), Position::new(1, 1));
+        backend.clear().unwrap();
+        backend
+            .clear_region(ratatui::backend::ClearType::All)
+            .unwrap();
+        assert_eq!(backend.size().unwrap(), Size::new(80, 24));
+        backend.window_size().unwrap();
+        backend.flush().unwrap();
     }
 }

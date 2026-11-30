@@ -775,8 +775,9 @@ impl SearchResponse {
 #[cfg(test)]
 mod tests {
     use super::{
-        fill_folder_names, ApiKey, ApiKeyScopes, Folder, ItemAttributeFilter, ListItem, Member,
-        Profile, SearchResponse, SearchResults, ShoppingList,
+        fill_folder_names, parse_health_goal_parts, ApiKey, ApiKeyScopes, Folder,
+        ItemAttributeFilter, ListItem, Member, Profile, SearchResponse, SearchResults,
+        ShoppingList,
     };
 
     fn item(value: serde_json::Value) -> ListItem {
@@ -919,6 +920,17 @@ mod tests {
             "folder_name": folder_name,
         }))
         .expect("list fixture should deserialize")
+    }
+
+    #[kramli_test_macros::test]
+    fn parse_health_goal_parts_requires_a_metric_for_workout_type() {
+        assert!(parse_health_goal_parts(None, None, Some("running".to_string())).is_err());
+        assert!(parse_health_goal_parts(None, Some(3.0), None).is_err());
+        assert!(
+            parse_health_goal_parts(Some("  ".to_string()), None, Some("  ".to_string()))
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[kramli_test_macros::test]
@@ -1236,6 +1248,27 @@ mod tests {
                 "expected {list_type} to count as a note list"
             );
         }
+    }
+
+    #[kramli_test_macros::test]
+    fn health_goal_label_handles_missing_threshold_and_workout_type() {
+        let no_threshold = super::HealthGoal::new("steps".to_string(), None, None);
+        assert_eq!(no_threshold.display_label(), "steps ≥ ?");
+        let empty_workout = super::HealthGoal::new(
+            "workout_minutes".to_string(),
+            Some(30.0),
+            Some(String::default()),
+        );
+        assert_eq!(empty_workout.display_label(), "workout_minutes ≥ 30");
+        let with_workout = super::HealthGoal::new(
+            "workout_minutes".to_string(),
+            Some(30.0),
+            Some("running".to_string()),
+        );
+        assert_eq!(
+            with_workout.display_label(),
+            "workout_minutes / running ≥ 30"
+        );
     }
 }
 
