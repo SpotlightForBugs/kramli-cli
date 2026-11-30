@@ -6,6 +6,7 @@ mod cli;
 mod config;
 mod error_report;
 mod i18n;
+mod inline_icons;
 mod internal_links;
 mod mcp;
 mod models;

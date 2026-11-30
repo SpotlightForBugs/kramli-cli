@@ -11,6 +11,7 @@ pub(super) async fn run_lists(cmd: ListCmd, as_json: bool) -> Result<(), String>
                     serde_json::to_string_pretty(&lists).unwrap_or_default()
                 );
             } else {
+                crate::inline_icons::prepare_for_lists(&lists).await;
                 output::print_lists(&lists);
             }
         }
@@ -96,6 +97,7 @@ pub(super) async fn run_lists_show(api: &ApiClient, id: i64, as_json: bool) -> R
             serde_json::to_string_pretty(&payload).unwrap_or_default()
         );
     } else {
+        crate::inline_icons::prepare_for_lists(std::slice::from_ref(&list)).await;
         output::print_list_detail(&list);
         if is_note_list_type(list_type_value(&payload)) {
             output::print_note_content(list_note_content(&payload));
@@ -139,6 +141,7 @@ pub(super) async fn run_lists_create(
             "✓".green(),
             tr_args("cli-list-created", &[("id", list.id.to_string())])
         );
+        crate::inline_icons::prepare_for_lists(std::slice::from_ref(&list)).await;
         output::print_list_detail(&list);
         if is_note_list_type(list_type_value(&payload)) {
             output::print_note_content(list_note_content(&payload));
@@ -175,6 +178,7 @@ pub(super) async fn run_lists_update(
         );
     } else {
         println!("{} {}", "✓".green(), tr("cli-list-updated"));
+        crate::inline_icons::prepare_for_lists(std::slice::from_ref(&list)).await;
         output::print_list_detail(&list);
         if is_note_list_type(list_type_value(&payload)) {
             output::print_note_content(list_note_content(&payload));

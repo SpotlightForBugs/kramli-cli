@@ -2112,6 +2112,7 @@ dependencies = [
 name = "kramli"
 version = "0.1.23"
 dependencies = [
+ "base64",
  "clap",
  "clap_complete",
  "colored",

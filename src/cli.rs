@@ -10544,6 +10544,9 @@ async fn run_folders(cmd: FolderCmd, as_json: bool) -> Result<(), String> {
     match cmd {
         FolderCmd::List => {
             let f: Vec<Folder> = api.get("/folders").await?;
+            if !as_json {
+                crate::inline_icons::prepare_for_folders(&f).await;
+            }
             json_or!(as_json, f, output::print_folders(&f));
         }
         FolderCmd::Create {
@@ -10868,6 +10871,9 @@ async fn run_search(query: &str, as_json: bool) -> Result<(), String> {
             );
         }
     } else {
+        if let Some(lists) = grouped.lists.as_deref() {
+            crate::inline_icons::prepare_for_search_lists(lists).await;
+        }
         output::print_search(&grouped);
         let texts = grouped
             .lists
