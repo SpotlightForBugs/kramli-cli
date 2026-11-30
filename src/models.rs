@@ -1031,7 +1031,7 @@ mod tests {
         let empty_workout = super::HealthGoal::new(
             "workout_minutes".to_string(),
             Some(30.0),
-            Some(String::new()),
+            Some(String::default()),
         );
         assert_eq!(empty_workout.display_label(), "workout_minutes ≥ 30");
         let with_workout = super::HealthGoal::new(
