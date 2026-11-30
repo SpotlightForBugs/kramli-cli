@@ -140,7 +140,7 @@ The API key and the server URL are stored together in one OS keychain entry, so 
 ## Dry runs and JSON output
 
 - `--dry-run` previews every mutating command, including commands inside `batch` files and handoff side effects, and sends no write request. Read-only lookups that a preview needs (for example resolving `--assign @name`) may still run. `mcp` and interactive mode (`-i`) reject `--dry-run`.
-- `--json` makes every command write JSON to stdout, including action results (`{"ok": true, ...}`) and failures. Errors look like `{"error": {"message": "...", "status": 403, "code": "...", "retry_after_seconds": 30}}`; `status`, `code` and `retry_after_seconds` appear only when the server or network layer provided them. Argument errors use exit code 2 and the same shape.
+- `--json` makes every command write JSON to stdout, including action results (`{"ok": true, ...}`) and failures. Errors look like `{"error": {"message": "...", "status": 403, "code": "...", "retry_after_seconds": 30}}`; `status`, `code` and `retry_after_seconds` appear only when the server or network layer provided them. Argument errors use exit code 2 and the same shape. MCP tool failures set `isError` and also return the same object as `structuredContent` (`{"ok": false, "error": {"code": "not_found", "status": 404, ...}}`), so agents can branch on `code` instead of parsing the message. Codes the server sends (for example `invalid_priority`, `assignee_not_found`, `invalid_filter`) take precedence over the status-derived ones (`bad_request`, `unauthorized`, `forbidden`, `not_found`, `conflict`, `rate_limited`, `server_error`).
 
 ## Item filters and references
 

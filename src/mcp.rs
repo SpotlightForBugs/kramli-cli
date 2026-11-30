@@ -166,7 +166,7 @@ async fn handle_tool_call(params: &Value) -> Result<Value, String> {
         let result = get_item_attachment(&api, &args).await;
         span.set_status(result.is_ok());
         span.finish();
-        return Ok(result.unwrap_or_else(|message| tool_text_result(message, true)));
+        return Ok(result.unwrap_or_else(tool_error_result));
     }
 
     let result = dispatch_named_tool(&api, name, &args).await;
@@ -193,7 +193,7 @@ async fn handle_tool_call(params: &Value) -> Result<Value, String> {
             };
             tool_result_with_previews(value, previews, false)
         }
-        Err(message) => tool_text_result(message, true),
+        Err(message) => tool_error_result(message),
     })
 }
 
@@ -1091,6 +1091,15 @@ fn tool_result_with_previews(value: Value, previews: Vec<LinkPreview>, is_error:
         },
         "isError": is_error
     })
+}
+
+/// Error result with the readable message plus a machine-readable `structuredContent` object
+/// (`ok`, `error.code`, `error.status`, optional `retry_after_seconds`) so agents can branch on
+/// the failure kind without parsing prose.
+fn tool_error_result(message: String) -> Value {
+    let mut result = tool_text_result(crate::error_report::plain_text(&message), true);
+    result["structuredContent"] = crate::error_report::json_error(&message);
+    result
 }
 
 fn tool_text_result(text: String, is_error: bool) -> Value {
@@ -3181,6 +3190,56 @@ mod tests {
                 vec!["GET /api/invite-links/InviteToken_1 HTTP/1.1"]
             );
         }
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn tool_errors_carry_structured_code_and_status() {
+        for (status, body, code) in [
+            (404, r#"{"error":"Eintrag nicht gefunden"}"#, "not_found"),
+            (
+                400,
+                r#"{"error":"Ungültige Anfrage","code":"invalid_priority"}"#,
+                "invalid_priority",
+            ),
+            (403, r#"{"error":"Keine Berechtigung"}"#, "forbidden"),
+        ] {
+            let (base_url, requests) = server_with_status(status, body).await;
+            let result = with_env_vars_async(
+                &[
+                    ("KRAMLI_URL", base_url.as_str()),
+                    ("KRAMLI_API_KEY", "kramli_test"),
+                ],
+                || async {
+                    handle_tool_call(&json!({
+                        "name": "get_item",
+                        "arguments": {"id": 5}
+                    }))
+                    .await
+                    .unwrap()
+                },
+            )
+            .await;
+            requests.await.unwrap();
+
+            assert_eq!(result["isError"].as_bool(), Some(true));
+            let structured = &result["structuredContent"];
+            assert_eq!(structured["ok"], false);
+            assert_eq!(structured["error"]["code"], code);
+            assert_eq!(structured["error"]["status"], status);
+            assert!(result["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(&status.to_string()));
+        }
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn tool_errors_without_an_api_response_use_the_generic_code() {
+        let result = handle_tool_call(&json!({"name": "list_items", "arguments": {}}))
+            .await
+            .unwrap_or_else(|message| super::tool_error_result(message));
+        assert_eq!(result["isError"].as_bool(), Some(true));
+        assert_eq!(result["structuredContent"]["error"]["status"], Value::Null);
     }
 
     #[kramli_test_macros::tokio_test]
