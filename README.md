@@ -116,7 +116,7 @@ Notes:
   - `halfblocks`
   - `auto` (default) or `off`
 - Inline Bootstrap icon color follows `KRAMLI_TUI_THEME=light|dark` or `KRAMLI_TUI_ICON_COLOR=#1f4f8f`.
-- Bootstrap list icons are loaded only after you approve the first-run prompt. Override with `KRAMLI_BOOTSTRAP_ICONS=1` or `KRAMLI_BOOTSTRAP_ICONS=0`.
+- Bootstrap list icons, in the TUI and in plain command output, are loaded only after you approve the first-run prompt. Override with `KRAMLI_BOOTSTRAP_ICONS=1` or `KRAMLI_BOOTSTRAP_ICONS=0`.
 
 Create an API key at [kramli.de/settings#api-keys](https://kramli.de/settings#api-keys) if you prefer `kramli login --api-key`.
 
@@ -153,7 +153,7 @@ The API key and the server URL are stored together in one OS keychain entry, so 
 - Default/fallback language is English (`en`).
 - Locale priority: `KRAMLI_LANG` -> profile language (`/api/profile.lang`) -> `LC_ALL` -> `LC_MESSAGES` -> `LANG` -> `en`.
 - Supported language codes: `en`, `de`, `fr`, `es`, `it`, `nl`, `pl`, `pt`, `ru`, `tr`, `uk`, `ar`, `ja`, `ko`, `zh`.
-- Icon style for terminal output: `KRAMLI_ICON_STYLE=label` (default), `emoji`, or `raw`.
+- Icon style for terminal output: plain commands such as `lists list`, `lists show`, `folders list`, and `search` draw the same Bootstrap icon images as the TUI when Bootstrap icons are enabled, stdout is a terminal, and the terminal speaks the iTerm2 or Kitty image protocol (not inside tmux or screen). Otherwise they print text labels. Set `KRAMLI_ICON_STYLE=label`, `emoji`, or `raw` to force a text style; `KRAMLI_TUI_IMAGE_PROTOCOL=off` also disables the images.
 
 Examples:
 

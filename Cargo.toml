@@ -29,6 +29,7 @@ keyring = { version = "3", features = ["apple-native", "windows-native", "sync-s
 colored = "3"
 dialoguer = "0.12"
 crossterm = "0.29"
+base64 = "0.22"
 image = "0.25"
 ratatui = "0.30"
 ratatui-image = { version = "11.0.2", default-features = false, features = ["tokio", "crossterm"] }

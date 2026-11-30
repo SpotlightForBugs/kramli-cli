@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::IsTerminal;
 
 use crate::i18n::{tr, tr_args};
+use crate::inline_icons::{self, IconKind};
 use crate::internal_links::{LinkPreview, LinkPreviewActionKind};
 use crate::models::{
     ActivityEntry, Folder, ItemComment, ListItem, Member, SearchResults, ShoppingList,
@@ -150,6 +151,16 @@ fn display_icon(raw: Option<&str>, fallback_name: &str) -> String {
     }
 
     icon.to_string()
+}
+
+fn list_icon_cell(raw: Option<&str>, color: Option<&str>) -> String {
+    inline_icons::sequence_for(raw, IconKind::List)
+        .unwrap_or_else(|| colorize_text(color, &display_icon(raw, "list")))
+}
+
+fn folder_icon_cell(raw: Option<&str>, color: Option<&str>) -> String {
+    inline_icons::sequence_for(raw, IconKind::Folder)
+        .unwrap_or_else(|| colorize_text(color, &display_icon(raw, "folder")))
 }
 
 fn color_dot(raw: Option<&str>) -> String {
@@ -412,9 +423,12 @@ pub(crate) fn print_lists(lists: &[ShoppingList]) {
             .then_with(|| a.id.cmp(&b.id))
     });
 
-    let folder_icon = display_icon(Some("bi-folder2"), "folder")
-        .dimmed()
-        .to_string();
+    let folder_icon = inline_icons::sequence_for(Some("bi-folder2"), IconKind::Folder)
+        .unwrap_or_else(|| {
+            display_icon(Some("bi-folder2"), "folder")
+                .dimmed()
+                .to_string()
+        });
     let mut current_folder: Vec<String> = Vec::new();
     for l in lists {
         let folder = list_folder_parts(l);
@@ -429,7 +443,7 @@ pub(crate) fn print_lists(lists: &[ShoppingList]) {
         }
         current_folder = folder;
 
-        let icon = colorize_text(l.color.as_deref(), &display_icon(l.icon.as_deref(), "list"));
+        let icon = list_icon_cell(l.icon.as_deref(), l.color.as_deref());
         let name = colorize_bold_text(l.color.as_deref(), &l.name);
         let done = l.done_count.unwrap_or(0);
         let total = l.item_count.unwrap_or(0);
@@ -450,7 +464,7 @@ pub(crate) fn print_lists(lists: &[ShoppingList]) {
 
 /// Print detailed information for a single list.
 pub(crate) fn print_list_detail(l: &ShoppingList) {
-    let icon = colorize_text(l.color.as_deref(), &display_icon(l.icon.as_deref(), "list"));
+    let icon = list_icon_cell(l.icon.as_deref(), l.color.as_deref());
     let name = colorize_bold_text(l.color.as_deref(), &l.name);
     println!("{icon}  {name} (#{}) ", l.id);
     if let Some(ref c) = l.color {
@@ -1080,10 +1094,7 @@ pub(crate) fn print_folders(folders: &[Folder]) {
     });
 
     for f in folders {
-        let icon = colorize_text(
-            f.color.as_deref(),
-            &display_icon(f.icon.as_deref(), "folder"),
-        );
+        let icon = folder_icon_cell(f.icon.as_deref(), f.color.as_deref());
         let name = colorize_bold_text(f.color.as_deref(), &f.name);
         let color_badge = color_dot(f.color.as_deref());
         let indent = "  ".repeat(folder_path_parts(f).len().saturating_sub(1));
@@ -1130,8 +1141,7 @@ pub(crate) fn print_search(results: &SearchResults) {
             any = true;
             println!("{}", tr("label-lists").bold().underline());
             for l in lists {
-                let icon =
-                    colorize_text(l.color.as_deref(), &display_icon(l.icon.as_deref(), "list"));
+                let icon = list_icon_cell(l.icon.as_deref(), l.color.as_deref());
                 let name = colorize_text(l.color.as_deref(), &l.name);
                 let color_badge = color_dot(l.color.as_deref());
                 println!("  {icon} {name} (#{}){color_badge} ", l.id);
@@ -1242,13 +1252,13 @@ mod tests {
     use super::{
         activity_action_label, activity_detail_text, bootstrap_icon_asset_name, char_display_width,
         color_dot, colorize_bold_text, colorize_text, date_with_time, display_icon, fallback_icon,
-        folder_path_parts, human_size, item_status_parts, list_display_name_with_folder,
-        list_folder_parts, map_bootstrap_icon_emoji, map_bootstrap_icon_label, member_type_label,
-        parse_hex_color, print_activity, print_folders, print_item_detail, print_items,
-        print_items_for_list, print_link_previews, print_list_detail, print_lists, print_members,
-        print_search, print_wrapped_item_line, reminder_offsets_label, role_label, schedule_lines,
-        strip_html, view_mode_label, visible_width_ansi, wrap_ansi_with_prefix, IconStyle,
-        ItemComments,
+        folder_icon_cell, folder_path_parts, human_size, item_status_parts,
+        list_display_name_with_folder, list_folder_parts, list_icon_cell, map_bootstrap_icon_emoji,
+        map_bootstrap_icon_label, member_type_label, parse_hex_color, print_activity,
+        print_folders, print_item_detail, print_items, print_items_for_list, print_link_previews,
+        print_list_detail, print_lists, print_members, print_search, print_wrapped_item_line,
+        reminder_offsets_label, role_label, schedule_lines, strip_html, view_mode_label,
+        visible_width_ansi, wrap_ansi_with_prefix, IconStyle, ItemComments,
     };
     use crate::models::{
         ActivityEntry, Attachment, Folder, ItemComment, ListItem, ListState, Member, SearchItemHit,
@@ -1498,6 +1508,33 @@ mod tests {
             crate::i18n::tr("activity-item-created")
         );
         assert_eq!(activity_action_label("custom"), "custom");
+    }
+
+    #[kramli_test_macros::test]
+    fn icon_cells_prefer_prepared_inline_images_and_fall_back_to_text() {
+        use crate::inline_icons::store_sequence_for_test;
+
+        store_sequence_for_test("cart-fill", Some("<cart-image>"));
+        store_sequence_for_test("folder2", Some("<folder-image>"));
+        store_sequence_for_test("tag", None);
+        with_icon_style("label", || {
+            assert_eq!(
+                list_icon_cell(Some("bi-cart-fill"), Some("#ff0000")),
+                "<cart-image>"
+            );
+            assert_eq!(folder_icon_cell(None, Some("#ff0000")), "<folder-image>");
+            assert_eq!(folder_icon_cell(Some("bi-folder2"), None), "<folder-image>");
+            assert_eq!(list_icon_cell(None, None), "[list]");
+            assert_eq!(
+                list_icon_cell(Some("bi-unknown-icon"), None),
+                "[unknown-icon]"
+            );
+        });
+        store_sequence_for_test("cart-fill", None);
+        store_sequence_for_test("folder2", None);
+        with_icon_style("label", || {
+            assert_eq!(list_icon_cell(Some("bi-cart-fill"), None), "[cart]");
+        });
     }
 
     #[kramli_test_macros::test]

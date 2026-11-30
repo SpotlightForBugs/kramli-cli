@@ -7286,7 +7286,7 @@ fn rect_contains(rect: Rect, x: u16, y: u16) -> bool {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum ImageProtocolPreference {
+pub(crate) enum ImageProtocolPreference {
     Off,
     Auto,
     Forced(ProtocolType),
@@ -7298,7 +7298,7 @@ impl ImageProtocolPreference {
     }
 }
 
-fn image_protocol_preference() -> ImageProtocolPreference {
+pub(crate) fn image_protocol_preference() -> ImageProtocolPreference {
     if let Ok(raw) = std::env::var(KRAMLI_TUI_IMAGE_PROTOCOL_ENV) {
         let value = raw.trim().to_ascii_lowercase();
         return match value.as_str() {
@@ -7388,7 +7388,7 @@ fn image_runtime_debug_lines(
     ]
 }
 
-fn autodetect_protocol_fallback() -> Option<ProtocolType> {
+pub(crate) fn autodetect_protocol_fallback() -> Option<ProtocolType> {
     let term = std::env::var(TERM_ENV)
         .unwrap_or_default()
         .to_ascii_lowercase();
@@ -8500,7 +8500,7 @@ fn list_icon_image_enabled(
         && icon_asset.is_some()
 }
 
-fn bootstrap_icon_asset_name(raw_icon: Option<&str>) -> Option<String> {
+pub(crate) fn bootstrap_icon_asset_name(raw_icon: Option<&str>) -> Option<String> {
     let raw_icon = raw_icon?.trim();
     if raw_icon.is_empty() {
         return None;
@@ -8579,7 +8579,7 @@ fn bootstrap_icon_base_url() -> String {
         .unwrap_or_else(|| BOOTSTRAP_ICON_BASE_URL.to_string())
 }
 
-async fn fetch_bootstrap_icon_image(icon: &str) -> Result<DynamicImage, String> {
+pub(crate) async fn fetch_bootstrap_icon_image(icon: &str) -> Result<DynamicImage, String> {
     let Some(icon) = bootstrap_icon_asset_name(Some(icon)) else {
         return Err("invalid bootstrap icon".to_string());
     };
