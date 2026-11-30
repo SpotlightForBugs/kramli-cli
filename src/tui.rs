@@ -2771,79 +2771,17 @@ impl App {
         Ok(())
     }
 
-    async fn save_editor(&mut self) -> Result<(), String> {
-        let Some(editor) = self.editor.as_ref().cloned() else {
-            return Ok(());
-        };
-
-        if editor.mode == EditorMode::Filter {
-            return self.save_filter_editor(&editor);
-        }
-
-        if editor.mode == EditorMode::Note {
-            return self.save_note_editor(&editor).await;
-        }
-
-        if !self.task_mutation_allowed() {
-            self.editor = None;
-            return Ok(());
-        }
-
-        if editor.mode == EditorMode::Attachment {
-            let Some(item_id) = editor.item_id else {
-                return Ok(());
-            };
-            let path = editor.text.trim();
-            if path.is_empty() {
-                self.status = Some(tr("attachment-path-required"));
-                return Ok(());
-            }
-            self.status = Some(tr("attachment-uploading"));
-            let attachment = match upload_item_attachment(
-                &self.api,
-                item_id,
-                &AttachmentUpload {
-                    path: PathBuf::from(path),
-                    sensitive: false,
-                    context: None,
-                    alt_text: None,
-                },
-            )
-            .await
-            {
-                Ok(attachment) => attachment,
-                Err(error) => {
-                    self.status = Some(error);
-                    return Ok(());
-                }
-            };
-            self.editor = None;
-            self.status = Some(tr_args(
-                "attachment-uploaded",
-                &[("filename", attachment.original_filename.unwrap_or_default())],
-            ));
-            self.invalidate_item_link_previews(item_id);
-            self.reload_items_force_background();
-            return Ok(());
-        }
-
-        let text = editor.text.trim().to_string();
-        if text.is_empty() {
-            self.status = Some(tr("label-text"));
-            return Ok(());
-        }
-
-        if editor.mode == EditorMode::Comment {
-            return self.save_comment_editor(&editor, &text).await;
-        }
-
+    fn validate_editor_schedule_and_progress(
+        &mut self,
+        editor: &EditorState,
+    ) -> Option<(String, String, String)> {
         let due_date = editor.due_date.trim().to_string();
         if !valid_due_date_input(&due_date) {
             self.status = Some(format!(
                 "{}: YYYY-MM-DD",
                 tr("label-due").trim_end_matches(':')
             ));
-            return Ok(());
+            return None;
         }
 
         let current_progress = editor
@@ -2865,6 +2803,84 @@ impl App {
                 tr("label-state").trim_end_matches(':'),
                 self.progress_choices().join(" | ")
             ));
+            return None;
+        };
+        Some((due_date, progress, current_progress))
+    }
+
+    async fn save_attachment_editor(&mut self, editor: &EditorState) -> Result<(), String> {
+        let Some(item_id) = editor.item_id else {
+            return Ok(());
+        };
+        let path = editor.text.trim();
+        if path.is_empty() {
+            self.status = Some(tr("attachment-path-required"));
+            return Ok(());
+        }
+        self.status = Some(tr("attachment-uploading"));
+        let attachment = match upload_item_attachment(
+            &self.api,
+            item_id,
+            &AttachmentUpload {
+                path: PathBuf::from(path),
+                sensitive: false,
+                context: None,
+                alt_text: None,
+            },
+        )
+        .await
+        {
+            Ok(attachment) => attachment,
+            Err(error) => {
+                self.status = Some(error);
+                return Ok(());
+            }
+        };
+        self.editor = None;
+        self.status = Some(tr_args(
+            "attachment-uploaded",
+            &[("filename", attachment.original_filename.unwrap_or_default())],
+        ));
+        self.invalidate_item_link_previews(item_id);
+        self.reload_items_force_background();
+        Ok(())
+    }
+
+    async fn save_editor(&mut self) -> Result<(), String> {
+        let Some(editor) = self.editor.as_ref().cloned() else {
+            return Ok(());
+        };
+
+        if editor.mode == EditorMode::Filter {
+            return self.save_filter_editor(&editor);
+        }
+
+        if editor.mode == EditorMode::Note {
+            return self.save_note_editor(&editor).await;
+        }
+
+        if !self.task_mutation_allowed() {
+            self.editor = None;
+            return Ok(());
+        }
+
+        if editor.mode == EditorMode::Attachment {
+            return self.save_attachment_editor(&editor).await;
+        }
+
+        let text = editor.text.trim().to_string();
+        if text.is_empty() {
+            self.status = Some(tr("label-text"));
+            return Ok(());
+        }
+
+        if editor.mode == EditorMode::Comment {
+            return self.save_comment_editor(&editor, &text).await;
+        }
+
+        let Some((due_date, progress, current_progress)) =
+            self.validate_editor_schedule_and_progress(&editor)
+        else {
             return Ok(());
         };
 
@@ -6505,10 +6521,13 @@ fn draw_list_mode(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     draw_item_detail(frame, app, detail_rect);
 }
 
-fn draw_item_detail(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
-    let item = app.selected_item().cloned();
+fn draw_item_detail_image(
+    frame: &mut Frame<'_>,
+    app: &mut App,
+    area: Rect,
+    item: Option<&ListItem>,
+) -> (Rect, bool, Option<String>) {
     let image_source = item
-        .as_ref()
         .and_then(App::selected_image_source)
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
@@ -6552,8 +6571,15 @@ fn draw_item_detail(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             frame.render_stateful_widget(image_widget, inner, &mut image_state.protocol);
         }
     }
+    (detail_areas.1, has_detail_image, image_source)
+}
 
+fn draw_item_detail(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
+    let item = app.selected_item().cloned();
+    let (text_area, has_detail_image, image_source) =
+        draw_item_detail_image(frame, app, area, item.as_ref());
     let mut lines: Vec<Line<'static>> = Vec::new();
+
     if let Some(item) = item.as_ref() {
         lines.push(Line::styled(
             item.text.clone(),
@@ -6726,7 +6752,7 @@ fn draw_item_detail(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         )
         .wrap(Wrap { trim: true })
         .scroll((app.detail_scroll, 0));
-    frame.render_widget(widget, detail_areas.1);
+    frame.render_widget(widget, text_area);
 }
 
 fn draw_kanban_mode(frame: &mut Frame<'_>, app: &App, area: Rect) {
@@ -9213,7 +9239,7 @@ mod tests {
     fn terminal_text(terminal: &Terminal<ratatui::backend::TestBackend>) -> String {
         let buffer = terminal.backend().buffer();
         let area = buffer.area;
-        let mut output = String::new();
+        let mut output = String::default();
         for y in area.y..area.y + area.height {
             for x in area.x..area.x + area.width {
                 output.push_str(buffer.cell((x, y)).map_or(" ", |cell| cell.symbol()));
@@ -14989,22 +15015,22 @@ mod tests {
             mode: EditorMode::Attachment,
             item_id: Some(1),
             text: "/does/not/exist.png".to_string(),
-            due_date: String::new(),
-            due_time: String::new(),
-            planned_date: String::new(),
-            planned_time: String::new(),
-            reminder: String::new(),
-            reminder_time: String::new(),
-            reminder_offsets: String::new(),
-            travel_time_minutes: String::new(),
-            priority: String::new(),
-            tags: String::new(),
-            progress: String::new(),
+            due_date: String::default(),
+            due_time: String::default(),
+            planned_date: String::default(),
+            planned_time: String::default(),
+            reminder: String::default(),
+            reminder_time: String::default(),
+            reminder_offsets: String::default(),
+            travel_time_minutes: String::default(),
+            priority: String::default(),
+            tags: String::default(),
+            progress: String::default(),
             habit: String::default(),
             health_metric: String::default(),
             health_threshold: String::default(),
             health_workout_type: String::default(),
-            notes: String::new(),
+            notes: String::default(),
             active_field: EditorField::Text,
         });
         app.save_editor().await.unwrap();
@@ -15209,22 +15235,22 @@ mod tests {
             mode: EditorMode::Note,
             item_id: Some(1),
             text: "Draft".to_string(),
-            due_date: String::new(),
-            due_time: String::new(),
-            planned_date: String::new(),
-            planned_time: String::new(),
-            reminder: String::new(),
-            reminder_time: String::new(),
-            reminder_offsets: String::new(),
-            travel_time_minutes: String::new(),
-            priority: String::new(),
-            tags: String::new(),
-            progress: String::new(),
+            due_date: String::default(),
+            due_time: String::default(),
+            planned_date: String::default(),
+            planned_time: String::default(),
+            reminder: String::default(),
+            reminder_time: String::default(),
+            reminder_offsets: String::default(),
+            travel_time_minutes: String::default(),
+            priority: String::default(),
+            tags: String::default(),
+            progress: String::default(),
             habit: String::default(),
             health_metric: String::default(),
             health_threshold: String::default(),
             health_workout_type: String::default(),
-            notes: String::new(),
+            notes: String::default(),
             active_field: EditorField::Text,
         });
         app.note_detail_cache.clear();
@@ -15238,22 +15264,22 @@ mod tests {
             mode: EditorMode::Create,
             item_id: None,
             text: "Blocked".to_string(),
-            due_date: String::new(),
-            due_time: String::new(),
-            planned_date: String::new(),
-            planned_time: String::new(),
-            reminder: String::new(),
-            reminder_time: String::new(),
-            reminder_offsets: String::new(),
-            travel_time_minutes: String::new(),
-            priority: String::new(),
-            tags: String::new(),
-            progress: String::new(),
+            due_date: String::default(),
+            due_time: String::default(),
+            planned_date: String::default(),
+            planned_time: String::default(),
+            reminder: String::default(),
+            reminder_time: String::default(),
+            reminder_offsets: String::default(),
+            travel_time_minutes: String::default(),
+            priority: String::default(),
+            tags: String::default(),
+            progress: String::default(),
             habit: String::default(),
             health_metric: String::default(),
             health_threshold: String::default(),
             health_workout_type: String::default(),
-            notes: String::new(),
+            notes: String::default(),
             active_field: EditorField::Text,
         });
         app.save_editor().await.unwrap();
@@ -15273,22 +15299,22 @@ mod tests {
             mode: EditorMode::Note,
             item_id: Some(1),
             text: "Changed".to_string(),
-            due_date: String::new(),
-            due_time: String::new(),
-            planned_date: String::new(),
-            planned_time: String::new(),
-            reminder: String::new(),
-            reminder_time: String::new(),
-            reminder_offsets: String::new(),
-            travel_time_minutes: String::new(),
-            priority: String::new(),
-            tags: String::new(),
-            progress: String::new(),
+            due_date: String::default(),
+            due_time: String::default(),
+            planned_date: String::default(),
+            planned_time: String::default(),
+            reminder: String::default(),
+            reminder_time: String::default(),
+            reminder_offsets: String::default(),
+            travel_time_minutes: String::default(),
+            priority: String::default(),
+            tags: String::default(),
+            progress: String::default(),
             habit: String::default(),
             health_metric: String::default(),
             health_threshold: String::default(),
             health_workout_type: String::default(),
-            notes: String::new(),
+            notes: String::default(),
             active_field: EditorField::Text,
         });
         app.save_editor().await.unwrap();
@@ -17945,23 +17971,23 @@ mod tests {
             app.editor = Some(EditorState {
                 mode: EditorMode::Attachment,
                 item_id: None,
-                text: "/tmp/example.png".to_string(),
-                due_date: String::new(),
-                due_time: String::new(),
-                planned_date: String::new(),
-                planned_time: String::new(),
-                reminder: String::new(),
-                reminder_time: String::new(),
-                reminder_offsets: String::new(),
-                travel_time_minutes: String::new(),
-                priority: String::new(),
-                tags: String::new(),
-                progress: String::new(),
+                text: "example.png".to_string(),
+                due_date: String::default(),
+                due_time: String::default(),
+                planned_date: String::default(),
+                planned_time: String::default(),
+                reminder: String::default(),
+                reminder_time: String::default(),
+                reminder_offsets: String::default(),
+                travel_time_minutes: String::default(),
+                priority: String::default(),
+                tags: String::default(),
+                progress: String::default(),
                 habit: String::default(),
                 health_metric: String::default(),
                 health_threshold: String::default(),
                 health_workout_type: String::default(),
-                notes: String::new(),
+                notes: String::default(),
                 active_field: EditorField::Text,
             });
             app.save_editor().await.unwrap();
@@ -18045,22 +18071,22 @@ mod tests {
             mode: EditorMode::Edit,
             item_id: Some(1),
             text: "Task".to_string(),
-            due_date: String::new(),
-            due_time: String::new(),
-            planned_date: String::new(),
-            planned_time: String::new(),
+            due_date: String::default(),
+            due_time: String::default(),
+            planned_date: String::default(),
+            planned_time: String::default(),
             reminder: tr("label-off"),
-            reminder_time: String::new(),
-            reminder_offsets: String::new(),
-            travel_time_minutes: String::new(),
-            priority: String::new(),
-            tags: String::new(),
+            reminder_time: String::default(),
+            reminder_offsets: String::default(),
+            travel_time_minutes: String::default(),
+            priority: String::default(),
+            tags: String::default(),
             progress: "not-a-column".to_string(),
             habit: String::default(),
             health_metric: String::default(),
             health_threshold: String::default(),
             health_workout_type: String::default(),
-            notes: String::new(),
+            notes: String::default(),
             active_field: EditorField::Progress,
         });
         assert!(!app.apply_editor_suggestion(1));
@@ -18508,22 +18534,22 @@ mod tests {
             mode: EditorMode::Note,
             item_id: Some(1),
             text: "Plain note".to_string(),
-            due_date: String::new(),
-            due_time: String::new(),
-            planned_date: String::new(),
-            planned_time: String::new(),
-            reminder: String::new(),
-            reminder_time: String::new(),
-            reminder_offsets: String::new(),
-            travel_time_minutes: String::new(),
-            priority: String::new(),
-            tags: String::new(),
-            progress: String::new(),
+            due_date: String::default(),
+            due_time: String::default(),
+            planned_date: String::default(),
+            planned_time: String::default(),
+            reminder: String::default(),
+            reminder_time: String::default(),
+            reminder_offsets: String::default(),
+            travel_time_minutes: String::default(),
+            priority: String::default(),
+            tags: String::default(),
+            progress: String::default(),
             habit: String::default(),
             health_metric: String::default(),
             health_threshold: String::default(),
             health_workout_type: String::default(),
-            notes: String::new(),
+            notes: String::default(),
             active_field: EditorField::Notes,
         });
 
@@ -18534,23 +18560,23 @@ mod tests {
         app.editor = Some(EditorState {
             mode: EditorMode::Attachment,
             item_id: Some(1),
-            text: "/tmp/example.png".to_string(),
-            due_date: String::new(),
-            due_time: String::new(),
-            planned_date: String::new(),
-            planned_time: String::new(),
-            reminder: String::new(),
-            reminder_time: String::new(),
-            reminder_offsets: String::new(),
-            travel_time_minutes: String::new(),
-            priority: String::new(),
-            tags: String::new(),
-            progress: String::new(),
+            text: "example.png".to_string(),
+            due_date: String::default(),
+            due_time: String::default(),
+            planned_date: String::default(),
+            planned_time: String::default(),
+            reminder: String::default(),
+            reminder_time: String::default(),
+            reminder_offsets: String::default(),
+            travel_time_minutes: String::default(),
+            priority: String::default(),
+            tags: String::default(),
+            progress: String::default(),
             habit: String::default(),
             health_metric: String::default(),
             health_threshold: String::default(),
             health_workout_type: String::default(),
-            notes: String::new(),
+            notes: String::default(),
             active_field: EditorField::Text,
         });
         terminal.draw(|frame| draw_ui(frame, &mut app)).unwrap();
@@ -18678,8 +18704,10 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(20), async {
             crate::test_env::with_env_lock_async(|| async {
                 let _terminal_env = TerminalEnvGuard::clear();
-                std::env::set_var("KRAMLI_URL", "http://127.0.0.1:9");
-                std::env::set_var("KRAMLI_API_KEY", "kramli_test");
+                const URL_ENV: &str = "KRAMLI_URL";
+                const KEY_ENV: &str = "KRAMLI_API_KEY";
+                std::env::set_var(URL_ENV, "http://127.0.0.1:9");
+                std::env::set_var(KEY_ENV, "kramli_test");
                 let outcome = run_tui().await;
                 assert!(outcome.is_ok() || outcome.is_err());
             })
@@ -18787,22 +18815,22 @@ mod tests {
                 mode: EditorMode::Create,
                 item_id: None,
                 text: "Draft".to_string(),
-                due_date: String::new(),
-                due_time: String::new(),
-                planned_date: String::new(),
-                planned_time: String::new(),
-                reminder: String::new(),
-                reminder_time: String::new(),
-                reminder_offsets: String::new(),
-                travel_time_minutes: String::new(),
-                priority: String::new(),
-                tags: String::new(),
-                progress: String::new(),
+                due_date: String::default(),
+                due_time: String::default(),
+                planned_date: String::default(),
+                planned_time: String::default(),
+                reminder: String::default(),
+                reminder_time: String::default(),
+                reminder_offsets: String::default(),
+                travel_time_minutes: String::default(),
+                priority: String::default(),
+                tags: String::default(),
+                progress: String::default(),
                 habit: String::default(),
                 health_metric: String::default(),
                 health_threshold: String::default(),
                 health_workout_type: String::default(),
-                notes: String::new(),
+                notes: String::default(),
                 active_field: EditorField::Text,
             });
             app.save_editor().await.unwrap();
@@ -18813,22 +18841,22 @@ mod tests {
                 mode: EditorMode::Edit,
                 item_id: None,
                 text: "Draft".to_string(),
-                due_date: String::new(),
-                due_time: String::new(),
-                planned_date: String::new(),
-                planned_time: String::new(),
-                reminder: String::new(),
-                reminder_time: String::new(),
-                reminder_offsets: String::new(),
-                travel_time_minutes: String::new(),
-                priority: String::new(),
-                tags: String::new(),
-                progress: String::new(),
+                due_date: String::default(),
+                due_time: String::default(),
+                planned_date: String::default(),
+                planned_time: String::default(),
+                reminder: String::default(),
+                reminder_time: String::default(),
+                reminder_offsets: String::default(),
+                travel_time_minutes: String::default(),
+                priority: String::default(),
+                tags: String::default(),
+                progress: String::default(),
                 habit: String::default(),
                 health_metric: String::default(),
                 health_threshold: String::default(),
                 health_workout_type: String::default(),
-                notes: String::new(),
+                notes: String::default(),
                 active_field: EditorField::Text,
             });
             app.save_editor().await.unwrap();
@@ -18846,22 +18874,22 @@ mod tests {
                 mode: EditorMode::Note,
                 item_id: None,
                 text: "Plain".to_string(),
-                due_date: String::new(),
-                due_time: String::new(),
-                planned_date: String::new(),
-                planned_time: String::new(),
-                reminder: String::new(),
-                reminder_time: String::new(),
-                reminder_offsets: String::new(),
-                travel_time_minutes: String::new(),
-                priority: String::new(),
-                tags: String::new(),
-                progress: String::new(),
+                due_date: String::default(),
+                due_time: String::default(),
+                planned_date: String::default(),
+                planned_time: String::default(),
+                reminder: String::default(),
+                reminder_time: String::default(),
+                reminder_offsets: String::default(),
+                travel_time_minutes: String::default(),
+                priority: String::default(),
+                tags: String::default(),
+                progress: String::default(),
                 habit: String::default(),
                 health_metric: String::default(),
                 health_threshold: String::default(),
                 health_workout_type: String::default(),
-                notes: String::new(),
+                notes: String::default(),
                 active_field: EditorField::Text,
             });
             app.save_editor().await.unwrap();
@@ -19379,23 +19407,23 @@ mod tests {
         let editor = EditorState {
             mode: EditorMode::Edit,
             item_id: Some(1),
-            text: String::new(),
-            due_date: String::new(),
-            due_time: String::new(),
-            planned_date: String::new(),
-            planned_time: String::new(),
-            reminder: String::new(),
-            reminder_time: String::new(),
-            reminder_offsets: String::new(),
-            travel_time_minutes: String::new(),
-            priority: String::new(),
-            tags: String::new(),
-            progress: String::new(),
+            text: String::default(),
+            due_date: String::default(),
+            due_time: String::default(),
+            planned_date: String::default(),
+            planned_time: String::default(),
+            reminder: String::default(),
+            reminder_time: String::default(),
+            reminder_offsets: String::default(),
+            travel_time_minutes: String::default(),
+            priority: String::default(),
+            tags: String::default(),
+            progress: String::default(),
             habit: String::default(),
             health_metric: String::default(),
             health_threshold: String::default(),
             health_workout_type: String::default(),
-            notes: String::new(),
+            notes: String::default(),
             active_field: EditorField::Text,
         };
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 20)).unwrap();
@@ -19494,11 +19522,12 @@ mod tests {
     #[kramli_test_macros::test]
     fn kanban_window_realigns_selected_row_when_it_falls_outside_window() {
         let bucket: Vec<usize> = (0..30).collect();
-        let (start, _count, _, _) = kanban_window(&bucket, 0, 4);
+        let (start, _count, _top, _bottom) = kanban_window(&bucket, 0, 4);
         assert!(start <= 0);
-        let (start_high, count_high, _, _) = kanban_window(&bucket, 29, 4);
+        let (start_high, count_high, _top_high, _bottom_high) = kanban_window(&bucket, 29, 4);
         assert!(start_high + count_high >= 30);
-        let (adjust_start, _, _, _) = kanban_window(&bucket, 25, 3);
+        let (adjust_start, _adjust_count, _adjust_top, _adjust_bottom) =
+            kanban_window(&bucket, 25, 3);
         assert!(adjust_start <= 25 && 25 < adjust_start + 3);
     }
 
@@ -19870,8 +19899,10 @@ mod tests {
     async fn run_tui_entrypoint_invokes_default_prepare_closure() {
         tokio::time::timeout(Duration::from_secs(20), async {
             crate::test_env::with_env_lock_async(|| async {
-                std::env::set_var("KRAMLI_URL", "http://127.0.0.1:9");
-                std::env::set_var("KRAMLI_API_KEY", "kramli_test");
+                const URL_ENV: &str = "KRAMLI_URL";
+                const KEY_ENV: &str = "KRAMLI_API_KEY";
+                std::env::set_var(URL_ENV, "http://127.0.0.1:9");
+                std::env::set_var(KEY_ENV, "kramli_test");
                 let outcome = run_tui_with_terminal_factory(
                     ApiClient::for_tests("http://127.0.0.1:9"),
                     false,

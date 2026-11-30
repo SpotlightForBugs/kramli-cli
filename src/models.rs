@@ -135,16 +135,16 @@ impl HealthGoal {
     }
 
     pub(crate) fn display_label(&self) -> String {
-        let threshold = self
-            .threshold
-            .map(|value| {
+        let threshold = self.threshold.map_or_else(
+            || "?".to_string(),
+            |value| {
                 if (value - value.round()).abs() < f64::EPSILON {
                     format!("{}", value as i64)
                 } else {
                     value.to_string()
                 }
-            })
-            .unwrap_or_else(|| "?".to_string());
+            },
+        );
         match self
             .workout_type
             .as_deref()

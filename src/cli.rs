@@ -1654,7 +1654,7 @@ mod tests {
                 name: None,
                 icon: None,
                 color: None,
-                note_content: Some(String::new()),
+                note_content: Some(String::default()),
                 states: None,
             },
         };
@@ -1945,8 +1945,8 @@ mod tests {
         assert_eq!(parse_priority(" HIGH "), Ok("high".to_string()));
         assert_eq!(parse_priority("Medium"), Ok("medium".to_string()));
         assert_eq!(parse_priority("low"), Ok("low".to_string()));
-        assert_eq!(parse_priority("none"), Ok(String::new()));
-        assert_eq!(parse_priority(""), Ok(String::new()));
+        assert_eq!(parse_priority("none"), Ok(String::default()));
+        assert_eq!(parse_priority(""), Ok(String::default()));
         let error = parse_priority("urgent").expect_err("unknown priority must be rejected");
         assert!(
             error.contains("urgent") && error.contains("high"),
@@ -2011,7 +2011,7 @@ mod tests {
             resolve_user_refs(
                 &closed,
                 Scope::List(7),
-                &["4".to_string(), " 5 ".to_string(), String::new()]
+                &["4".to_string(), " 5 ".to_string(), String::default()]
             )
             .await,
             Ok(vec![4, 5])
@@ -9247,6 +9247,17 @@ fn apply_safe_note_update(
 
 async fn run_items(cmd: ItemCmd, as_json: bool) -> Result<(), String> {
     let api = get_api()?;
+    if let Some(()) = run_items_query(&api, &cmd, as_json).await? {
+        return Ok(());
+    }
+    run_items_mutate(&api, cmd, as_json).await
+}
+
+async fn run_items_query(
+    api: &ApiClient,
+    cmd: &ItemCmd,
+    as_json: bool,
+) -> Result<Option<()>, String> {
     match cmd {
         ItemCmd::List {
             list_id,
@@ -9260,23 +9271,40 @@ async fn run_items(cmd: ItemCmd, as_json: bool) -> Result<(), String> {
             filters,
         } => {
             run_items_list(
-                &api,
+                api,
                 as_json,
                 ItemListArgs {
-                    list_id,
-                    open,
-                    completed,
-                    state,
-                    contains,
-                    newest,
-                    oldest,
-                    limit,
-                    filters,
+                    list_id: *list_id,
+                    open: *open,
+                    completed: *completed,
+                    state: state.clone(),
+                    contains: contains.clone(),
+                    newest: *newest,
+                    oldest: *oldest,
+                    limit: *limit,
+                    filters: filters.clone(),
                 },
             )
-            .await?
+            .await?;
+            Ok(Some(()))
         }
-        ItemCmd::Show { id } => run_items_show(&api, as_json, id).await?,
+        ItemCmd::Show { id } => {
+            run_items_show(api, as_json, *id).await?;
+            Ok(Some(()))
+        }
+        ItemCmd::DoneList { list_id } => {
+            run_items_done_list(api, as_json, *list_id).await?;
+            Ok(Some(()))
+        }
+        _ => Ok(None),
+    }
+}
+
+async fn run_items_mutate(api: &ApiClient, cmd: ItemCmd, as_json: bool) -> Result<(), String> {
+    match cmd {
+        ItemCmd::List { .. } | ItemCmd::Show { .. } | ItemCmd::DoneList { .. } => {
+            unreachable!("query commands are handled by run_items_query")
+        }
         ItemCmd::Add {
             list_id,
             text,
@@ -9302,7 +9330,7 @@ async fn run_items(cmd: ItemCmd, as_json: bool) -> Result<(), String> {
             health_workout_type,
         } => {
             run_items_add(
-                &api,
+                api,
                 as_json,
                 ItemAddArgs {
                     list_id,
@@ -9358,7 +9386,7 @@ async fn run_items(cmd: ItemCmd, as_json: bool) -> Result<(), String> {
             no_parent,
         } => {
             run_items_update(
-                &api,
+                api,
                 as_json,
                 ItemUpdateArgs {
                     id,
@@ -9389,18 +9417,17 @@ async fn run_items(cmd: ItemCmd, as_json: bool) -> Result<(), String> {
             )
             .await?
         }
-        ItemCmd::Done { id } => run_items_done(&api, as_json, id).await?,
-        ItemCmd::Vote { id } => run_items_vote(&api, as_json, id).await?,
-        ItemCmd::Delete { id } => run_items_delete(&api, as_json, id).await?,
-        ItemCmd::DoneList { list_id } => run_items_done_list(&api, as_json, list_id).await?,
-        ItemCmd::Comment { id, text } => run_items_comment(&api, as_json, id, text).await?,
+        ItemCmd::Done { id } => run_items_done(api, as_json, id).await?,
+        ItemCmd::Vote { id } => run_items_vote(api, as_json, id).await?,
+        ItemCmd::Delete { id } => run_items_delete(api, as_json, id).await?,
+        ItemCmd::Comment { id, text } => run_items_comment(api, as_json, id, text).await?,
         ItemCmd::Attach {
             id,
             files,
             sensitive,
-        } => run_items_attach(&api, as_json, id, files, sensitive).await?,
-        ItemCmd::CheckAll { list_id } => run_items_check_all(&api, as_json, list_id).await?,
-        ItemCmd::ClearDone { list_id } => run_items_clear_done(&api, as_json, list_id).await?,
+        } => run_items_attach(api, as_json, id, files, sensitive).await?,
+        ItemCmd::CheckAll { list_id } => run_items_check_all(api, as_json, list_id).await?,
+        ItemCmd::ClearDone { list_id } => run_items_clear_done(api, as_json, list_id).await?,
     }
     Ok(())
 }

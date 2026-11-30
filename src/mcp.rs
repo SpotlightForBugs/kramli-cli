@@ -110,6 +110,35 @@ async fn handle_message(message: Value) -> Option<Value> {
     }
 }
 
+async fn dispatch_named_tool(
+    api: &ApiClient,
+    name: &str,
+    args: &Map<String, Value>,
+) -> Result<Value, String> {
+    match name {
+        "list_lists" => list_lists(api).await,
+        "create_list" => create_list(api, args).await,
+        "update_list" => update_list(api, args).await,
+        "list_items" => list_items(api, args).await,
+        "create_item" => create_item(api, args).await,
+        "update_item" => update_item(api, args).await,
+        "toggle_item_done" => toggle_item_done(api, args).await,
+        "delete_item" => delete_item(api, args).await,
+        "upload_item_attachment" => upload_item_attachment_tool(api, args).await,
+        "get_list" => get_list(api, args).await,
+        "get_item" => get_item(api, args).await,
+        "search" => search(api, args).await,
+        "activity" => activity(api, args).await,
+        "list_item_comments" => list_item_comments(api, args).await,
+        "add_item_comment" => add_item_comment(api, args).await,
+        "invite_member" => invite_member(api, args).await,
+        "list_item_attachments" => list_item_attachments(api, args).await,
+        "inspect_invite" => inspect_invite(api, args).await,
+        "accept_invite" => accept_invite(api, args).await,
+        _ => Err(tr_args("mcp-unknown-tool", &[("name", name.to_string())])),
+    }
+}
+
 async fn handle_tool_call(params: &Value) -> Result<Value, String> {
     initialize_mcp_file_policy();
     let config = Config::load();
@@ -139,28 +168,7 @@ async fn handle_tool_call(params: &Value) -> Result<Value, String> {
         return Ok(result.unwrap_or_else(|message| tool_text_result(message, true)));
     }
 
-    let result = match name {
-        "list_lists" => list_lists(&api).await,
-        "create_list" => create_list(&api, &args).await,
-        "update_list" => update_list(&api, &args).await,
-        "list_items" => list_items(&api, &args).await,
-        "create_item" => create_item(&api, &args).await,
-        "update_item" => update_item(&api, &args).await,
-        "toggle_item_done" => toggle_item_done(&api, &args).await,
-        "delete_item" => delete_item(&api, &args).await,
-        "upload_item_attachment" => upload_item_attachment_tool(&api, &args).await,
-        "get_list" => get_list(&api, &args).await,
-        "get_item" => get_item(&api, &args).await,
-        "search" => search(&api, &args).await,
-        "activity" => activity(&api, &args).await,
-        "list_item_comments" => list_item_comments(&api, &args).await,
-        "add_item_comment" => add_item_comment(&api, &args).await,
-        "invite_member" => invite_member(&api, &args).await,
-        "list_item_attachments" => list_item_attachments(&api, &args).await,
-        "inspect_invite" => inspect_invite(&api, &args).await,
-        "accept_invite" => accept_invite(&api, &args).await,
-        _ => Err(tr_args("mcp-unknown-tool", &[("name", name.to_string())])),
-    };
+    let result = dispatch_named_tool(&api, name, &args).await;
 
     span.set_status(result.is_ok());
     span.finish();
@@ -448,26 +456,57 @@ async fn create_item(api: &ApiClient, args: &Map<String, Value>) -> Result<Value
 
 async fn update_item(api: &ApiClient, args: &Map<String, Value>) -> Result<Value, String> {
     let id = required_i64(args, "id")?;
+    let body = build_update_item_body(api, id, args).await?;
+    api.put(&format!("/items/{id}"), &Value::Object(body)).await
+}
+
+async fn build_update_item_body(
+    api: &ApiClient,
+    id: i64,
+    args: &Map<String, Value>,
+) -> Result<Map<String, Value>, String> {
     let mut body = Map::new();
-    insert_optional_string(args, &mut body, "text", "text")?;
-    insert_clearable_string(args, &mut body, "notes", "notes")?;
-    insert_clearable_string(args, &mut body, "due_date", "due_date")?;
-    insert_clearable_string(args, &mut body, "due_time", "due_time")?;
-    insert_clearable_string(args, &mut body, "planned_date", "planned_date")?;
-    insert_clearable_string(args, &mut body, "planned_time", "planned_time")?;
-    insert_reminder_fields(args, &mut body)?;
-    insert_clearable_string(args, &mut body, "reminder_time", "reminder_time")?;
+    insert_update_item_scalars(args, &mut body)?;
+    insert_update_item_relations(api, id, args, &mut body).await?;
+    insert_habit_health_fields(args, &mut body, true)?;
+    if body.is_empty() {
+        return Err(tr("mcp-no-changes"));
+    }
+    Ok(body)
+}
+
+fn insert_update_item_scalars(
+    args: &Map<String, Value>,
+    body: &mut Map<String, Value>,
+) -> Result<(), String> {
+    insert_optional_string(args, body, "text", "text")?;
+    insert_clearable_string(args, body, "notes", "notes")?;
+    insert_clearable_string(args, body, "due_date", "due_date")?;
+    insert_clearable_string(args, body, "due_time", "due_time")?;
+    insert_clearable_string(args, body, "planned_date", "planned_date")?;
+    insert_clearable_string(args, body, "planned_time", "planned_time")?;
+    insert_reminder_fields(args, body)?;
+    insert_clearable_string(args, body, "reminder_time", "reminder_time")?;
     if let Some(priority) = optional_clearable_string(args, "priority")? {
         body.insert(
             "priority".to_string(),
             Value::String(crate::cli::parse_priority(&priority)?),
         );
     }
-    insert_clearable_string(args, &mut body, "color", "color")?;
-    insert_clearable_string(args, &mut body, "progress", "progress")?;
+    insert_clearable_string(args, body, "color", "color")?;
+    insert_clearable_string(args, body, "progress", "progress")?;
     if let Some(tags) = optional_string_array(args, "tags")? {
         body.insert("tags".to_string(), Value::Array(tags));
     }
+    Ok(())
+}
+
+async fn insert_update_item_relations(
+    api: &ApiClient,
+    id: i64,
+    args: &Map<String, Value>,
+    body: &mut Map<String, Value>,
+) -> Result<(), String> {
     if let Some(references) = user_refs(args, "assigned_to")? {
         let ids =
             crate::cli::resolve_user_refs(api, crate::cli::Scope::Item(id), &references).await?;
@@ -487,11 +526,7 @@ async fn update_item(api: &ApiClient, args: &Map<String, Value>) -> Result<Value
             }
         }
     }
-    insert_habit_health_fields(args, &mut body, true)?;
-    if body.is_empty() {
-        return Err(tr("mcp-no-changes"));
-    }
-    api.put(&format!("/items/{id}"), &Value::Object(body)).await
+    Ok(())
 }
 
 async fn toggle_item_done(api: &ApiClient, args: &Map<String, Value>) -> Result<Value, String> {
@@ -2588,12 +2623,12 @@ mod tests {
         let toggled = toggle_item_done(&api, &toggle_args)
             .await
             .expect("toggle should succeed");
-        assert_eq!(toggled["is_done"], true);
+        assert_eq!(toggled["is_done"].as_bool(), Some(true));
 
         let deleted = delete_item(&api, &toggle_args)
             .await
             .expect("delete should succeed");
-        assert_eq!(deleted["ok"], true);
+        assert_eq!(deleted["ok"].as_bool(), Some(true));
 
         let requests = requests.await.expect("server should finish");
         let first_lines = requests
@@ -3013,7 +3048,7 @@ mod tests {
                 },
             )
             .await;
-            assert_eq!(result["isError"], true);
+            assert_eq!(result["isError"].as_bool(), Some(true));
             let text = result["content"][0]["text"].as_str().unwrap_or_default();
             assert!(
                 text.contains(&status.to_string())
@@ -3566,14 +3601,14 @@ mod tests {
             run_tool(
                 vec![json!({"id": 9, "is_done": true}).to_string()],
                 json!({"name": "toggle_item_done", "arguments": {"id": 9}}),
-                |result| assert_eq!(result["structuredContent"]["data"]["is_done"], true),
+                |result| assert_eq!(result["structuredContent"]["data"]["is_done"].as_bool(), Some(true)),
             )
             .await;
 
             run_tool(
                 vec![json!({"ok": true}).to_string()],
                 json!({"name": "delete_item", "arguments": {"id": 9}}),
-                |result| assert_eq!(result["structuredContent"]["data"]["ok"], true),
+                |result| assert_eq!(result["structuredContent"]["data"]["ok"].as_bool(), Some(true)),
             )
             .await;
 
@@ -3623,7 +3658,7 @@ mod tests {
                     }))
                     .await
                     .expect("accept_invite tool should succeed");
-                    assert_eq!(accepted["structuredContent"]["data"]["ok"], true);
+                    assert_eq!(accepted["structuredContent"]["data"]["ok"].as_bool(), Some(true));
                 },
             )
             .await;
