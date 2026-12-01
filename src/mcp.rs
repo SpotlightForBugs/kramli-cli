@@ -174,7 +174,8 @@ async fn handle_tool_call(params: &Value) -> Result<Value, String> {
     span.set_status(result.is_ok());
     span.finish();
     Ok(match result {
-        Ok(value) => {
+        Ok(mut value) => {
+            restore_note_line_breaks(&mut value);
             let previews = if name == "inspect_invite" {
                 serde_json::from_value::<LinkPreview>(value.clone())
                     .map(|preview| vec![preview])
@@ -195,6 +196,28 @@ async fn handle_tool_call(params: &Value) -> Result<Value, String> {
         }
         Err(message) => tool_error_result(message),
     })
+}
+
+fn restore_note_line_breaks(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            if let Some(Value::String(notes)) = map.get_mut("notes") {
+                *notes = notes
+                    .replace("<br />", "\n")
+                    .replace("<br/>", "\n")
+                    .replace("<br>", "\n");
+            }
+            for child in map.values_mut() {
+                restore_note_line_breaks(child);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                restore_note_line_breaks(item);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn tool_resolves_link_previews(name: &str) -> bool {
@@ -292,6 +315,9 @@ async fn update_list(api: &ApiClient, args: &Map<String, Value>) -> Result<Value
         }
     }
 
+    if let Some(enabled) = optional_bool(args, "upvotes_enabled")? {
+        body.insert("upvotes_enabled".to_string(), Value::Bool(enabled));
+    }
     let note_content = optional_preserved_string(args, "note_content")?;
     if body.is_empty() && note_content.is_none() {
         return Err(tr("mcp-no-changes"));
@@ -533,10 +559,11 @@ async fn toggle_item_done(api: &ApiClient, args: &Map<String, Value>) -> Result<
 
 async fn reorder_item(api: &ApiClient, args: &Map<String, Value>) -> Result<Value, String> {
     let id = required_i64(args, "id")?;
-    let target = crate::cli::reorder_target(
+    let target = crate::cli::reorder_target_or(
         optional_i64(args, "before_id")?,
         optional_i64(args, "after_id")?,
         optional_i64(args, "index")?,
+        "mcp-reorder-target-exactly-one",
     )?;
     crate::cli::reorder_item(api, id, target).await
 }
@@ -680,12 +707,27 @@ async fn get_list(api: &ApiClient, args: &Map<String, Value>) -> Result<Value, S
 
 async fn get_item(api: &ApiClient, args: &Map<String, Value>) -> Result<Value, String> {
     let id = required_i64(args, "id")?;
-    // Server GET /items/<id> now returns the item with embedded "comments" array.
-    api.get(&format!("/items/{id}")).await
+    let mut item: Value = api.get(&format!("/items/{id}")).await?;
+    let comments: Value = api.get(&format!("/items/{id}/comments")).await?;
+    if let Some(object) = item.as_object_mut() {
+        let list = match comments {
+            Value::Array(items) => Value::Array(items),
+            Value::Object(map) => map
+                .get("comments")
+                .cloned()
+                .unwrap_or_else(|| Value::Array(Vec::new())),
+            _ => Value::Array(Vec::new()),
+        };
+        object.insert("comments".to_string(), list);
+    }
+    Ok(item)
 }
 
 async fn search(api: &ApiClient, args: &Map<String, Value>) -> Result<Value, String> {
     let query = required_string(args, "query")?;
+    if let Some(error) = crate::cli::search_query_error(&query) {
+        return Err(error);
+    }
     api.get_query("/search", &[("q", &query)]).await
 }
 
@@ -1326,7 +1368,8 @@ fn tools() -> Vec<Value> {
                     "icon": {"type": "string", "description": tr("mcp-clearable-icon-description")},
                     "color": {"type": "string", "description": tr("mcp-clearable-color-description")},
                     "folder_id": {"type": ["integer", "null"], "description": tr("mcp-clearable-folder-description")},
-                    "note_content": {"type": "string", "description": tr("mcp-note-content-update-description")}
+                    "note_content": {"type": "string", "description": tr("mcp-note-content-update-description")},
+                    "upvotes_enabled": {"type": "boolean", "description": "Turn list upvotes on or off."}
                 },
                 "required": ["id"],
                 "additionalProperties": false
@@ -1494,7 +1537,11 @@ fn tools() -> Vec<Value> {
                     "id": {"type": "integer"},
                     "path": {"type": "string"},
                     "sensitive": {"type": "boolean"},
-                    "context": {"type": "string"},
+                    "context": {
+                        "type": "string",
+                        "enum": ["item", "notes"],
+                        "description": "Where the file belongs: item or notes."
+                    },
                     "alt_text": {"type": "string"}
                 },
                 "required": ["id", "path"],
@@ -3434,7 +3481,8 @@ mod tests {
     #[kramli_test_macros::tokio_test]
     async fn new_read_tools_use_expected_get_contracts() {
         let (api, requests) = api_with_responses(vec![
-            json!({"id": 5, "text": "Item", "comments": []}).to_string(),
+            json!({"id": 5, "text": "Item"}).to_string(),
+            json!([{"id": 1, "text": "Note"}]).to_string(),
             json!({"items": [{"id": 5, "text": "Item"}]}).to_string(),
             json!([{"id": 2, "detail": {"text": "Changed"}}]).to_string(),
         ])
@@ -3456,8 +3504,12 @@ mod tests {
             requests[0].lines().next().unwrap(),
             "GET /api/items/5 HTTP/1.1"
         );
-        assert!(requests[1].starts_with("GET /api/search?"));
-        assert!(requests[2].starts_with("GET /api/lists/7/activity?"));
+        assert_eq!(
+            requests[1].lines().next().unwrap(),
+            "GET /api/items/5/comments HTTP/1.1"
+        );
+        assert!(requests[2].starts_with("GET /api/search?"));
+        assert!(requests[3].starts_with("GET /api/lists/7/activity?"));
         assert!(requests.iter().all(|request| request.starts_with("GET ")));
     }
 
@@ -3828,9 +3880,15 @@ mod tests {
             .await;
 
             run_tool(
-                vec![json!({"id": 9, "text": "Item", "comments": []}).to_string()],
+                vec![
+                    json!({"id": 9, "text": "Item", "notes": "one<br>two"}).to_string(),
+                    json!([]).to_string(),
+                ],
                 json!({"name": "get_item", "arguments": {"id": 9}}),
-                |result| assert_eq!(result["structuredContent"]["data"]["id"], 9),
+                |result| {
+                    assert_eq!(result["structuredContent"]["data"]["id"], 9);
+                    assert_eq!(result["structuredContent"]["data"]["notes"], "one\ntwo");
+                },
             )
             .await;
 
