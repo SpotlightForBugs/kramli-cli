@@ -3223,7 +3223,7 @@ mod tests {
 
             assert_eq!(result["isError"].as_bool(), Some(true));
             let structured = &result["structuredContent"];
-            assert_eq!(structured["ok"], false);
+            assert_eq!(structured["ok"].as_bool(), Some(false));
             assert_eq!(structured["error"]["code"], code);
             assert_eq!(structured["error"]["status"], status);
             assert!(result["content"][0]["text"]
