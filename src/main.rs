@@ -28,6 +28,11 @@ use i18n::tr;
 use std::io::IsTerminal;
 use std::process::ExitCode;
 
+const CLICOLOR_FORCE_ENV: &str = "CLICOLOR_FORCE";
+const NO_COLOR_ENV: &str = "NO_COLOR";
+const TERM_ENV: &str = "TERM";
+const KRAMLI_ICON_STYLE_ENV: &str = "KRAMLI_ICON_STYLE";
+
 #[cfg(not(test))]
 fn main() -> ExitCode {
     match Cli::try_parse() {
@@ -81,17 +86,17 @@ fn run_with_cli(cli: Cli) -> ExitCode {
 
 fn configure_color() {
     use std::io::IsTerminal;
-    if std::env::var("CLICOLOR_FORCE")
+    if std::env::var(CLICOLOR_FORCE_ENV)
         .ok()
         .is_some_and(|value| !value.is_empty() && value != "0")
     {
         colored::control::set_override(true);
         return;
     }
-    let no_color = std::env::var("NO_COLOR")
+    let no_color = std::env::var(NO_COLOR_ENV)
         .ok()
         .is_some_and(|value| !value.is_empty());
-    let dumb = std::env::var("TERM").ok().as_deref() == Some("dumb");
+    let dumb = std::env::var(TERM_ENV).ok().as_deref() == Some("dumb");
     if no_color || dumb || !std::io::stderr().is_terminal() {
         colored::control::set_override(false);
     }
@@ -233,7 +238,7 @@ where
         changed = true;
     }
 
-    let icon_style_chosen = std::env::var("KRAMLI_ICON_STYLE")
+    let icon_style_chosen = std::env::var(KRAMLI_ICON_STYLE_ENV)
         .ok()
         .is_some_and(|value| !value.trim().is_empty());
     if cli.interactive && !icon_style_chosen && !cfg.bootstrap_icons_preference_set() {
@@ -589,7 +594,7 @@ mod tests {
                         .to_str()
                         .expect("config path should be valid utf-8"),
                 ),
-                ("KRAMLI_ICON_STYLE", ""),
+                (KRAMLI_ICON_STYLE_ENV, ""),
             ],
             || {
                 let mut cli = cli_for(Some(Commands::Status));
@@ -719,7 +724,7 @@ mod tests {
                         .to_str()
                         .expect("config path should be valid utf-8"),
                 ),
-                ("KRAMLI_ICON_STYLE", ""),
+                (KRAMLI_ICON_STYLE_ENV, ""),
             ],
             || {
                 let mut cli = cli_for(Some(Commands::Status));
