@@ -79,13 +79,53 @@ fn run_with_cli(cli: Cli) -> ExitCode {
     })
 }
 
+fn configure_color() {
+    use std::io::IsTerminal;
+    if std::env::var("CLICOLOR_FORCE")
+        .ok()
+        .is_some_and(|value| !value.is_empty() && value != "0")
+    {
+        colored::control::set_override(true);
+        return;
+    }
+    let no_color = std::env::var("NO_COLOR")
+        .ok()
+        .is_some_and(|value| !value.is_empty());
+    let dumb = std::env::var("TERM").ok().as_deref() == Some("dumb");
+    if no_color || dumb || !std::io::stderr().is_terminal() {
+        colored::control::set_override(false);
+    }
+}
+
+fn error_prefix() -> String {
+    let label = tr("main-error-prefix");
+    if colored::control::SHOULD_COLORIZE.should_colorize() {
+        format!("\x1b[31m{label}\x1b[0m")
+    } else {
+        label
+    }
+}
+
+#[cfg(test)]
+struct RestoreColor;
+
+#[cfg(test)]
+impl Drop for RestoreColor {
+    fn drop(&mut self) {
+        colored::control::unset_override();
+    }
+}
+
 fn run_with_cli_hooks<F, G>(cli: Cli, ensure_prefs: F, build_runtime: G) -> ExitCode
 where
     F: Fn(&Cli) -> Result<(), String>,
     G: Fn() -> Result<tokio::runtime::Runtime, String>,
 {
+    #[cfg(test)]
+    let _restore_color = RestoreColor;
+    configure_color();
     if let Err(error) = ensure_prefs(&cli) {
-        eprintln!("\x1b[31m{}\x1b[0m {error}", tr("main-error-prefix"));
+        eprintln!("{} {error}", error_prefix());
         return ExitCode::FAILURE;
     }
 
@@ -96,7 +136,7 @@ where
     let runtime = match build_runtime() {
         Ok(runtime) => runtime,
         Err(error) => {
-            eprintln!("\x1b[31m{}\x1b[0m {error}", tr("main-error-prefix"));
+            eprintln!("{} {error}", error_prefix());
             return ExitCode::FAILURE;
         }
     };
@@ -112,7 +152,7 @@ where
                 println!("{:#}", error_report::json_error(&e));
             }
         } else {
-            eprintln!("\x1b[31m{}\x1b[0m {e}", tr("main-error-prefix"));
+            eprintln!("{} {e}", error_prefix());
         }
         return ExitCode::FAILURE;
     }
@@ -193,7 +233,10 @@ where
         changed = true;
     }
 
-    if !cfg.bootstrap_icons_preference_set() {
+    let icon_style_chosen = std::env::var("KRAMLI_ICON_STYLE")
+        .ok()
+        .is_some_and(|value| !value.trim().is_empty());
+    if cli.interactive && !icon_style_chosen && !cfg.bootstrap_icons_preference_set() {
         println!();
         println!("{}", tr("main-consent-bootstrap-body"));
         let enabled = ask_confirm(&tr("main-consent-bootstrap-prompt"), true)?;
@@ -490,14 +533,13 @@ mod tests {
                 })
                 .expect("prompt helper should succeed");
 
-                assert_eq!(prompts.len(), 2);
+                assert_eq!(prompts.len(), 1);
                 assert!(prompts.iter().all(|(_, default)| *default));
 
                 let saved = Config::load();
                 assert!(saved.telemetry_preference_set());
-                assert!(saved.bootstrap_icons_preference_set());
+                assert!(!saved.bootstrap_icons_preference_set());
                 assert!(!saved.telemetry_enabled());
-                assert!(!saved.bootstrap_icons_enabled());
 
                 let _ = std::fs::remove_file(Config::path());
 
@@ -547,9 +589,11 @@ mod tests {
                         .to_str()
                         .expect("config path should be valid utf-8"),
                 ),
+                ("KRAMLI_ICON_STYLE", ""),
             ],
             || {
-                let cli = cli_for(Some(Commands::Status));
+                let mut cli = cli_for(Some(Commands::Status));
+                cli.interactive = true;
                 let mut prompts = Vec::new();
                 ensure_first_run_preferences_with(&cli, true, true, |prompt, default| {
                     prompts.push((prompt.to_string(), default));
@@ -668,14 +712,18 @@ mod tests {
         std::fs::set_permissions(&config_path, permissions).expect("mark config readonly");
 
         crate::test_env::with_env_vars(
-            &[(
-                crate::config::KRAMLI_CONFIG_PATH_ENV,
-                config_path
-                    .to_str()
-                    .expect("config path should be valid utf-8"),
-            )],
+            &[
+                (
+                    crate::config::KRAMLI_CONFIG_PATH_ENV,
+                    config_path
+                        .to_str()
+                        .expect("config path should be valid utf-8"),
+                ),
+                ("KRAMLI_ICON_STYLE", ""),
+            ],
             || {
-                let cli = cli_for(Some(Commands::Status));
+                let mut cli = cli_for(Some(Commands::Status));
+                cli.interactive = true;
                 assert!(
                     ensure_first_run_preferences_with(&cli, true, true, |_, _| Ok(true)).is_err()
                 );

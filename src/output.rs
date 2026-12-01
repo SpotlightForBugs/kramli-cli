@@ -99,6 +99,7 @@ fn map_bootstrap_icon_emoji(icon: &str, fallback: &str) -> String {
         "book-fill" => "📚".to_string(),
         "check-circle-fill" => "✅".to_string(),
         "fire" => "🔥".to_string(),
+        "bug" => "🐛".to_string(),
         "cup-hot" => "☕".to_string(),
         "folder2" | "folder2-open" => "📁".to_string(),
         _ => fallback.to_string(),
@@ -393,10 +394,22 @@ fn activity_action_label(raw: &str) -> String {
         "item_updated" => tr("activity-item-updated"),
         "item_deleted" => tr("activity-item-deleted"),
         "item_done_toggled" => tr("activity-item-toggled"),
-        "item_commented" => tr("activity-item-commented"),
+        "item_done" => tr("activity-item-done"),
+        "item_undone" => tr("activity-item-undone"),
+        "item_commented" | "comment_added" => tr("activity-item-commented"),
+        "comment_deleted" => tr("activity-comment-deleted"),
+        "items_reordered" => tr("activity-items-reordered"),
+        "challenge_completed" => tr("activity-challenge-completed"),
+        "challenge_reopened" => tr("activity-challenge-reopened"),
+        "items_cleared" => tr("activity-items-cleared"),
         "list_updated" => tr("activity-list-updated"),
+        "list_settings_changed" => tr("activity-list-settings-changed"),
+        "note_edited" => tr("activity-note-edited"),
         "member_invited" => tr("activity-member-invited"),
         "member_removed" => tr("activity-member-removed"),
+        "member_joined" => tr("activity-member-joined"),
+        "member_left" => tr("activity-member-left"),
+        "role_changed" => tr("activity-role-changed"),
         _ => raw.to_string(),
     }
 }
@@ -778,7 +791,20 @@ fn print_item_tags(item: &ListItem) {
     println!("  {}  {}", tr("label-tags").dimmed(), tags.join("  "));
 }
 
-fn print_item_assignees(item: &ListItem) {
+fn assignee_name(member: &Member) -> Option<String> {
+    [
+        member.display_name.as_ref(),
+        member.nickname.as_ref(),
+        member.email.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|value| value.trim())
+    .find(|value| !value.is_empty())
+    .map(str::to_string)
+}
+
+fn print_item_assignees(item: &ListItem, members: &[Member]) {
     let Some(assigned) = item
         .assigned_to
         .as_ref()
@@ -786,8 +812,17 @@ fn print_item_assignees(item: &ListItem) {
     else {
         return;
     };
-    let ids: Vec<String> = assigned.iter().map(|id| id.to_string()).collect();
-    println!("  {}  {}", tr("label-assigned").dimmed(), ids.join(", "));
+    let labels: Vec<String> = assigned
+        .iter()
+        .map(|id| {
+            members
+                .iter()
+                .find(|member| member.user_id == Some(*id))
+                .and_then(assignee_name)
+                .unwrap_or_else(|| id.to_string())
+        })
+        .collect();
+    println!("  {}  {}", tr("label-assigned").dimmed(), labels.join(", "));
 }
 
 fn print_item_notes(item: &ListItem) {
@@ -901,7 +936,7 @@ fn print_item_timestamps(item: &ListItem) {
 }
 
 /// Print detailed information for a single item and its comments.
-pub(crate) fn print_item_detail(item: &ListItem, comments: &[ItemComment]) {
+pub(crate) fn print_item_detail(item: &ListItem, comments: &[ItemComment], members: &[Member]) {
     let ItemStatusParts { check, priority } = item_status_parts(item);
     println!(
         "{check} {}{priority}  {}",
@@ -914,7 +949,7 @@ pub(crate) fn print_item_detail(item: &ListItem, comments: &[ItemComment]) {
     print_item_habit_and_health(item);
     print_item_color(item);
     print_item_tags(item);
-    print_item_assignees(item);
+    print_item_assignees(item, members);
     print_item_notes(item);
     print_item_tldr(item);
     print_item_image(item);
@@ -1250,15 +1285,15 @@ mod tests {
     use std::io::IsTerminal;
 
     use super::{
-        activity_action_label, activity_detail_text, bootstrap_icon_asset_name, char_display_width,
-        color_dot, colorize_bold_text, colorize_text, date_with_time, display_icon, fallback_icon,
-        folder_icon_cell, folder_path_parts, human_size, item_status_parts,
-        list_display_name_with_folder, list_folder_parts, list_icon_cell, map_bootstrap_icon_emoji,
-        map_bootstrap_icon_label, member_type_label, parse_hex_color, print_activity,
-        print_folders, print_item_detail, print_items, print_items_for_list, print_link_previews,
-        print_list_detail, print_lists, print_members, print_search, print_wrapped_item_line,
-        reminder_offsets_label, role_label, schedule_lines, strip_html, view_mode_label,
-        visible_width_ansi, wrap_ansi_with_prefix, IconStyle, ItemComments,
+        activity_action_label, activity_detail_text, assignee_name, bootstrap_icon_asset_name,
+        char_display_width, color_dot, colorize_bold_text, colorize_text, date_with_time,
+        display_icon, fallback_icon, folder_icon_cell, folder_path_parts, human_size,
+        item_status_parts, list_display_name_with_folder, list_folder_parts, list_icon_cell,
+        map_bootstrap_icon_emoji, map_bootstrap_icon_label, member_type_label, parse_hex_color,
+        print_activity, print_folders, print_item_detail, print_items, print_items_for_list,
+        print_link_previews, print_list_detail, print_lists, print_members, print_search,
+        print_wrapped_item_line, reminder_offsets_label, role_label, schedule_lines, strip_html,
+        view_mode_label, visible_width_ansi, wrap_ansi_with_prefix, IconStyle, ItemComments,
     };
     use crate::models::{
         ActivityEntry, Attachment, Folder, ItemComment, ListItem, ListState, Member, SearchItemHit,
@@ -1554,6 +1589,7 @@ mod tests {
             ("book-fill", "📚"),
             ("check-circle-fill", "✅"),
             ("fire", "🔥"),
+            ("bug", "🐛"),
             ("cup-hot", "☕"),
             ("folder2", "📁"),
         ] {
@@ -1912,7 +1948,7 @@ mod tests {
         let status = item_status_parts(&item);
         assert!(status.check.contains('✓'));
         assert!(status.priority.contains("!!!"));
-        print_item_detail(&item, &comments);
+        print_item_detail(&item, &comments, &[]);
 
         let empty = ItemComments { comments: &[] };
         empty.print();
@@ -1933,10 +1969,30 @@ mod tests {
         item.priority = None;
         assert_eq!(item_status_parts(&item).priority, "");
 
-        print_item_detail(&item, &[]);
+        print_item_detail(&item, &[], &[]);
 
         item.notes = Some("<p>  </p>".to_string());
-        print_item_detail(&item, &[]);
+        print_item_detail(&item, &[], &[]);
+    }
+
+    #[kramli_test_macros::test]
+    fn assignee_name_prefers_display_name_then_nickname_then_email() {
+        let named = Member {
+            user_id: Some(10),
+            display_name: Some("Ada".to_string()),
+            email: Some("ada@example.test".to_string()),
+            role: None,
+            member_type: None,
+            kramli_id: None,
+            nickname: Some("A".to_string()),
+        };
+        assert_eq!(assignee_name(&named).as_deref(), Some("Ada"));
+
+        let mut nick = named;
+        nick.display_name = Some("  ".to_string());
+        assert_eq!(assignee_name(&nick).as_deref(), Some("A"));
+        nick.nickname = None;
+        assert_eq!(assignee_name(&nick).as_deref(), Some("ada@example.test"));
     }
 
     #[kramli_test_macros::test]

@@ -259,6 +259,9 @@ pub(crate) enum ListCmd {
         /// or as JSON array (e.g. '[{"name":"Review","color":"#7c3aed"}]').
         #[arg(long)]
         states: Option<String>,
+        /// Turn list upvotes on or off (`true` or `false`)
+        #[arg(long, value_parser = clap::builder::BoolishValueParser::new())]
+        upvotes: Option<bool>,
     },
     /// Delete a list
     #[command(alias = "rm")]
@@ -285,6 +288,29 @@ fn decode_list_slug(slug: &str) -> Option<i64> {
         n = n.checked_mul(62)?.checked_add(idx)?;
     }
     Some(n ^ LIST_ID_XOR_KEY)
+}
+
+fn numeric_list_id_from_reference(reference: &str) -> Option<i64> {
+    let without_fragment = reference.split('#').next().unwrap_or(reference);
+    let path = without_fragment
+        .split('?')
+        .next()
+        .unwrap_or(without_fragment)
+        .trim();
+    let marker = "/lists/";
+    let after = path.find(marker).map(|pos| &path[pos + marker.len()..])?;
+    if after.starts_with("l/") || after.starts_with("s/") || after.starts_with("join/") {
+        return None;
+    }
+    let digits: String = after.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    let rest = &after[digits.len()..];
+    if !rest.is_empty() && rest != "/" {
+        return None;
+    }
+    digits.parse::<i64>().ok().filter(|id| *id > 0)
 }
 
 fn extract_slug_from_reference(reference: &str) -> Option<String> {
@@ -320,6 +346,10 @@ fn resolve_list_reference(reference: &str) -> Result<i64, String> {
     }
 
     if let Ok(id) = raw.parse::<i64>() {
+        return Ok(id);
+    }
+
+    if let Some(id) = numeric_list_id_from_reference(raw) {
         return Ok(id);
     }
 
@@ -371,6 +401,12 @@ mod tests {
             resolve_list_reference(&format!("https://kramli.de/lists/l/{slug}#item-123")),
             Ok(46)
         );
+        assert_eq!(
+            resolve_list_reference("https://kramli.de/lists/1078"),
+            Ok(1078)
+        );
+        assert_eq!(resolve_list_reference("/lists/1078"), Ok(1078));
+        assert!(resolve_list_reference("https://kramli.de/lists/join/abc").is_err());
     }
 
     #[kramli_test_macros::test]
@@ -1282,7 +1318,7 @@ mod tests {
 
     #[kramli_test_macros::test]
     fn list_update_cannot_convert_note_and_task_types() {
-        let body = update_list_body(Some("Renamed".to_string()), None, None, None, None)
+        let body = update_list_body(Some("Renamed".to_string()), None, None, None, None, None)
             .expect("metadata-only update should build");
         assert!(!body.contains_key("list_type"));
 
@@ -1319,6 +1355,7 @@ mod tests {
             Some("#ffffff".to_string()),
             Some("# Notiz".to_string()),
             Some("Open:#336699,Done".to_string()),
+            Some(true),
         )
         .expect("list body should build");
         assert_eq!(
@@ -1336,7 +1373,8 @@ mod tests {
             Some(&Value::String("# Notiz".to_string()))
         );
         assert!(body.get("states").is_some_and(Value::is_array));
-        assert!(update_list_body(None, None, None, None, None).is_err());
+        assert_eq!(body.get("upvotes_enabled"), Some(&Value::Bool(true)));
+        assert!(update_list_body(None, None, None, None, None, None).is_err());
 
         assert_eq!(
             normalize_list_type_arg(Some("Notizzettel".to_string())).as_deref(),
@@ -1471,6 +1509,7 @@ mod tests {
                 color: None,
                 note_content: None,
                 states: None,
+                upvotes: None,
             },
         )
         .await
@@ -1602,6 +1641,7 @@ mod tests {
                 color: None,
                 note_content: Some("New".to_string()),
                 states: None,
+                upvotes: None,
             },
         };
 
@@ -1654,6 +1694,7 @@ mod tests {
                 color: None,
                 note_content: Some(String::default()),
                 states: None,
+                upvotes: None,
             },
         };
 
@@ -1908,6 +1949,7 @@ mod tests {
                 color: None,
                 note_content: None,
                 states: None,
+                upvotes: None,
             },
         })
         .await
@@ -3354,6 +3396,7 @@ mod tests {
                         color: None,
                         note_content: None,
                         states: None,
+                        upvotes: None,
                     },
                     true,
                 )
@@ -4311,6 +4354,7 @@ mod tests {
                         color: None,
                         note_content: None,
                         states: None,
+                        upvotes: None,
                     },
                 )
                 .await
@@ -5561,6 +5605,7 @@ mod tests {
             color: None,
             note_content: None,
             states: None,
+            upvotes: None,
         })
         .await
         .expect("list update dry-run should build")
@@ -6163,6 +6208,7 @@ mod tests {
                     color: None,
                     note_content: Some("Updated note".to_string()),
                     states: None,
+                    upvotes: None,
                 })
                 .await
                 .expect("note update dry-run should build")
@@ -6315,6 +6361,7 @@ mod tests {
             color: None,
             note_content: None,
             states: Some("Review".to_string()),
+            upvotes: None,
         })
         .await
         .expect("list update with states should build")
@@ -6448,6 +6495,7 @@ mod tests {
             color: None,
             note_content: None,
             states: None,
+            upvotes: None,
         })
         .await
         .is_err());
@@ -8552,6 +8600,7 @@ async fn dry_run_requests_for_list_cmd(
             color,
             note_content,
             states,
+            upvotes,
         } => {
             let mut body = update_list_body(
                 name.clone(),
@@ -8559,6 +8608,7 @@ async fn dry_run_requests_for_list_cmd(
                 color.clone(),
                 note_content.clone(),
                 states.clone(),
+                *upvotes,
             )?;
             body.remove("note_content");
             if let Some(note_content) = note_content {
@@ -9579,6 +9629,15 @@ async fn find_item_across_lists(
     Ok(None)
 }
 
+pub(crate) fn search_query_error(query: &str) -> Option<String> {
+    let trimmed = query.trim();
+    if trimmed.chars().count() >= 2 || parse_search_item_id(trimmed).is_some() {
+        None
+    } else {
+        Some(tr("cli-search-query-too-short"))
+    }
+}
+
 fn parse_search_item_id(query: &str) -> Option<i64> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
@@ -9886,6 +9945,7 @@ fn update_list_body(
     color: Option<String>,
     note_content: Option<String>,
     states: Option<String>,
+    upvotes: Option<bool>,
 ) -> Result<serde_json::Map<String, Value>, String> {
     let mut body = serde_json::Map::new();
     insert_string(&mut body, "name", name);
@@ -9894,6 +9954,9 @@ fn update_list_body(
     insert_string(&mut body, "note_content", note_content);
     if let Some(states_raw) = states {
         body.insert("states".into(), parse_states_arg(&states_raw)?);
+    }
+    if let Some(enabled) = upvotes {
+        body.insert("upvotes_enabled".into(), Value::Bool(enabled));
     }
     if body.is_empty() {
         return Err(tr("cli-no-changes"));
@@ -10262,18 +10325,29 @@ fn create_payload_shape_error() -> String {
     "create payload must be an object".to_string()
 }
 
+async fn item_assignee_members(api: &ApiClient, item: &ListItem) -> Vec<crate::models::Member> {
+    let has_assignees = item.assigned_to.as_ref().is_some_and(|ids| !ids.is_empty());
+    let Some(list_id) = item.list_id.filter(|_| has_assignees) else {
+        return Vec::new();
+    };
+    api.get(&format!("/lists/{list_id}/members"))
+        .await
+        .unwrap_or_default()
+}
+
 async fn run_items_show(api: &ApiClient, as_json: bool, id: i64) -> Result<(), String> {
     let comments: Vec<crate::models::ItemComment> =
         api.get(&format!("/items/{id}/comments")).await?;
     let (item, _) = find_item_across_lists(api, id)
         .await?
         .ok_or_else(|| tr_args("cli-item-not-found", &[("id", id.to_string())]))?;
+    let members = item_assignee_members(api, &item).await;
     if as_json {
         let mut val = serde_json::to_value(&item).unwrap_or_default();
         val["comments"] = serde_json::to_value(&comments).unwrap_or_default();
         println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
     } else {
-        output::print_item_detail(&item, &comments);
+        output::print_item_detail(&item, &comments, &members);
         let mut texts = vec![item.text.as_str()];
         if let Some(notes) = item.notes.as_deref() {
             texts.push(notes);
@@ -10641,11 +10715,20 @@ pub(crate) fn reorder_target(
     after: Option<i64>,
     index: Option<i64>,
 ) -> Result<ReorderTarget, String> {
+    reorder_target_or(before, after, index, "cli-reorder-target-exactly-one")
+}
+
+pub(crate) fn reorder_target_or(
+    before: Option<i64>,
+    after: Option<i64>,
+    index: Option<i64>,
+    message: &str,
+) -> Result<ReorderTarget, String> {
     match (before, after, index) {
         (Some(id), None, None) => Ok(ReorderTarget::Before(id)),
         (None, Some(id), None) => Ok(ReorderTarget::After(id)),
         (None, None, Some(position)) if position >= 0 => Ok(ReorderTarget::Index(position)),
-        _ => Err(tr("cli-reorder-target-exactly-one")),
+        _ => Err(tr(message)),
     }
 }
 
@@ -11187,6 +11270,9 @@ async fn run_keys(cmd: KeyCmd, as_json: bool) -> Result<(), String> {
 // ─── Search / Activity / Undo / Redo / Profile / Ping / Config ───
 
 async fn run_search(query: &str, as_json: bool) -> Result<(), String> {
+    if let Some(error) = search_query_error(query) {
+        return Err(error);
+    }
     let api = get_api()?;
     let raw: Value = api.get_query("/search", &[("q", query)]).await?;
     let response_for_json = if as_json {
@@ -11499,6 +11585,7 @@ async fn run_batch(file: &str, keep_going: bool, as_json: bool) -> Result<(), St
         })?
     };
 
+    let executable = batch_executable_count(&content);
     let mut executed = 0usize;
     let mut failed = 0usize;
     let mut first_error: Option<String> = None;
@@ -11606,6 +11693,7 @@ async fn run_batch(file: &str, keep_going: bool, as_json: bool) -> Result<(), St
             &[
                 ("success", succeeded.to_string()),
                 ("failed", failed.to_string()),
+                ("skipped", executable.saturating_sub(executed).to_string(),),
             ],
         )
     );
@@ -11646,6 +11734,7 @@ async fn run_batch_json(file: &str, keep_going: bool) -> Result<(), String> {
     };
 
     let exe = batch_child_executable()?;
+    let executable = batch_executable_count(&content);
     let mut results = Vec::new();
     let mut executed = 0usize;
     let mut failed = 0usize;
@@ -11752,6 +11841,7 @@ async fn run_batch_json(file: &str, keep_going: bool) -> Result<(), String> {
             "executed": executed,
             "succeeded": succeeded,
             "failed": failed,
+            "skipped": executable.saturating_sub(executed),
             "results": results,
         }))
         .unwrap_or_default()
@@ -11763,6 +11853,16 @@ async fn run_batch_json(file: &str, keep_going: bool) -> Result<(), String> {
         crate::error_report::mark_reported();
         Err(first_error.unwrap_or_else(|| tr("cli-batch-failed")))
     }
+}
+
+fn batch_executable_count(content: &str) -> usize {
+    content
+        .lines()
+        .filter(|raw| {
+            let line = raw.trim();
+            !line.is_empty() && !line.starts_with('#')
+        })
+        .count()
 }
 
 fn batch_child_executable() -> Result<std::path::PathBuf, String> {

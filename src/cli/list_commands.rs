@@ -67,6 +67,7 @@ pub(super) async fn run_lists(cmd: ListCmd, as_json: bool) -> Result<(), String>
             color,
             note_content,
             states,
+            upvotes,
         } => {
             run_lists_update(
                 &api,
@@ -78,6 +79,7 @@ pub(super) async fn run_lists(cmd: ListCmd, as_json: bool) -> Result<(), String>
                     color,
                     note_content,
                     states,
+                    upvotes,
                 },
             )
             .await?
@@ -162,8 +164,9 @@ pub(super) async fn run_lists_update(
         color,
         note_content,
         states,
+        upvotes,
     } = args;
-    let mut body = update_list_body(name, icon, color, note_content.clone(), states)?;
+    let mut body = update_list_body(name, icon, color, note_content.clone(), states, upvotes)?;
     body.remove("note_content");
     if let Some(note_content) = note_content {
         let current: Value = api.get(&format!("/lists/{id}")).await?;
@@ -261,6 +264,7 @@ pub(super) struct UpdateListArgs {
     pub(super) color: Option<String>,
     pub(super) note_content: Option<String>,
     pub(super) states: Option<String>,
+    pub(super) upvotes: Option<bool>,
 }
 
 #[cfg(test)]
@@ -376,6 +380,7 @@ mod tests {
                         color: None,
                         note_content: None,
                         states: None,
+                        upvotes: None,
                     },
                 )
                 .await
@@ -457,6 +462,7 @@ mod tests {
                 color: None,
                 note_content: Some("New".to_string()),
                 states: None,
+                upvotes: None,
             },
         )
         .await
