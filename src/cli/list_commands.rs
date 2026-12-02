@@ -4,13 +4,14 @@ pub(super) async fn run_lists(cmd: ListCmd, as_json: bool) -> Result<(), String>
     let api = get_api()?;
     match cmd {
         ListCmd::List => {
-            let lists: Vec<ShoppingList> = api.get("/lists").await?;
+            let lists: Vec<ShoppingList> = api.lists_with_folder_names().await?;
             if as_json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&lists).unwrap_or_default()
                 );
             } else {
+                crate::inline_icons::prepare_for_lists(&lists).await;
                 output::print_lists(&lists);
             }
         }
@@ -66,6 +67,7 @@ pub(super) async fn run_lists(cmd: ListCmd, as_json: bool) -> Result<(), String>
             color,
             note_content,
             states,
+            upvotes,
         } => {
             run_lists_update(
                 &api,
@@ -77,6 +79,7 @@ pub(super) async fn run_lists(cmd: ListCmd, as_json: bool) -> Result<(), String>
                     color,
                     note_content,
                     states,
+                    upvotes,
                 },
             )
             .await?
@@ -96,6 +99,7 @@ pub(super) async fn run_lists_show(api: &ApiClient, id: i64, as_json: bool) -> R
             serde_json::to_string_pretty(&payload).unwrap_or_default()
         );
     } else {
+        crate::inline_icons::prepare_for_lists(std::slice::from_ref(&list)).await;
         output::print_list_detail(&list);
         if is_note_list_type(list_type_value(&payload)) {
             output::print_note_content(list_note_content(&payload));
@@ -139,6 +143,7 @@ pub(super) async fn run_lists_create(
             "✓".green(),
             tr_args("cli-list-created", &[("id", list.id.to_string())])
         );
+        crate::inline_icons::prepare_for_lists(std::slice::from_ref(&list)).await;
         output::print_list_detail(&list);
         if is_note_list_type(list_type_value(&payload)) {
             output::print_note_content(list_note_content(&payload));
@@ -159,8 +164,9 @@ pub(super) async fn run_lists_update(
         color,
         note_content,
         states,
+        upvotes,
     } = args;
-    let mut body = update_list_body(name, icon, color, note_content.clone(), states)?;
+    let mut body = update_list_body(name, icon, color, note_content.clone(), states, upvotes)?;
     body.remove("note_content");
     if let Some(note_content) = note_content {
         let current: Value = api.get(&format!("/lists/{id}")).await?;
@@ -175,6 +181,7 @@ pub(super) async fn run_lists_update(
         );
     } else {
         println!("{} {}", "✓".green(), tr("cli-list-updated"));
+        crate::inline_icons::prepare_for_lists(std::slice::from_ref(&list)).await;
         output::print_list_detail(&list);
         if is_note_list_type(list_type_value(&payload)) {
             output::print_note_content(list_note_content(&payload));
@@ -257,6 +264,7 @@ pub(super) struct UpdateListArgs {
     pub(super) color: Option<String>,
     pub(super) note_content: Option<String>,
     pub(super) states: Option<String>,
+    pub(super) upvotes: Option<bool>,
 }
 
 #[cfg(test)]
@@ -372,6 +380,7 @@ mod tests {
                         color: None,
                         note_content: None,
                         states: None,
+                        upvotes: None,
                     },
                 )
                 .await
@@ -453,6 +462,7 @@ mod tests {
                 color: None,
                 note_content: Some("New".to_string()),
                 states: None,
+                upvotes: None,
             },
         )
         .await

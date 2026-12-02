@@ -27,6 +27,10 @@ github-attestations = true
 # Custom signing/notarize steps in release.yml
 allow-dirty = ["ci"]
 
+# dist 0.32.0 defaults aarch64-apple-darwin to macos-14, which GitHub retired on 2026-11-02.
+[dist.github-custom-runners]
+aarch64-apple-darwin = "macos-15"
+
 [dist.dependencies.apt]
 libdbus-1-dev = "*"
 pkg-config = "*"

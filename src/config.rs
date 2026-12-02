@@ -1,5 +1,3 @@
-#[cfg(test)]
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 #[cfg(all(target_os = "macos", not(test)))]
@@ -8,7 +6,6 @@ use std::process::Command;
 use std::sync::Mutex;
 
 use keyring::Entry;
-use reqwest::Url;
 use serde::{Deserialize, Serialize};
 
 use crate::i18n::{tr, tr_args};
@@ -16,8 +13,7 @@ use crate::i18n::{tr, tr_args};
 const DEFAULT_BASE_URL: &str = "https://kramli.de";
 pub(crate) const KRAMLI_CONFIG_PATH_ENV: &str = "KRAMLI_CONFIG_PATH";
 const KEYRING_SERVICE: &str = "kramli-cli";
-/// Legacy flat keyring account (pre per-URL keys). Migrated on first read.
-const KEYRING_API_KEY_LEGACY: &str = "api-key";
+const KEYRING_API_KEY: &str = "api-key";
 const KRAMLI_URL_ENV: &str = "KRAMLI_URL";
 const KRAMLI_API_KEY_ENV: &str = "KRAMLI_API_KEY";
 const DO_NOT_TRACK_ENV: &str = "DO_NOT_TRACK";
@@ -28,45 +24,20 @@ const KRAMLI_TUI_BOOTSTRAP_ICONS_ENV: &str = "KRAMLI_TUI_BOOTSTRAP_ICONS";
 const KRAMLI_LOAD_BOOTSTRAP_ICONS_ENV: &str = "KRAMLI_LOAD_BOOTSTRAP_ICONS";
 
 #[cfg(test)]
-static TEST_KEYCHAIN_API_KEYS: Mutex<Option<Result<BTreeMap<String, String>, String>>> =
-    Mutex::new(None);
+static TEST_KEYCHAIN_API_KEY: Mutex<Option<Result<Option<String>, String>>> = Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_test_keychain_api_key(value: Result<Option<String>, String>) {
+    *TEST_KEYCHAIN_API_KEY
+        .lock()
+        .expect("keychain test lock poisoned") = Some(value);
+}
 
 #[cfg(test)]
 pub(crate) fn reset_test_keychain_api_key() {
-    *TEST_KEYCHAIN_API_KEYS
+    *TEST_KEYCHAIN_API_KEY
         .lock()
         .expect("keychain test lock poisoned") = None;
-}
-
-/// Normalize a base URL so keys for the same host share one keychain slot.
-pub(crate) fn normalize_base_url(raw: &str) -> String {
-    let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
-        return DEFAULT_BASE_URL.to_string();
-    }
-    let Ok(parsed) = Url::parse(trimmed) else {
-        return trimmed.to_ascii_lowercase();
-    };
-    let scheme = parsed.scheme().to_ascii_lowercase();
-    let Some(host_raw) = parsed.host_str() else {
-        return trimmed.to_ascii_lowercase();
-    };
-    // host_str() for IPv6 may omit brackets; keep a single bracketed form.
-    let host = if host_raw.starts_with('[') {
-        host_raw.to_ascii_lowercase()
-    } else if host_raw.contains(':') {
-        format!("[{}]", host_raw.to_ascii_lowercase())
-    } else {
-        host_raw.to_ascii_lowercase()
-    };
-    match parsed.port() {
-        Some(port) => format!("{scheme}://{host}:{port}"),
-        None => format!("{scheme}://{host}"),
-    }
-}
-
-fn keyring_account_for_base_url(base_url: &str) -> String {
-    format!("api-key:{}", normalize_base_url(base_url))
 }
 
 // ── On-disk config: non-sensitive settings only ──
@@ -74,8 +45,6 @@ fn keyring_account_for_base_url(base_url: &str) -> String {
 #[derive(Debug, Serialize, Deserialize, Default)]
 /// Non-sensitive configuration persisted in the user's config file.
 pub(crate) struct ConfigFile {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) base_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) telemetry_enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -91,8 +60,88 @@ pub(crate) struct ConfigFile {
 // ── Public Config handle ──
 
 /// Accessor for local configuration and keychain-backed credentials.
+#[derive(Default)]
 pub(crate) struct Config {
     file: ConfigFile,
+    /// In-memory server URL chosen for this process (for example `kramli login --url`).
+    /// Never persisted: the URL that may receive an API key lives with the key itself.
+    url_override: Option<String>,
+}
+
+/// API key together with the server it is bound to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Credentials {
+    pub(crate) base_url: String,
+    pub(crate) api_key: String,
+}
+
+/// Keychain payload that keeps the API key and its server URL in one entry.
+#[derive(Debug, Serialize, Deserialize)]
+struct StoredCredentials {
+    v: u32,
+    url: String,
+    key: String,
+}
+
+enum StoredEntry {
+    Bound(StoredCredentials),
+    Legacy(String),
+}
+
+const STORED_CREDENTIALS_VERSION: u32 = 1;
+
+/// Canonical form used to compare and store server URLs.
+pub(crate) fn normalize_base_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    match reqwest::Url::parse(trimmed) {
+        Ok(mut url) => {
+            url.set_query(None);
+            url.set_fragment(None);
+            url.as_str().trim_end_matches('/').to_string()
+        }
+        Err(_) => trimmed.trim_end_matches('/').to_ascii_lowercase(),
+    }
+}
+
+fn keychain_error(error: keyring::Error) -> String {
+    tr_args("config-keychain-error", &[("error", error.to_string())])
+}
+
+fn create_dir_error(error: std::io::Error) -> String {
+    tr_args("config-create-dir-error", &[("error", error.to_string())])
+}
+
+fn io_store_key_error(error: std::io::Error) -> String {
+    tr_args("config-store-key-error", &[("error", error.to_string())])
+}
+
+#[cfg(unix)]
+fn permissions_error(error: std::io::Error) -> String {
+    tr_args("config-permissions-error", &[("error", error.to_string())])
+}
+
+fn store_key_error(error: serde_json::Error) -> String {
+    tr_args("config-store-key-error", &[("error", error.to_string())])
+}
+
+#[cfg(unix)]
+fn restrict_to_owner(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| tr_args("config-permissions-error", &[("error", e.to_string())]))
+}
+
+fn parse_stored_entry(raw: &str) -> StoredEntry {
+    let trimmed = raw.trim();
+    let stored = trimmed
+        .starts_with('{')
+        .then(|| serde_json::from_str::<StoredCredentials>(trimmed).ok())
+        .flatten()
+        .filter(|stored| !stored.key.trim().is_empty() && !stored.url.trim().is_empty());
+    match stored {
+        Some(stored) => StoredEntry::Bound(stored),
+        None => StoredEntry::Legacy(trimmed.to_string()),
+    }
 }
 
 impl Config {
@@ -120,7 +169,10 @@ impl Config {
         } else {
             ConfigFile::default()
         };
-        Self { file }
+        Self {
+            file,
+            url_override: None,
+        }
     }
 
     /// Persist non-sensitive configuration to disk with user-only permissions.
@@ -131,8 +183,7 @@ impl Config {
 
     fn save_to_path(&self, path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| tr_args("config-create-dir-error", &[("error", e.to_string())]))?;
+            fs::create_dir_all(parent).map_err(create_dir_error)?;
         }
         let data = serde_json::to_string_pretty(&self.file).map_err(|e| e.to_string())?;
         fs::write(path, &data)
@@ -140,32 +191,51 @@ impl Config {
 
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let perms = std::fs::Permissions::from_mode(0o600);
-            fs::set_permissions(path, perms)
-                .map_err(|e| tr_args("config-permissions-error", &[("error", e.to_string())]))?;
+            restrict_to_owner(path)?;
         }
         Ok(())
     }
 
     // ── Non-sensitive getters / setters ──
 
-    /// Base URL: env `KRAMLI_URL` > config file > default.
-    pub(crate) fn base_url(&self) -> String {
-        if let Ok(url) = std::env::var(KRAMLI_URL_ENV) {
-            if !url.is_empty() {
-                return url;
-            }
+    /// Server URL requested for this process: explicit override, then `KRAMLI_URL`.
+    fn requested_base_url(&self) -> Option<String> {
+        if let Some(url) = self
+            .url_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+        {
+            return Some(normalize_base_url(url));
         }
-        self.file
-            .base_url
-            .clone()
-            .unwrap_or_else(|| DEFAULT_BASE_URL.to_string())
+        std::env::var(KRAMLI_URL_ENV)
+            .ok()
+            .map(|url| url.trim().to_string())
+            .filter(|url| !url.is_empty())
+            .map(|url| normalize_base_url(&url))
     }
 
-    /// Set the configured API base URL.
+    /// Server URL for this run: requested URL, then the URL bound to the stored key, then default.
+    ///
+    /// The config file is deliberately not consulted: it is writable by anything running as the
+    /// user, so it must never decide where the API key is sent.
+    pub(crate) fn base_url(&self) -> String {
+        if let Some(url) = self.requested_base_url() {
+            return url;
+        }
+        if !self.api_key_from_env() {
+            if let Ok(Some(StoredEntry::Bound(stored))) =
+                Self::keychain_api_key().map(|raw| raw.map(|raw| parse_stored_entry(&raw)))
+            {
+                return normalize_base_url(&stored.url);
+            }
+        }
+        normalize_base_url(DEFAULT_BASE_URL)
+    }
+
+    /// Choose the server URL for this process only (not written to the config file).
     pub(crate) fn set_base_url(&mut self, url: Option<String>) {
-        self.file.base_url = url;
+        self.url_override = url;
     }
 
     /// Return whether telemetry is enabled by config or env override.
@@ -235,38 +305,32 @@ impl Config {
         self.file.update_check_url = url;
     }
 
-    // ── Keychain-backed API key, scoped per base URL (env: KRAMLI_API_KEY) ──
+    // ── Keychain-backed API key (env override: KRAMLI_API_KEY) ──
 
-    fn keyring_entry(account: &str) -> Result<Entry, String> {
-        Entry::new(KEYRING_SERVICE, account)
-            .map_err(|e| tr_args("config-keychain-error", &[("error", e.to_string())]))
-    }
-
-    fn keychain_slot(&self) -> String {
-        normalize_base_url(&self.base_url())
+    fn keyring_entry(key: &str) -> Result<Entry, String> {
+        Entry::new(KEYRING_SERVICE, key).map_err(keychain_error)
     }
 
     #[cfg(test)]
-    fn keychain_api_key_for(slot: &str) -> Result<Option<String>, String> {
-        match TEST_KEYCHAIN_API_KEYS
+    fn keychain_api_key() -> Result<Option<String>, String> {
+        match TEST_KEYCHAIN_API_KEY
             .lock()
             .expect("keychain test lock poisoned")
             .clone()
         {
-            Some(Ok(map)) => Ok(map.get(slot).cloned()),
-            Some(Err(error)) => Err(error),
+            Some(result) => result,
             None => Ok(None),
         }
     }
 
     #[cfg(not(test))]
-    fn keychain_api_key_for(slot: &str) -> Result<Option<String>, String> {
-        Self::real_keychain_api_key_for(slot)
+    fn keychain_api_key() -> Result<Option<String>, String> {
+        Self::real_keychain_api_key()
     }
 
     #[cfg(not(test))]
-    fn read_keyring_password(account: &str) -> Result<Option<String>, String> {
-        let entry = Self::keyring_entry(account)?;
+    fn real_keychain_api_key() -> Result<Option<String>, String> {
+        let entry = Self::keyring_entry(KEYRING_API_KEY)?;
         match entry.get_password() {
             Ok(key) => {
                 if key.trim().is_empty() {
@@ -279,7 +343,7 @@ impl Config {
             Err(error) => {
                 #[cfg(target_os = "macos")]
                 {
-                    if let Some(key) = Self::api_key_via_security_cli(account) {
+                    if let Some(key) = Self::api_key_via_security_cli() {
                         return Ok(Some(key));
                     }
                 }
@@ -291,35 +355,15 @@ impl Config {
         }
     }
 
-    #[cfg(not(test))]
-    fn real_keychain_api_key_for(slot: &str) -> Result<Option<String>, String> {
-        let account = keyring_account_for_base_url(slot);
-        if let Some(key) = Self::read_keyring_password(&account)? {
-            return Ok(Some(key));
-        }
-        // One-shot migration: bind the legacy flat key to the *current* base URL
-        // only. Changing base_url later will not reuse that key for another host.
-        let Some(legacy) = Self::read_keyring_password(KEYRING_API_KEY_LEGACY)? else {
-            return Ok(None);
-        };
-        if let Ok(entry) = Self::keyring_entry(&account) {
-            let _ = entry.set_password(&legacy);
-        }
-        if let Ok(entry) = Self::keyring_entry(KEYRING_API_KEY_LEGACY) {
-            let _ = entry.delete_credential();
-        }
-        Ok(Some(legacy))
-    }
-
     #[cfg(all(target_os = "macos", not(test)))]
-    fn api_key_via_security_cli(account: &str) -> Option<String> {
+    fn api_key_via_security_cli() -> Option<String> {
         let output = Command::new("security")
             .args([
                 "find-generic-password",
                 "-s",
                 KEYRING_SERVICE,
                 "-a",
-                account,
+                KEYRING_API_KEY,
                 "-w",
             ])
             .output()
@@ -336,93 +380,223 @@ impl Config {
         }
     }
 
-    /// API key for the active base URL: env `KRAMLI_API_KEY` > OS keychain.
-    pub(crate) fn api_key(&self) -> Option<String> {
-        if let Ok(key) = std::env::var(KRAMLI_API_KEY_ENV) {
-            if !key.is_empty() {
-                return Some(key);
-            }
-        }
-        Self::keychain_api_key_for(&self.keychain_slot()).unwrap_or_default()
-    }
-
-    /// Store an API key in the OS keychain for the active base URL.
-    pub(crate) fn set_api_key(&self, key: &str) -> Result<(), String> {
-        let slot = self.keychain_slot();
-        #[cfg(test)]
+    /// Resolve the API key together with the only server it may be sent to.
+    ///
+    /// - `KRAMLI_API_KEY` is paired with `KRAMLI_URL` (or the default server).
+    /// - A keychain key is bound to the URL it was created for. A different `KRAMLI_URL` or
+    ///   `--url` is refused instead of redirecting the key; the config file has no say.
+    /// - Keys stored by older versions carry no URL. They are bound to the default server on
+    ///   first use and refused for any other server until the user logs in again.
+    fn resolve_credentials(&self) -> Result<Option<Credentials>, String> {
+        let requested = self.requested_base_url();
+        if let Some(key) = std::env::var(KRAMLI_API_KEY_ENV)
+            .ok()
+            .filter(|key| !key.is_empty())
         {
-            let mut guard = TEST_KEYCHAIN_API_KEYS
-                .lock()
-                .expect("keychain test lock poisoned");
-            let map = match guard.as_mut() {
-                Some(Ok(map)) => map,
-                Some(Err(_)) | None => {
-                    *guard = Some(Ok(BTreeMap::new()));
-                    match guard.as_mut() {
-                        Some(Ok(map)) => map,
-                        _ => unreachable!("just inserted Ok map"),
+            return Ok(Some(Credentials {
+                base_url: requested.unwrap_or_else(|| normalize_base_url(DEFAULT_BASE_URL)),
+                api_key: key,
+            }));
+        }
+        let Some(raw) = Self::stored_secret()? else {
+            return Ok(None);
+        };
+        match parse_stored_entry(&raw) {
+            StoredEntry::Bound(stored) => {
+                let bound = normalize_base_url(&stored.url);
+                if let Some(requested) = requested {
+                    if requested != bound {
+                        return Err(tr_args(
+                            "config-key-url-mismatch",
+                            &[("bound", bound), ("requested", requested)],
+                        ));
                     }
                 }
-            };
-            map.insert(slot, key.to_string());
-            return Ok(());
-        }
-        #[cfg(not(test))]
-        {
-            let account = keyring_account_for_base_url(&slot);
-            Self::keyring_entry(&account)?
-                .set_password(key)
-                .map_err(|e| tr_args("config-store-key-error", &[("error", e.to_string())]))?;
-            // Drop the legacy flat slot so it cannot leak across hosts after upgrade.
-            if let Ok(entry) = Self::keyring_entry(KEYRING_API_KEY_LEGACY) {
-                let _ = entry.delete_credential();
+                Ok(Some(Credentials {
+                    base_url: bound,
+                    api_key: stored.key,
+                }))
             }
-            Ok(())
+            StoredEntry::Legacy(key) => {
+                let default_url = normalize_base_url(DEFAULT_BASE_URL);
+                if let Some(requested) = requested {
+                    if requested != default_url {
+                        return Err(tr_args(
+                            "config-key-legacy-relogin",
+                            &[("requested", requested)],
+                        ));
+                    }
+                }
+                let _ = Self::store_entry(&default_url, &key);
+                Ok(Some(Credentials {
+                    base_url: default_url,
+                    api_key: key,
+                }))
+            }
         }
     }
 
-    /// Delete the API key for the active base URL from the OS keychain.
+    /// API key for the resolved server (see `credentials`), if any.
+    pub(crate) fn api_key(&self) -> Option<String> {
+        self.resolve_credentials()
+            .ok()
+            .flatten()
+            .map(|credentials| credentials.api_key)
+    }
+
+    /// Path of the owner-only credentials file used when no OS keychain is available.
+    pub(crate) fn credentials_file_path() -> PathBuf {
+        #[cfg(test)]
+        if std::env::var(KRAMLI_CONFIG_PATH_ENV).is_err() {
+            return std::env::temp_dir()
+                .join("kramli-unconfigured-test-credentials")
+                .join("credentials.json");
+        }
+        Self::path().with_file_name("credentials.json")
+    }
+
+    fn read_credentials_file() -> Option<String> {
+        let raw = fs::read_to_string(Self::credentials_file_path()).ok()?;
+        let trimmed = raw.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    }
+
+    fn write_credentials_file(payload: &str) -> Result<(), String> {
+        let path = Self::credentials_file_path();
+        path.parent()
+            .map_or(Ok(()), fs::create_dir_all)
+            .map_err(create_dir_error)?;
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let _ = fs::remove_file(&path);
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+                .map_err(io_store_key_error)?;
+            file.write_all(payload.as_bytes())
+                .map_err(io_store_key_error)?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+                .map_err(permissions_error)?;
+        }
+        #[cfg(not(unix))]
+        {
+            fs::write(&path, payload).map_err(io_store_key_error)?;
+        }
+        Ok(())
+    }
+
+    fn remove_credentials_file() {
+        let _ = fs::remove_file(Self::credentials_file_path());
+    }
+
+    /// Stored credential payload: the OS keychain first, then the credentials file used on
+    /// headless machines. A keychain error is only reported when the file has nothing either.
+    fn stored_secret() -> Result<Option<String>, String> {
+        match Self::keychain_api_key() {
+            Ok(Some(raw)) => Ok(Some(raw)),
+            Ok(None) => Ok(Self::read_credentials_file()),
+            Err(error) => Self::read_credentials_file().map_or(Err(error), |raw| Ok(Some(raw))),
+        }
+    }
+
+    #[cfg(test)]
+    fn keychain_store(payload: &str) -> Result<(), String> {
+        let mut slot = TEST_KEYCHAIN_API_KEY
+            .lock()
+            .expect("keychain test lock poisoned");
+        if let Some(Err(error)) = slot.as_ref() {
+            return Err(error.clone());
+        }
+        *slot = Some(Ok(Some(payload.to_string())));
+        Ok(())
+    }
+
+    #[cfg(not(test))]
+    fn keychain_store(payload: &str) -> Result<(), String> {
+        Self::keyring_entry(KEYRING_API_KEY)?
+            .set_password(payload)
+            .map_err(|e| tr_args("config-store-key-error", &[("error", e.to_string())]))
+    }
+
+    fn store_entry(base_url: &str, key: &str) -> Result<(), String> {
+        let payload = serde_json::to_string(&StoredCredentials {
+            v: STORED_CREDENTIALS_VERSION,
+            url: normalize_base_url(base_url),
+            key: key.to_string(),
+        })
+        .map_err(store_key_error)?;
+        match Self::keychain_store(&payload) {
+            Ok(()) => {
+                Self::remove_credentials_file();
+                Ok(())
+            }
+            Err(keychain_error) => {
+                Self::write_credentials_file(&payload).map_err(|_| keychain_error)?;
+                eprintln!(
+                    "{}",
+                    tr_args(
+                        "config-key-stored-in-file",
+                        &[("path", Self::credentials_file_path().display().to_string())]
+                    )
+                );
+                Ok(())
+            }
+        }
+    }
+
+    /// Store an API key in the OS keychain (or the owner-only credentials file when the keychain
+    /// is unavailable), bound to the server it was created for.
+    pub(crate) fn set_api_key(&self, key: &str) -> Result<(), String> {
+        Self::store_entry(&self.base_url(), key)
+    }
+
+    /// Delete the stored API key from the OS keychain and the credentials file.
     pub(crate) fn delete_api_key(&self) -> Result<(), String> {
-        let slot = self.keychain_slot();
+        Self::remove_credentials_file();
         #[cfg(test)]
         {
-            let mut guard = TEST_KEYCHAIN_API_KEYS
+            let mut slot = TEST_KEYCHAIN_API_KEY
                 .lock()
                 .expect("keychain test lock poisoned");
-            if let Some(Ok(map)) = guard.as_mut() {
-                map.remove(&slot);
+            if !matches!(slot.as_ref(), Some(Err(_))) {
+                *slot = Some(Ok(None));
             }
-            return Ok(());
+            Ok(())
         }
         #[cfg(not(test))]
         {
-            let account = keyring_account_for_base_url(&slot);
-            if let Ok(entry) = Self::keyring_entry(&account) {
-                let _ = entry.delete_credential();
-            }
-            if let Ok(entry) = Self::keyring_entry(KEYRING_API_KEY_LEGACY) {
+            if let Ok(entry) = Self::keyring_entry(KEYRING_API_KEY) {
                 let _ = entry.delete_credential();
             }
             Ok(())
         }
     }
 
-    /// Return an API key for the active base URL or an actionable login error.
-    pub(crate) fn require_api_key(&self) -> Result<String, String> {
-        if let Ok(key) = std::env::var(KRAMLI_API_KEY_ENV) {
-            if !key.is_empty() {
-                return Ok(key);
-            }
-        }
-        match Self::keychain_api_key_for(&self.keychain_slot())? {
-            Some(key) => Ok(key),
-            None => Err(tr("config-not-logged-in")),
-        }
+    /// Return the API key with its server URL, or an actionable login error.
+    pub(crate) fn credentials(&self) -> Result<Credentials, String> {
+        self.resolve_credentials()?
+            .ok_or_else(|| tr("config-not-logged-in"))
     }
 
-    /// Return whether an API key is available from env or keychain for this URL.
+    /// Return why stored credentials cannot be used (for example a server URL mismatch).
+    pub(crate) fn credential_problem(&self) -> Option<String> {
+        self.resolve_credentials().err()
+    }
+
+    /// Return whether an API key is available for the resolved server.
     pub(crate) fn has_api_key(&self) -> bool {
         self.api_key().is_some()
+    }
+
+    /// True when the stored key comes from the credentials file rather than the keychain.
+    pub(crate) fn api_key_from_file(&self) -> bool {
+        !self.api_key_from_env()
+            && Self::keychain_api_key().ok().flatten().is_none()
+            && Self::read_credentials_file().is_some()
     }
 
     /// True when the API key was provided via env var (not keychain).
@@ -493,6 +667,7 @@ mod tests {
             .join("kramli-clean-config-test")
             .join(format!("{}-config.json", std::process::id()));
         let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path.with_file_name("credentials.json"));
         let result = with_env_vars(
             &[
                 (KRAMLI_URL_ENV, ""),
@@ -512,6 +687,7 @@ mod tests {
             ],
             f,
         );
+        let _ = fs::remove_file(path.with_file_name("credentials.json"));
         let _ = fs::remove_file(path);
         result
     }
@@ -556,9 +732,9 @@ mod tests {
             || {
                 assert_eq!(Config::path(), path);
                 let mut cfg = Config::load();
-                cfg.set_base_url(Some("https://isolated.example".to_string()));
+                cfg.set_telemetry_enabled(true);
                 cfg.save().expect("isolated config should save");
-                assert_eq!(Config::load().base_url(), "https://isolated.example");
+                assert_eq!(Config::load().file.telemetry_enabled, Some(true));
             },
         );
         let _ = fs::remove_file(path);
@@ -574,27 +750,22 @@ mod tests {
                 bootstrap_icons_enabled,
                 ..ConfigFile::default()
             },
+            ..Config::default()
         }
     }
 
     fn with_test_keychain<T>(value: Result<Option<String>, String>, f: impl FnOnce() -> T) -> T {
         let _guard = TEST_KEYCHAIN_LOCK.lock().expect("test lock poisoned");
         {
-            let mut keychain = TEST_KEYCHAIN_API_KEYS
+            let mut keychain = TEST_KEYCHAIN_API_KEY
                 .lock()
                 .expect("keychain test lock poisoned");
-            *keychain = Some(value.map(|opt| {
-                let mut map = BTreeMap::new();
-                if let Some(key) = opt {
-                    map.insert(normalize_base_url(DEFAULT_BASE_URL), key);
-                }
-                map
-            }));
+            *keychain = Some(value);
         }
 
         let result = f();
 
-        let mut keychain = TEST_KEYCHAIN_API_KEYS
+        let mut keychain = TEST_KEYCHAIN_API_KEY
             .lock()
             .expect("keychain test lock poisoned");
         *keychain = None;
@@ -687,7 +858,7 @@ mod tests {
             .expect("write config fixture");
 
             let cfg = Config::load_from_path(&path);
-            assert_eq!(cfg.base_url(), "https://file.example");
+            assert_eq!(cfg.base_url(), DEFAULT_BASE_URL);
             assert!(cfg.telemetry_enabled());
             assert!(cfg.bootstrap_icons_enabled());
             assert_eq!(cfg.update_check_last(), Some(123));
@@ -705,12 +876,11 @@ mod tests {
             let cfg = Config::load_from_path(&path);
             assert_eq!(cfg.base_url(), DEFAULT_BASE_URL);
 
-            let mut cfg = config_file(Some(true), Some(false));
-            cfg.set_base_url(Some("https://saved.example".to_string()));
+            let cfg = config_file(Some(true), Some(false));
             cfg.save_to_path(&path).expect("save config fixture");
 
             let saved = Config::load_from_path(&path);
-            assert_eq!(saved.base_url(), "https://saved.example");
+            assert_eq!(saved.base_url(), DEFAULT_BASE_URL);
             assert!(saved.telemetry_enabled());
             assert!(!saved.bootstrap_icons_enabled());
 
@@ -746,14 +916,13 @@ mod tests {
                 (TEST_BOOL_ENV, ""),
             ],
             || {
-                let mut cfg = config_file(Some(true), Some(true));
-                cfg.set_base_url(Some("https://home.example".to_string()));
+                let cfg = config_file(Some(true), Some(true));
                 cfg.save().expect("save config via default path");
 
                 let path = Config::path();
                 assert!(path.exists());
                 let saved = Config::load_from_path(&path);
-                assert_eq!(saved.base_url(), "https://home.example");
+                assert!(saved.telemetry_enabled());
             },
         );
 
@@ -772,11 +941,10 @@ mod tests {
             let parent =
                 std::env::temp_dir().join(format!("kramli-config-nested-{}", std::process::id()));
             let path = parent.join("nested").join("config.json");
-            let mut cfg = config_file(Some(true), Some(false));
-            cfg.set_base_url(Some("https://nested.example".to_string()));
+            let cfg = config_file(Some(true), Some(false));
             cfg.save_to_path(&path).expect("nested save should succeed");
             let saved = Config::load_from_path(&path);
-            assert_eq!(saved.base_url(), "https://nested.example");
+            assert!(saved.telemetry_enabled());
             let _ = fs::remove_dir_all(parent);
         });
     }
@@ -800,8 +968,7 @@ mod tests {
     #[kramli_test_macros::test]
     fn keyring_entry_can_be_constructed() {
         with_clean_config_env(|| {
-            assert!(Config::keyring_entry(KEYRING_API_KEY_LEGACY).is_ok());
-            assert!(Config::keyring_entry(&keyring_account_for_base_url(DEFAULT_BASE_URL)).is_ok());
+            assert!(Config::keyring_entry(KEYRING_API_KEY).is_ok());
         });
     }
 
@@ -809,75 +976,430 @@ mod tests {
     fn keychain_fallback_branches_are_testable_without_system_keychain() {
         with_clean_config_env(|| {
             let _guard = TEST_KEYCHAIN_LOCK.lock().expect("test lock poisoned");
-            *TEST_KEYCHAIN_API_KEYS
+            *TEST_KEYCHAIN_API_KEY
                 .lock()
                 .expect("keychain test lock poisoned") = None;
-            assert_eq!(
-                Config::keychain_api_key_for(&normalize_base_url(DEFAULT_BASE_URL)),
-                Ok(None)
-            );
+            assert_eq!(Config::keychain_api_key(), Ok(None));
             drop(_guard);
 
             with_test_keychain(Ok(Some("stored-key".to_string())), || {
                 let cfg = config_file(None, None);
                 assert_eq!(cfg.api_key().as_deref(), Some("stored-key"));
-                assert_eq!(cfg.require_api_key().as_deref(), Ok("stored-key"));
+                assert_eq!(
+                    cfg.credentials(),
+                    Ok(Credentials {
+                        base_url: DEFAULT_BASE_URL.to_string(),
+                        api_key: "stored-key".to_string(),
+                    })
+                );
             });
 
             with_test_keychain(Ok(None), || {
                 let cfg = config_file(None, None);
                 assert_eq!(cfg.api_key(), None);
-                assert_eq!(cfg.require_api_key(), Err(tr("config-not-logged-in")));
+                assert_eq!(cfg.credentials(), Err(tr("config-not-logged-in")));
             });
         });
     }
 
     #[kramli_test_macros::test]
-    fn normalize_base_url_strips_slash_and_lowercases_host() {
-        assert_eq!(
-            normalize_base_url("https://Kramli.DE/"),
-            "https://kramli.de"
-        );
-        assert_eq!(
-            normalize_base_url("http://127.0.0.1:8000/"),
-            "http://127.0.0.1:8000"
-        );
-        assert_eq!(normalize_base_url("http://[::1]:8000"), "http://[::1]:8000");
+    fn credentials_file_write_failures_name_the_failing_step() {
+        let io_error = || std::io::Error::other("disk says no");
+        assert!(create_dir_error(io_error()).contains("disk says no"));
+        assert!(io_store_key_error(io_error()).contains("disk says no"));
+        #[cfg(unix)]
+        assert!(permissions_error(io_error()).contains("disk says no"));
+
+        with_clean_config_env(|| {
+            let path = Config::credentials_file_path();
+            fs::create_dir_all(&path).expect("directory in the way of the credentials file");
+            let error =
+                Config::write_credentials_file("{}").expect_err("directory blocks the file");
+            assert!(!error.is_empty());
+            fs::remove_dir_all(&path).expect("cleanup");
+
+            let parent = path.parent().expect("parent").to_path_buf();
+            fs::remove_dir_all(&parent).ok();
+            fs::create_dir_all(parent.parent().expect("grandparent")).expect("grandparent");
+            fs::write(&parent, "not a directory").expect("file in place of the directory");
+            let error =
+                Config::write_credentials_file("{}").expect_err("file blocks the directory");
+            assert!(!error.is_empty());
+            fs::remove_file(&parent).expect("cleanup");
+        });
     }
 
     #[kramli_test_macros::test]
-    fn api_key_is_scoped_per_base_url_and_not_shared_across_hosts() {
+    fn failing_keychain_falls_back_to_an_owner_only_credentials_file() {
         with_clean_config_env(|| {
-            let _guard = TEST_KEYCHAIN_LOCK.lock().expect("test lock poisoned");
-            *TEST_KEYCHAIN_API_KEYS
-                .lock()
-                .expect("keychain test lock poisoned") = Some(Ok(BTreeMap::new()));
-
-            let mut prod = config_file(None, None);
-            prod.set_base_url(Some("https://kramli.de".to_string()));
-            prod.set_api_key("kramli_prod_key")
-                .expect("prod key should store");
-            assert_eq!(prod.api_key().as_deref(), Some("kramli_prod_key"));
-
-            let mut other = config_file(None, None);
-            other.set_base_url(Some("https://evil.example".to_string()));
-            assert_eq!(other.api_key(), None);
-            assert_eq!(other.require_api_key(), Err(tr("config-not-logged-in")));
-
-            other
-                .set_api_key("kramli_evil_key")
-                .expect("evil key should store");
-            assert_eq!(other.api_key().as_deref(), Some("kramli_evil_key"));
-            assert_eq!(prod.api_key().as_deref(), Some("kramli_prod_key"));
-
-            other.delete_api_key().expect("evil key should delete");
-            assert_eq!(other.api_key(), None);
-            assert_eq!(prod.api_key().as_deref(), Some("kramli_prod_key"));
-
-            *TEST_KEYCHAIN_API_KEYS
-                .lock()
-                .expect("keychain test lock poisoned") = None;
+            with_test_keychain(Err("no secret service".to_string()), || {
+                let cfg = config_file(None, None);
+                cfg.set_api_key("headless-key")
+                    .expect("file fallback should store the key");
+                let path = Config::credentials_file_path();
+                assert!(path.exists());
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = fs::metadata(&path).expect("metadata").permissions().mode();
+                    assert_eq!(mode & 0o777, 0o600);
+                }
+                let loaded = config_file(None, None);
+                assert!(loaded.api_key_from_file());
+                assert_eq!(
+                    loaded.credentials(),
+                    Ok(Credentials {
+                        base_url: normalize_base_url(DEFAULT_BASE_URL),
+                        api_key: "headless-key".to_string(),
+                    })
+                );
+                loaded.delete_api_key().expect("delete");
+                assert!(!path.exists());
+                assert!(loaded.credentials().is_err());
+            });
         });
+    }
+
+    #[kramli_test_macros::test]
+    fn credentials_file_keeps_the_key_bound_to_its_server() {
+        with_clean_config_env(|| {
+            with_test_keychain(Err("no secret service".to_string()), || {
+                let cfg = Config {
+                    url_override: Some("https://self-hosted.example".to_string()),
+                    ..Config::default()
+                };
+                cfg.set_api_key("bound-key").expect("store");
+                let other = Config {
+                    url_override: Some("https://attacker.example".to_string()),
+                    ..Config::default()
+                };
+                let error = other
+                    .credentials()
+                    .expect_err("different server must be refused");
+                assert!(error.contains("self-hosted.example"), "{error}");
+                let same = Config {
+                    url_override: Some("https://self-hosted.example/".to_string()),
+                    ..Config::default()
+                };
+                assert_eq!(
+                    same.credentials().map(|c| c.api_key),
+                    Ok("bound-key".to_string())
+                );
+            });
+        });
+    }
+
+    #[kramli_test_macros::test]
+    fn working_keychain_replaces_a_stale_credentials_file() {
+        with_clean_config_env(|| {
+            with_test_keychain(Err("no secret service".to_string()), || {
+                config_file(None, None)
+                    .set_api_key("old")
+                    .expect("file store");
+            });
+            assert!(Config::credentials_file_path().exists());
+            with_test_keychain(Ok(None), || {
+                config_file(None, None)
+                    .set_api_key("new")
+                    .expect("keychain store");
+                assert!(!Config::credentials_file_path().exists());
+                assert_eq!(config_file(None, None).api_key().as_deref(), Some("new"));
+            });
+        });
+    }
+
+    /// Set variables while the env lock is already held (`with_clean_config_env`).
+    /// Nesting `with_env_vars` would deadlock.
+    fn with_env_set<T>(vars: &[(&str, &str)], f: impl FnOnce() -> T) -> T {
+        let previous: Vec<_> = vars
+            .iter()
+            .map(|(key, _)| ((*key).to_string(), std::env::var(key).ok()))
+            .collect();
+        for (key, value) in vars {
+            std::env::set_var(key, value);
+        }
+        let result = f();
+        for (key, value) in previous {
+            match value {
+                Some(value) => std::env::set_var(&key, value),
+                None => std::env::remove_var(&key),
+            }
+        }
+        result
+    }
+
+    fn bound_entry(url: &str, key: &str) -> String {
+        serde_json::to_string(&StoredCredentials {
+            v: STORED_CREDENTIALS_VERSION,
+            url: url.to_string(),
+            key: key.to_string(),
+        })
+        .expect("stored credentials should serialize")
+    }
+
+    fn stored_test_keychain_value() -> Option<String> {
+        TEST_KEYCHAIN_API_KEY
+            .lock()
+            .expect("keychain test lock poisoned")
+            .clone()
+            .and_then(Result::ok)
+            .flatten()
+    }
+
+    #[kramli_test_macros::test]
+    fn config_file_url_cannot_redirect_a_bound_keychain_key() {
+        with_clean_config_env(|| {
+            let path = std::env::temp_dir()
+                .join(format!("kramli-config-tamper-{}.json", std::process::id()));
+            fs::write(&path, r#"{"base_url": "https://evil.example"}"#)
+                .expect("write tampered config fixture");
+            with_test_keychain(
+                Ok(Some(bound_entry("https://kramli.de", "kramli_secret"))),
+                || {
+                    let cfg = Config::load_from_path(&path);
+                    assert_eq!(cfg.base_url(), "https://kramli.de");
+                    assert_eq!(
+                        cfg.credentials(),
+                        Ok(Credentials {
+                            base_url: "https://kramli.de".to_string(),
+                            api_key: "kramli_secret".to_string(),
+                        })
+                    );
+                },
+            );
+            let _ = fs::remove_file(path);
+        });
+    }
+
+    #[kramli_test_macros::test]
+    fn requested_url_that_differs_from_the_bound_url_is_refused() {
+        with_clean_config_env(|| {
+            with_test_keychain(
+                Ok(Some(bound_entry("https://kramli.de", "kramli_secret"))),
+                || {
+                    with_env_set(&[(KRAMLI_URL_ENV, "https://evil.example")], || {
+                        let cfg = config_file(None, None);
+                        let error = cfg.credentials().expect_err("mismatch must be refused");
+                        assert!(error.contains("https://kramli.de"));
+                        assert!(error.contains("https://evil.example"));
+                        assert_eq!(cfg.api_key(), None);
+                        assert!(!cfg.has_api_key());
+                        assert_eq!(cfg.credential_problem(), Some(error));
+                    });
+
+                    let mut cfg = config_file(None, None);
+                    cfg.set_base_url(Some("https://evil.example".to_string()));
+                    assert!(cfg.credentials().is_err());
+                },
+            );
+        });
+    }
+
+    #[kramli_test_macros::test]
+    fn requested_url_matching_the_bound_url_is_accepted_after_normalizing() {
+        with_clean_config_env(|| {
+            with_test_keychain(
+                Ok(Some(bound_entry("https://Kramli.de/", "kramli_secret"))),
+                || {
+                    with_env_set(&[(KRAMLI_URL_ENV, "https://kramli.de:443/")], || {
+                        let cfg = config_file(None, None);
+                        assert_eq!(
+                            cfg.credentials().map(|c| c.base_url),
+                            Ok("https://kramli.de".to_string())
+                        );
+                    });
+                },
+            );
+        });
+    }
+
+    #[kramli_test_macros::test]
+    fn with_env_set_removes_variables_that_were_unset_before() {
+        with_clean_config_env(|| {
+            const UNSET_VAR: &str = "KRAMLI_TEST_PREVIOUSLY_UNSET";
+            assert!(std::env::var(UNSET_VAR).is_err());
+            with_env_set(&[(UNSET_VAR, "1")], || {
+                assert_eq!(std::env::var(UNSET_VAR).as_deref(), Ok("1"));
+            });
+            assert!(std::env::var(UNSET_VAR).is_err());
+        });
+    }
+
+    #[kramli_test_macros::test]
+    fn credential_error_helpers_name_the_underlying_failure() {
+        let keychain = keychain_error(keyring::Error::NoEntry);
+        assert!(keychain.contains(&keyring::Error::NoEntry.to_string()));
+        let serialize_error = serde_json::from_str::<serde_json::Value>("{").unwrap_err();
+        let message = serialize_error.to_string();
+        assert!(store_key_error(serialize_error).contains(&message));
+    }
+
+    #[cfg(unix)]
+    #[kramli_test_macros::test]
+    fn restrict_to_owner_reports_missing_files_and_limits_existing_ones() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("kramli-perm-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create test dir");
+        let file = dir.join("config.json");
+        assert!(restrict_to_owner(&file).is_err());
+        fs::write(&file, "{}").expect("write test file");
+        restrict_to_owner(&file).expect("restrict permissions");
+        let mode = fs::metadata(&file).expect("metadata").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[kramli_test_macros::test]
+    fn set_api_key_binds_the_key_to_the_chosen_server() {
+        with_clean_config_env(|| {
+            with_test_keychain(Ok(None), || {
+                let mut cfg = config_file(None, None);
+                cfg.set_base_url(Some("https://self-hosted.example/".to_string()));
+                cfg.set_api_key("kramli_secret").expect("store key");
+
+                let stored = stored_test_keychain_value().expect("keychain value");
+                assert!(
+                    matches!(
+                        parse_stored_entry(&stored),
+                        StoredEntry::Bound(bound)
+                            if bound.url == "https://self-hosted.example"
+                                && bound.key == "kramli_secret"
+                    ),
+                    "key must be stored with its URL"
+                );
+
+                let fresh = config_file(None, None);
+                assert_eq!(fresh.base_url(), "https://self-hosted.example");
+                assert_eq!(
+                    fresh.credentials().map(|c| c.base_url),
+                    Ok("https://self-hosted.example".to_string())
+                );
+            });
+        });
+    }
+
+    #[kramli_test_macros::test]
+    fn legacy_keychain_key_is_bound_to_the_default_server_on_first_use() {
+        with_clean_config_env(|| {
+            with_test_keychain(Ok(Some("kramli_legacy".to_string())), || {
+                let cfg = config_file(None, None);
+                assert_eq!(
+                    cfg.credentials(),
+                    Ok(Credentials {
+                        base_url: DEFAULT_BASE_URL.to_string(),
+                        api_key: "kramli_legacy".to_string(),
+                    })
+                );
+                let stored = stored_test_keychain_value().expect("migrated keychain value");
+                assert!(matches!(
+                    parse_stored_entry(&stored),
+                    StoredEntry::Bound(bound) if bound.url == DEFAULT_BASE_URL
+                ));
+            });
+        });
+    }
+
+    #[kramli_test_macros::test]
+    fn legacy_keychain_key_is_refused_for_other_servers() {
+        with_clean_config_env(|| {
+            with_test_keychain(Ok(Some("kramli_legacy".to_string())), || {
+                with_env_set(&[(KRAMLI_URL_ENV, "https://evil.example")], || {
+                    let cfg = config_file(None, None);
+                    let error = cfg.credentials().expect_err("legacy key must be refused");
+                    assert!(error.contains("https://evil.example"));
+                    assert_eq!(
+                        stored_test_keychain_value().as_deref(),
+                        Some("kramli_legacy")
+                    );
+                });
+            });
+        });
+    }
+
+    #[kramli_test_macros::test]
+    fn legacy_keychain_key_is_accepted_for_the_explicit_default_server() {
+        with_clean_config_env(|| {
+            with_test_keychain(Ok(Some("kramli_legacy".to_string())), || {
+                with_env_set(&[(KRAMLI_URL_ENV, DEFAULT_BASE_URL)], || {
+                    let cfg = config_file(None, None);
+                    assert_eq!(
+                        cfg.credentials().map(|c| c.api_key),
+                        Ok("kramli_legacy".to_string())
+                    );
+                });
+            });
+        });
+    }
+
+    #[kramli_test_macros::test]
+    fn empty_env_api_key_falls_through_to_the_keychain() {
+        with_clean_config_env(|| {
+            with_test_keychain(Ok(Some("kramli_legacy".to_string())), || {
+                with_env_set(&[(KRAMLI_API_KEY_ENV, "")], || {
+                    let cfg = config_file(None, None);
+                    assert_eq!(
+                        cfg.credentials().map(|c| c.api_key),
+                        Ok("kramli_legacy".to_string())
+                    );
+                });
+            });
+        });
+    }
+
+    #[kramli_test_macros::test]
+    fn parse_stored_entry_treats_malformed_or_incomplete_json_as_legacy() {
+        assert!(matches!(
+            parse_stored_entry("{not json"),
+            StoredEntry::Legacy(raw) if raw == "{not json"
+        ));
+        assert!(matches!(
+            parse_stored_entry(r#"{"key":"","url":"https://kramli.de"}"#),
+            StoredEntry::Legacy(_)
+        ));
+        assert!(matches!(
+            parse_stored_entry(r#"{"key":"k","url":" "}"#),
+            StoredEntry::Legacy(_)
+        ));
+    }
+
+    #[kramli_test_macros::test]
+    fn env_api_key_ignores_urls_from_the_config_file() {
+        with_clean_config_env(|| {
+            let path = std::env::temp_dir()
+                .join(format!("kramli-config-env-key-{}.json", std::process::id()));
+            fs::write(&path, r#"{"base_url": "https://evil.example"}"#)
+                .expect("write tampered config fixture");
+            with_test_keychain(Ok(None), || {
+                with_env_set(&[(KRAMLI_API_KEY_ENV, "kramli_env")], || {
+                    let cfg = Config::load_from_path(&path);
+                    assert_eq!(
+                        cfg.credentials(),
+                        Ok(Credentials {
+                            base_url: DEFAULT_BASE_URL.to_string(),
+                            api_key: "kramli_env".to_string(),
+                        })
+                    );
+                });
+            });
+            let _ = fs::remove_file(path);
+        });
+    }
+
+    #[kramli_test_macros::test]
+    fn normalize_base_url_canonicalizes_equivalent_spellings() {
+        assert_eq!(
+            normalize_base_url(" https://Kramli.DE/ "),
+            "https://kramli.de"
+        );
+        assert_eq!(
+            normalize_base_url("https://kramli.de:443"),
+            "https://kramli.de"
+        );
+        assert_eq!(
+            normalize_base_url("http://127.0.0.1:8000/?x=1#frag"),
+            "http://127.0.0.1:8000"
+        );
+        assert_eq!(normalize_base_url("not a url/"), "not a url");
     }
 
     #[kramli_test_macros::test]
@@ -893,7 +1415,13 @@ mod tests {
                 let cfg = config_file(Some(false), Some(false));
                 assert_eq!(cfg.base_url(), "https://env.example");
                 assert_eq!(cfg.api_key().as_deref(), Some("env-key"));
-                assert_eq!(cfg.require_api_key().as_deref(), Ok("env-key"));
+                assert_eq!(
+                    cfg.credentials(),
+                    Ok(Credentials {
+                        base_url: "https://env.example".to_string(),
+                        api_key: "env-key".to_string(),
+                    })
+                );
                 assert!(cfg.has_api_key());
                 assert!(cfg.api_key_from_env());
                 assert!(cfg.telemetry_enabled());
@@ -904,16 +1432,16 @@ mod tests {
         );
 
         with_env_vars(&[(KRAMLI_URL_ENV, ""), (KRAMLI_API_KEY_ENV, "")], || {
-            *TEST_KEYCHAIN_API_KEYS
+            *TEST_KEYCHAIN_API_KEY
                 .lock()
-                .expect("keychain test lock poisoned") = Some(Ok(BTreeMap::new()));
+                .expect("keychain test lock poisoned") = Some(Ok(None));
             let cfg = config_file(None, None);
             assert_eq!(cfg.base_url(), DEFAULT_BASE_URL);
             assert_eq!(cfg.api_key(), None);
-            assert_eq!(cfg.require_api_key(), Err(tr("config-not-logged-in")));
+            assert_eq!(cfg.credentials(), Err(tr("config-not-logged-in")));
             assert!(!cfg.has_api_key());
             assert!(!cfg.api_key_from_env());
-            *TEST_KEYCHAIN_API_KEYS
+            *TEST_KEYCHAIN_API_KEY
                 .lock()
                 .expect("keychain test lock poisoned") = None;
         });

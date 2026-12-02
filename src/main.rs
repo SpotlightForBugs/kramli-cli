@@ -4,7 +4,9 @@ mod api;
 mod attachments;
 mod cli;
 mod config;
+mod error_report;
 mod i18n;
+mod inline_icons;
 mod internal_links;
 mod mcp;
 mod models;
@@ -26,9 +28,42 @@ use i18n::tr;
 use std::io::IsTerminal;
 use std::process::ExitCode;
 
+const CLICOLOR_FORCE_ENV: &str = "CLICOLOR_FORCE";
+const NO_COLOR_ENV: &str = "NO_COLOR";
+const TERM_ENV: &str = "TERM";
+const KRAMLI_ICON_STYLE_ENV: &str = "KRAMLI_ICON_STYLE";
+
 #[cfg(not(test))]
 fn main() -> ExitCode {
-    run_with_cli(Cli::parse())
+    match Cli::try_parse() {
+        Ok(cli) => run_with_cli(cli),
+        Err(error) => exit_with_parse_error(error, std::env::args_os()),
+    }
+}
+
+#[cfg(not(test))]
+fn exit_with_parse_error(
+    error: clap::Error,
+    args: impl Iterator<Item = std::ffi::OsString>,
+) -> ExitCode {
+    use clap::error::ErrorKind;
+
+    let wants_json = args.into_iter().any(|arg| arg == "--json");
+    if wants_json
+        && !matches!(
+            error.kind(),
+            ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+        )
+    {
+        let message = error.render().to_string();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&error_report::json_usage_error(message.trim()))
+                .unwrap_or_default()
+        );
+        return ExitCode::from(2);
+    }
+    error.exit()
 }
 
 #[cfg(test)]
@@ -36,13 +71,54 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn io_error_text(error: std::io::Error) -> String {
+    error.to_string()
+}
+
 fn run_with_cli(cli: Cli) -> ExitCode {
     run_with_cli_hooks(cli, ensure_first_run_preferences, || {
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
-            .map_err(|error| error.to_string())
+            .map_err(io_error_text)
     })
+}
+
+fn configure_color() {
+    use std::io::IsTerminal;
+    if std::env::var(CLICOLOR_FORCE_ENV)
+        .ok()
+        .is_some_and(|value| !value.is_empty() && value != "0")
+    {
+        colored::control::set_override(true);
+        return;
+    }
+    let no_color = std::env::var(NO_COLOR_ENV)
+        .ok()
+        .is_some_and(|value| !value.is_empty());
+    let dumb = std::env::var(TERM_ENV).ok().as_deref() == Some("dumb");
+    if no_color || dumb || !std::io::stderr().is_terminal() {
+        colored::control::set_override(false);
+    }
+}
+
+fn error_prefix() -> String {
+    let label = tr("main-error-prefix");
+    if colored::control::SHOULD_COLORIZE.should_colorize() {
+        format!("\x1b[31m{label}\x1b[0m")
+    } else {
+        label
+    }
+}
+
+#[cfg(test)]
+struct RestoreColor;
+
+#[cfg(test)]
+impl Drop for RestoreColor {
+    fn drop(&mut self) {
+        colored::control::unset_override();
+    }
 }
 
 fn run_with_cli_hooks<F, G>(cli: Cli, ensure_prefs: F, build_runtime: G) -> ExitCode
@@ -50,8 +126,11 @@ where
     F: Fn(&Cli) -> Result<(), String>,
     G: Fn() -> Result<tokio::runtime::Runtime, String>,
 {
+    #[cfg(test)]
+    let _restore_color = RestoreColor;
+    configure_color();
     if let Err(error) = ensure_prefs(&cli) {
-        eprintln!("\x1b[31m{}\x1b[0m {error}", tr("main-error-prefix"));
+        eprintln!("{} {error}", error_prefix());
         return ExitCode::FAILURE;
     }
 
@@ -62,16 +141,24 @@ where
     let runtime = match build_runtime() {
         Ok(runtime) => runtime,
         Err(error) => {
-            eprintln!("\x1b[31m{}\x1b[0m {error}", tr("main-error-prefix"));
+            eprintln!("{} {error}", error_prefix());
             return ExitCode::FAILURE;
         }
     };
 
+    let as_json = cli.json;
+    error_report::clear();
     if let Err(e) = runtime.block_on(cli::run(cli)) {
         if guard.is_some() && telemetry::should_capture_command_error(&e) {
             telemetry::capture_command_error(&e);
         }
-        eprintln!("\x1b[31m{}\x1b[0m {e}", tr("main-error-prefix"));
+        if as_json {
+            if !error_report::take_reported() {
+                println!("{:#}", error_report::json_error(&e));
+            }
+        } else {
+            eprintln!("{} {e}", error_prefix());
+        }
         return ExitCode::FAILURE;
     }
 
@@ -151,7 +238,10 @@ where
         changed = true;
     }
 
-    if !cfg.bootstrap_icons_preference_set() {
+    let icon_style_chosen = std::env::var(KRAMLI_ICON_STYLE_ENV)
+        .ok()
+        .is_some_and(|value| !value.trim().is_empty());
+    if cli.interactive && !icon_style_chosen && !cfg.bootstrap_icons_preference_set() {
         println!();
         println!("{}", tr("main-consent-bootstrap-body"));
         let enabled = ask_confirm(&tr("main-consent-bootstrap-prompt"), true)?;
@@ -166,7 +256,7 @@ where
 }
 
 fn should_prompt_first_run_preferences(cli: &Cli) -> bool {
-    if cli.json {
+    if cli.json || cli.dry_run {
         return false;
     }
     if cli.interactive {
@@ -233,7 +323,7 @@ mod tests {
                     tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
-                        .map_err(|error| error.to_string())
+                        .map_err(io_error_text)
                 },
             );
             assert_eq!(runtime_success, ExitCode::SUCCESS);
@@ -256,6 +346,45 @@ mod tests {
                 ExitCode::FAILURE
             );
         });
+    }
+
+    #[kramli_test_macros::test]
+    fn io_error_text_renders_the_error_message() {
+        assert_eq!(
+            io_error_text(std::io::Error::other("no threads")),
+            "no threads"
+        );
+    }
+
+    #[kramli_test_macros::test]
+    fn run_with_cli_prints_json_errors_that_were_not_already_reported() {
+        crate::test_env::with_env_vars(&[("KRAMLI_URL", ""), ("KRAMLI_API_KEY", "")], || {
+            let mut cli = cli_for(Some(Commands::Lists {
+                action: ListCmd::Resolve {
+                    reference: " ".to_string(),
+                },
+            }));
+            cli.json = true;
+            assert_eq!(run_with_cli(cli), ExitCode::FAILURE);
+        });
+    }
+
+    #[kramli_test_macros::test]
+    fn run_with_cli_leaves_already_reported_json_errors_alone() {
+        let file = std::env::temp_dir().join(format!(
+            "kramli-main-reported-batch-{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&file, "\"unterminated\n").expect("batch file");
+        crate::test_env::with_env_vars(&[("KRAMLI_URL", ""), ("KRAMLI_API_KEY", "")], || {
+            let mut cli = cli_for(Some(Commands::Batch {
+                file: file.to_string_lossy().to_string(),
+                keep_going: false,
+            }));
+            cli.json = true;
+            assert_eq!(run_with_cli(cli), ExitCode::FAILURE);
+        });
+        let _ = std::fs::remove_file(file);
     }
 
     #[kramli_test_macros::test]
@@ -409,14 +538,13 @@ mod tests {
                 })
                 .expect("prompt helper should succeed");
 
-                assert_eq!(prompts.len(), 2);
+                assert_eq!(prompts.len(), 1);
                 assert!(prompts.iter().all(|(_, default)| *default));
 
                 let saved = Config::load();
                 assert!(saved.telemetry_preference_set());
-                assert!(saved.bootstrap_icons_preference_set());
+                assert!(!saved.bootstrap_icons_preference_set());
                 assert!(!saved.telemetry_enabled());
-                assert!(!saved.bootstrap_icons_enabled());
 
                 let _ = std::fs::remove_file(Config::path());
 
@@ -466,9 +594,11 @@ mod tests {
                         .to_str()
                         .expect("config path should be valid utf-8"),
                 ),
+                (KRAMLI_ICON_STYLE_ENV, ""),
             ],
             || {
-                let cli = cli_for(Some(Commands::Status));
+                let mut cli = cli_for(Some(Commands::Status));
+                cli.interactive = true;
                 let mut prompts = Vec::new();
                 ensure_first_run_preferences_with(&cli, true, true, |prompt, default| {
                     prompts.push((prompt.to_string(), default));
@@ -587,14 +717,18 @@ mod tests {
         std::fs::set_permissions(&config_path, permissions).expect("mark config readonly");
 
         crate::test_env::with_env_vars(
-            &[(
-                crate::config::KRAMLI_CONFIG_PATH_ENV,
-                config_path
-                    .to_str()
-                    .expect("config path should be valid utf-8"),
-            )],
+            &[
+                (
+                    crate::config::KRAMLI_CONFIG_PATH_ENV,
+                    config_path
+                        .to_str()
+                        .expect("config path should be valid utf-8"),
+                ),
+                (KRAMLI_ICON_STYLE_ENV, ""),
+            ],
             || {
-                let cli = cli_for(Some(Commands::Status));
+                let mut cli = cli_for(Some(Commands::Status));
+                cli.interactive = true;
                 assert!(
                     ensure_first_run_preferences_with(&cli, true, true, |_, _| Ok(true)).is_err()
                 );

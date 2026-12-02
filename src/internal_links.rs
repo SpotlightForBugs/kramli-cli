@@ -253,6 +253,7 @@ impl LinkPreviewResolver {
         Some(self.resolve(&link).await)
     }
 
+    #[cfg(test)]
     pub(crate) async fn resolve_url_strict(
         &mut self,
         value: &str,
@@ -269,7 +270,10 @@ impl LinkPreviewResolver {
             .unwrap_or_else(|_| LinkPreview::unresolved(link))
     }
 
-    async fn resolve_strict(&mut self, link: &InternalKramliLink) -> Result<LinkPreview, String> {
+    pub(crate) async fn resolve_strict(
+        &mut self,
+        link: &InternalKramliLink,
+    ) -> Result<LinkPreview, String> {
         if let Some(preview) = self.cache.get(link.canonical_key()) {
             return Ok(preview.clone());
         }
@@ -661,6 +665,16 @@ pub(crate) fn parse_internal_kramli_url(value: &str) -> Option<InternalKramliLin
     }
     parse_kramli_de_list_segments(&prepared.segments, &prepared.fragment)
         .or_else(|| parse_kramli_de_path(prepared.path, &prepared.fragment, &prepared.parsed))
+}
+
+/// Parse an invite link, returning its token together with the parsed link.
+pub(crate) fn parse_invite_link(value: &str) -> Option<(String, InternalKramliLink)> {
+    let link = parse_internal_kramli_url(value)?;
+    if link.kind != InternalLinkKind::Invite {
+        return None;
+    }
+    let token = link.token.clone()?;
+    Some((token, link))
 }
 
 pub(crate) fn extract_internal_kramli_links(text: &str) -> Vec<InternalKramliLink> {

@@ -9,6 +9,7 @@ static_loader! {
     pub(crate) static LOCALES = {
         locales: "./locales",
         fallback_language: "en",
+        customise: |bundle| bundle.set_use_isolating(false),
     };
 }
 
@@ -188,15 +189,14 @@ mod tests {
     #[kramli_test_macros::test]
     fn every_locale_has_same_keys_as_english() {
         let en_path = locale_file("en");
-        let en_content = fs::read_to_string(&en_path)
-            .unwrap_or_else(|e| panic!("failed to read {}: {e}", en_path.display()));
+        let en_content =
+            fs::read_to_string(&en_path).expect("english locale file should be readable");
         let en_keys = extract_keys(&en_content);
         assert!(!en_keys.is_empty(), "english locale has no keys");
 
         for lang in SUPPORTED_LANGS {
             let path = locale_file(lang);
-            let content = fs::read_to_string(&path)
-                .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+            let content = fs::read_to_string(&path).expect("locale file should be readable");
             let keys = extract_keys(&content);
             assert_eq!(
                 keys, en_keys,

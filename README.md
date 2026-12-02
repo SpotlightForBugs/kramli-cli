@@ -65,6 +65,8 @@ kramli login
 kramli lists list
 kramli items list <LIST_ID> --open
 kramli items list <LIST_ID> --open --newest --limit 11
+kramli items list <LIST_ID> --open --offset 20 --limit 10
+kramli items reorder <ITEM_ID> --after <SIBLING_ID>
 kramli items add <LIST_ID> "Milk" --priority high
 kramli items attach <ITEM_ID> photo.jpg receipt.png --sensitive
 kramli lists create "Notizzettel" --type note --note-content "# Ideen\n- [ ] Termin"
@@ -116,16 +118,46 @@ Notes:
   - `halfblocks`
   - `auto` (default) or `off`
 - Inline Bootstrap icon color follows `KRAMLI_TUI_THEME=light|dark` or `KRAMLI_TUI_ICON_COLOR=#1f4f8f`.
-- Bootstrap list icons are loaded only after you approve the first-run prompt. Override with `KRAMLI_BOOTSTRAP_ICONS=1` or `KRAMLI_BOOTSTRAP_ICONS=0`.
+- Bootstrap list icons, in the TUI and in plain command output, are loaded only after you approve the first-run prompt. Override with `KRAMLI_BOOTSTRAP_ICONS=1` or `KRAMLI_BOOTSTRAP_ICONS=0`.
 
 Create an API key at [kramli.de/settings#api-keys](https://kramli.de/settings#api-keys) if you prefer `kramli login --api-key`.
+
+## Credential storage
+
+The API key and the server URL are stored together in one OS keychain entry, so the key is only ever sent to the server it was issued for. `config.json` holds no server URL and editing it cannot redirect the key.
+
+- `kramli login --url <URL>` binds the key to that URL. Log in again to switch servers.
+- `KRAMLI_URL` that differs from the bound URL is refused instead of sending the key there.
+- `KRAMLI_API_KEY` is paired with `KRAMLI_URL` (or `https://kramli.de` when unset).
+- Keys stored by older versions are bound to `https://kramli.de` on first use. Log in again to use them with another server.
+- Redirects to a different origin are never followed.
+
+### Servers and CI without a keychain
+
+- Preferred: set `KRAMLI_API_KEY` (and `KRAMLI_URL` for a self-hosted server). Nothing is written to disk.
+- When `kramli login` finds no usable OS keychain (for example a headless container), it stores the key and its server URL in `credentials.json` next to `config.json` with owner-only permissions (`0600`) and prints the path. With stdin piped, `kramli login` reads the key from the first line (`printf '%s\n' "$KEY" | kramli login --url <URL>`). Reads use the keychain first and the file second; `kramli logout` removes both. The URL binding applies to the file the same way.
+
+## Dry runs and JSON output
+
+- `--dry-run` previews every mutating command, including commands inside `batch` files and handoff side effects, and sends no write request. Read-only lookups that a preview needs (for example resolving `--assign @name`) may still run. `mcp` and interactive mode (`-i`) reject `--dry-run`.
+- `--json` makes every command write JSON to stdout, including action results (`{"ok": true, ...}`) and failures. Errors look like `{"error": {"message": "...", "status": 403, "code": "...", "retry_after_seconds": 30}}`; `status`, `code` and `retry_after_seconds` appear only when the server or network layer provided them. Argument errors use exit code 2 and the same shape. MCP tool failures set `isError` and also return the same object as `structuredContent` (`{"ok": false, "error": {"code": "not_found", "status": 404, ...}}`), so agents can branch on `code` instead of parsing the message. Codes the server sends (for example `invalid_priority`, `assignee_not_found`, `invalid_filter`) take precedence over the status-derived ones (`bad_request`, `unauthorized`, `forbidden`, `not_found`, `conflict`, `rate_limited`, `server_error`).
+
+## Item filters and references
+
+- `items list` accepts `--tag`, `--untagged`, `--parent <ITEM_ID>`, `--top-level`, `--assignee <ID|@handle|email|name>` and `--priority <high|medium|low|none>` next to `--open`, `--state` and `--contains`. The MCP `list_items` tool takes the same filters.
+- `items list --offset <N>` skips the first N matches after filtering and sorting, so `--offset` with `--limit` pages through a list. The MCP `list_items` tool takes `offset` and `limit` the same way.
+- `items reorder <ITEM_ID>` moves an item among its siblings with exactly one of `--before <ITEM_ID>`, `--after <ITEM_ID>` or `--index <N>` (0-based). It keeps the item under its current parent. The MCP tool `reorder_item` takes `id` plus one of `before_id`, `after_id` or `index`.
+- `--assign` and the MCP `assigned_to` argument accept user IDs, `@handles`, emails and display names. Names are matched against the list members; unknown or ambiguous names fail instead of being skipped.
+- `items update <ID> --parent <ITEM_ID>` moves an item under another item; `--no-parent` moves it back to the top level.
+- `--priority` accepts `high`, `medium` and `low`; `items update` also accepts `none` to clear it. Other values are rejected before any request.
+- The MCP server also exposes `list_item_comments`, `add_item_comment`, `invite_member`, `list_item_attachments` and `get_item_attachment` (images up to 4 MiB are returned as image content; attachments marked sensitive need `include_sensitive`).
 
 ## Localization
 
 - Default/fallback language is English (`en`).
 - Locale priority: `KRAMLI_LANG` -> profile language (`/api/profile.lang`) -> `LC_ALL` -> `LC_MESSAGES` -> `LANG` -> `en`.
 - Supported language codes: `en`, `de`, `fr`, `es`, `it`, `nl`, `pl`, `pt`, `ru`, `tr`, `uk`, `ar`, `ja`, `ko`, `zh`.
-- Icon style for terminal output: `KRAMLI_ICON_STYLE=label` (default), `emoji`, or `raw`.
+- Icon style for terminal output: plain commands such as `lists list`, `lists show`, `folders list`, and `search` draw the same Bootstrap icon images as the TUI when Bootstrap icons are enabled, stdout is a terminal, and the terminal speaks the iTerm2 or Kitty image protocol (not inside tmux or screen). Otherwise they print text labels. Set `KRAMLI_ICON_STYLE=label`, `emoji`, or `raw` to force a text style; `KRAMLI_TUI_IMAGE_PROTOCOL=off` also disables the images.
 
 Examples:
 

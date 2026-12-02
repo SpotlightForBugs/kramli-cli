@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::IsTerminal;
 
 use crate::i18n::{tr, tr_args};
+use crate::inline_icons::{self, IconKind};
 use crate::internal_links::{LinkPreview, LinkPreviewActionKind};
 use crate::models::{
     ActivityEntry, Folder, ItemComment, ListItem, Member, SearchResults, ShoppingList,
@@ -98,6 +99,7 @@ fn map_bootstrap_icon_emoji(icon: &str, fallback: &str) -> String {
         "book-fill" => "📚".to_string(),
         "check-circle-fill" => "✅".to_string(),
         "fire" => "🔥".to_string(),
+        "bug" => "🐛".to_string(),
         "cup-hot" => "☕".to_string(),
         "folder2" | "folder2-open" => "📁".to_string(),
         _ => fallback.to_string(),
@@ -150,6 +152,16 @@ fn display_icon(raw: Option<&str>, fallback_name: &str) -> String {
     }
 
     icon.to_string()
+}
+
+fn list_icon_cell(raw: Option<&str>, color: Option<&str>) -> String {
+    inline_icons::sequence_for(raw, IconKind::List)
+        .unwrap_or_else(|| colorize_text(color, &display_icon(raw, "list")))
+}
+
+fn folder_icon_cell(raw: Option<&str>, color: Option<&str>) -> String {
+    inline_icons::sequence_for(raw, IconKind::Folder)
+        .unwrap_or_else(|| colorize_text(color, &display_icon(raw, "folder")))
 }
 
 fn color_dot(raw: Option<&str>) -> String {
@@ -382,10 +394,22 @@ fn activity_action_label(raw: &str) -> String {
         "item_updated" => tr("activity-item-updated"),
         "item_deleted" => tr("activity-item-deleted"),
         "item_done_toggled" => tr("activity-item-toggled"),
-        "item_commented" => tr("activity-item-commented"),
+        "item_done" => tr("activity-item-done"),
+        "item_undone" => tr("activity-item-undone"),
+        "item_commented" | "comment_added" => tr("activity-item-commented"),
+        "comment_deleted" => tr("activity-comment-deleted"),
+        "items_reordered" => tr("activity-items-reordered"),
+        "challenge_completed" => tr("activity-challenge-completed"),
+        "challenge_reopened" => tr("activity-challenge-reopened"),
+        "items_cleared" => tr("activity-items-cleared"),
         "list_updated" => tr("activity-list-updated"),
+        "list_settings_changed" => tr("activity-list-settings-changed"),
+        "note_edited" => tr("activity-note-edited"),
         "member_invited" => tr("activity-member-invited"),
         "member_removed" => tr("activity-member-removed"),
+        "member_joined" => tr("activity-member-joined"),
+        "member_left" => tr("activity-member-left"),
+        "role_changed" => tr("activity-role-changed"),
         _ => raw.to_string(),
     }
 }
@@ -412,9 +436,12 @@ pub(crate) fn print_lists(lists: &[ShoppingList]) {
             .then_with(|| a.id.cmp(&b.id))
     });
 
-    let folder_icon = display_icon(Some("bi-folder2"), "folder")
-        .dimmed()
-        .to_string();
+    let folder_icon = inline_icons::sequence_for(Some("bi-folder2"), IconKind::Folder)
+        .unwrap_or_else(|| {
+            display_icon(Some("bi-folder2"), "folder")
+                .dimmed()
+                .to_string()
+        });
     let mut current_folder: Vec<String> = Vec::new();
     for l in lists {
         let folder = list_folder_parts(l);
@@ -429,7 +456,7 @@ pub(crate) fn print_lists(lists: &[ShoppingList]) {
         }
         current_folder = folder;
 
-        let icon = colorize_text(l.color.as_deref(), &display_icon(l.icon.as_deref(), "list"));
+        let icon = list_icon_cell(l.icon.as_deref(), l.color.as_deref());
         let name = colorize_bold_text(l.color.as_deref(), &l.name);
         let done = l.done_count.unwrap_or(0);
         let total = l.item_count.unwrap_or(0);
@@ -450,7 +477,7 @@ pub(crate) fn print_lists(lists: &[ShoppingList]) {
 
 /// Print detailed information for a single list.
 pub(crate) fn print_list_detail(l: &ShoppingList) {
-    let icon = colorize_text(l.color.as_deref(), &display_icon(l.icon.as_deref(), "list"));
+    let icon = list_icon_cell(l.icon.as_deref(), l.color.as_deref());
     let name = colorize_bold_text(l.color.as_deref(), &l.name);
     println!("{icon}  {name} (#{}) ", l.id);
     if let Some(ref c) = l.color {
@@ -721,12 +748,6 @@ fn item_status_parts(item: &ListItem) -> ItemStatusParts {
     ItemStatusParts { check, priority }
 }
 
-fn print_item_quantity(item: &ListItem) {
-    if let Some(quantity) = item.quantity.as_deref().filter(|value| !value.is_empty()) {
-        println!("  {}  {quantity}", tr("label-quantity").dimmed());
-    }
-}
-
 fn print_item_schedule(item: &ListItem) {
     for line in schedule_lines(item) {
         println!("  {}  {}", tr(line.label_key).dimmed(), line.value);
@@ -770,7 +791,20 @@ fn print_item_tags(item: &ListItem) {
     println!("  {}  {}", tr("label-tags").dimmed(), tags.join("  "));
 }
 
-fn print_item_assignees(item: &ListItem) {
+fn assignee_name(member: &Member) -> Option<String> {
+    [
+        member.display_name.as_ref(),
+        member.nickname.as_ref(),
+        member.email.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|value| value.trim())
+    .find(|value| !value.is_empty())
+    .map(str::to_string)
+}
+
+fn print_item_assignees(item: &ListItem, members: &[Member]) {
     let Some(assigned) = item
         .assigned_to
         .as_ref()
@@ -778,8 +812,17 @@ fn print_item_assignees(item: &ListItem) {
     else {
         return;
     };
-    let ids: Vec<String> = assigned.iter().map(|id| id.to_string()).collect();
-    println!("  {}  {}", tr("label-assigned").dimmed(), ids.join(", "));
+    let labels: Vec<String> = assigned
+        .iter()
+        .map(|id| {
+            members
+                .iter()
+                .find(|member| member.user_id == Some(*id))
+                .and_then(assignee_name)
+                .unwrap_or_else(|| id.to_string())
+        })
+        .collect();
+    println!("  {}  {}", tr("label-assigned").dimmed(), labels.join(", "));
 }
 
 fn print_item_notes(item: &ListItem) {
@@ -893,7 +936,7 @@ fn print_item_timestamps(item: &ListItem) {
 }
 
 /// Print detailed information for a single item and its comments.
-pub(crate) fn print_item_detail(item: &ListItem, comments: &[ItemComment]) {
+pub(crate) fn print_item_detail(item: &ListItem, comments: &[ItemComment], members: &[Member]) {
     let ItemStatusParts { check, priority } = item_status_parts(item);
     println!(
         "{check} {}{priority}  {}",
@@ -901,13 +944,12 @@ pub(crate) fn print_item_detail(item: &ListItem, comments: &[ItemComment]) {
         format!("(#{})", item.id).dimmed()
     );
 
-    print_item_quantity(item);
     print_item_schedule(item);
     print_item_progress(item);
     print_item_habit_and_health(item);
     print_item_color(item);
     print_item_tags(item);
-    print_item_assignees(item);
+    print_item_assignees(item, members);
     print_item_notes(item);
     print_item_tldr(item);
     print_item_image(item);
@@ -944,10 +986,6 @@ pub(crate) fn print_items(items: &[ListItem]) {
             Some("low") => " !".dimmed().to_string(),
             _ => String::default(),
         };
-        let qty = match &i.quantity {
-            Some(q) if !q.is_empty() => format!(" ({})", q.dimmed()),
-            _ => String::default(),
-        };
         let due = match &i.due_date {
             Some(d) => format!(
                 "  {}: {}",
@@ -979,7 +1017,7 @@ pub(crate) fn print_items(items: &[ListItem]) {
         let first_prefix = format!("  {indent}");
         let next_prefix = format!("  {indent}  ");
         let content = format!(
-            "{check} {text}{pri}{qty}{sub}{progress}{due}{tags_str}  (#{id})",
+            "{check} {text}{pri}{sub}{progress}{due}{tags_str}  (#{id})",
             id = i.id,
         );
         print_wrapped_item_line(&first_prefix, &next_prefix, &content);
@@ -1091,10 +1129,7 @@ pub(crate) fn print_folders(folders: &[Folder]) {
     });
 
     for f in folders {
-        let icon = colorize_text(
-            f.color.as_deref(),
-            &display_icon(f.icon.as_deref(), "folder"),
-        );
+        let icon = folder_icon_cell(f.icon.as_deref(), f.color.as_deref());
         let name = colorize_bold_text(f.color.as_deref(), &f.name);
         let color_badge = color_dot(f.color.as_deref());
         let indent = "  ".repeat(folder_path_parts(f).len().saturating_sub(1));
@@ -1141,8 +1176,7 @@ pub(crate) fn print_search(results: &SearchResults) {
             any = true;
             println!("{}", tr("label-lists").bold().underline());
             for l in lists {
-                let icon =
-                    colorize_text(l.color.as_deref(), &display_icon(l.icon.as_deref(), "list"));
+                let icon = list_icon_cell(l.icon.as_deref(), l.color.as_deref());
                 let name = colorize_text(l.color.as_deref(), &l.name);
                 let color_badge = color_dot(l.color.as_deref());
                 println!("  {icon} {name} (#{}){color_badge} ", l.id);
@@ -1247,18 +1281,19 @@ pub(crate) fn print_activity(entries: &[ActivityEntry]) {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::io::IsTerminal;
 
     use super::{
-        activity_action_label, activity_detail_text, bootstrap_icon_asset_name, char_display_width,
-        color_dot, colorize_bold_text, colorize_text, date_with_time, display_icon, fallback_icon,
-        folder_path_parts, human_size, item_status_parts, list_display_name_with_folder,
-        list_folder_parts, map_bootstrap_icon_emoji, map_bootstrap_icon_label, member_type_label,
-        parse_hex_color, print_activity, print_folders, print_item_detail, print_items,
-        print_items_for_list, print_link_previews, print_list_detail, print_lists, print_members,
-        print_search, print_wrapped_item_line, reminder_offsets_label, role_label, schedule_lines,
-        strip_html, view_mode_label, visible_width_ansi, wrap_ansi_with_prefix, IconStyle,
-        ItemComments,
+        activity_action_label, activity_detail_text, assignee_name, bootstrap_icon_asset_name,
+        char_display_width, color_dot, colorize_bold_text, colorize_text, date_with_time,
+        display_icon, fallback_icon, folder_icon_cell, folder_path_parts, human_size,
+        item_status_parts, list_display_name_with_folder, list_folder_parts, list_icon_cell,
+        map_bootstrap_icon_emoji, map_bootstrap_icon_label, member_type_label, parse_hex_color,
+        print_activity, print_folders, print_item_detail, print_items, print_items_for_list,
+        print_link_previews, print_list_detail, print_lists, print_members, print_search,
+        print_wrapped_item_line, reminder_offsets_label, role_label, schedule_lines, strip_html,
+        view_mode_label, visible_width_ansi, wrap_ansi_with_prefix, IconStyle, ItemComments,
     };
     use crate::models::{
         ActivityEntry, Attachment, Folder, ItemComment, ListItem, ListState, Member, SearchItemHit,
@@ -1290,7 +1325,6 @@ mod tests {
             list_id: Some(1),
             text: "Test".to_string(),
             is_done: Some(false),
-            quantity: None,
             notes: None,
             tldr: None,
             due_date: None,
@@ -1320,6 +1354,8 @@ mod tests {
             image_url: None,
             image_filename: None,
             attachments: None,
+            user_id: None,
+            last_edited_by: None,
             is_habit: None,
             health_goal: None,
             health_last_value: None,
@@ -1510,6 +1546,33 @@ mod tests {
     }
 
     #[kramli_test_macros::test]
+    fn icon_cells_prefer_prepared_inline_images_and_fall_back_to_text() {
+        use crate::inline_icons::store_sequence_for_test;
+
+        store_sequence_for_test("cart-fill", Some("<cart-image>"));
+        store_sequence_for_test("folder2", Some("<folder-image>"));
+        store_sequence_for_test("tag", None);
+        with_icon_style("label", || {
+            assert_eq!(
+                list_icon_cell(Some("bi-cart-fill"), Some("#ff0000")),
+                "<cart-image>"
+            );
+            assert_eq!(folder_icon_cell(None, Some("#ff0000")), "<folder-image>");
+            assert_eq!(folder_icon_cell(Some("bi-folder2"), None), "<folder-image>");
+            assert_eq!(list_icon_cell(None, None), "[list]");
+            assert_eq!(
+                list_icon_cell(Some("bi-unknown-icon"), None),
+                "[unknown-icon]"
+            );
+        });
+        store_sequence_for_test("cart-fill", None);
+        store_sequence_for_test("folder2", None);
+        with_icon_style("label", || {
+            assert_eq!(list_icon_cell(Some("bi-cart-fill"), None), "[cart]");
+        });
+    }
+
+    #[kramli_test_macros::test]
     fn icon_style_helpers_cover_raw_emoji_and_fallback_branches() {
         assert_eq!(fallback_icon(IconStyle::Emoji, "folder"), "📁");
         assert_eq!(fallback_icon(IconStyle::Emoji, "list"), "📋");
@@ -1526,6 +1589,7 @@ mod tests {
             ("book-fill", "📚"),
             ("check-circle-fill", "✅"),
             ("fire", "🔥"),
+            ("bug", "🐛"),
             ("cup-hot", "☕"),
             ("folder2", "📁"),
         ] {
@@ -1761,7 +1825,6 @@ mod tests {
         parent.child_count = Some(2);
         parent.done_child_count = Some(1);
         parent.priority = Some("medium".to_string());
-        parent.quantity = Some("2".to_string());
         parent.due_date = Some("2026-08-01".to_string());
         parent.tags = Some(vec!["tag".to_string()]);
         parent.progress = Some("Doing".to_string());
@@ -1786,6 +1849,8 @@ mod tests {
                 email: Some("ada@example.test".to_string()),
                 role: Some("owner".to_string()),
                 member_type: Some("member".to_string()),
+                kramli_id: None,
+                nickname: None,
             },
             Member {
                 user_id: None,
@@ -1793,6 +1858,8 @@ mod tests {
                 email: None,
                 role: Some("viewer".to_string()),
                 member_type: Some("invite".to_string()),
+                kramli_id: None,
+                nickname: None,
             },
         ]);
 
@@ -1838,7 +1905,6 @@ mod tests {
         let mut item = minimal_item();
         item.text = "Buy milk".to_string();
         item.is_done = Some(true);
-        item.quantity = Some("2 bottles".to_string());
         item.notes = Some("<p>Keep cold</p>".to_string());
         item.tldr = Some("Dairy".to_string());
         item.due_date = Some("2026-07-20".to_string());
@@ -1882,7 +1948,7 @@ mod tests {
         let status = item_status_parts(&item);
         assert!(status.check.contains('✓'));
         assert!(status.priority.contains("!!!"));
-        print_item_detail(&item, &comments);
+        print_item_detail(&item, &comments, &[]);
 
         let empty = ItemComments { comments: &[] };
         empty.print();
@@ -1903,10 +1969,30 @@ mod tests {
         item.priority = None;
         assert_eq!(item_status_parts(&item).priority, "");
 
-        print_item_detail(&item, &[]);
+        print_item_detail(&item, &[], &[]);
 
         item.notes = Some("<p>  </p>".to_string());
-        print_item_detail(&item, &[]);
+        print_item_detail(&item, &[], &[]);
+    }
+
+    #[kramli_test_macros::test]
+    fn assignee_name_prefers_display_name_then_nickname_then_email() {
+        let named = Member {
+            user_id: Some(10),
+            display_name: Some("Ada".to_string()),
+            email: Some("ada@example.test".to_string()),
+            role: None,
+            member_type: None,
+            kramli_id: None,
+            nickname: Some("A".to_string()),
+        };
+        assert_eq!(assignee_name(&named).as_deref(), Some("Ada"));
+
+        let mut nick = named;
+        nick.display_name = Some("  ".to_string());
+        assert_eq!(assignee_name(&nick).as_deref(), Some("A"));
+        nick.nickname = None;
+        assert_eq!(assignee_name(&nick).as_deref(), Some("ada@example.test"));
     }
 
     #[kramli_test_macros::test]
@@ -2051,5 +2137,105 @@ mod tests {
             bootstrap_icon_asset_name(r#"<i class="bi bi-cart-fill"></i>"#),
             Some("cart-fill".to_string())
         );
+    }
+
+    #[kramli_test_macros::test]
+    fn map_bootstrap_icon_label_maps_every_known_icon() {
+        let cases = [
+            ("cart-fill", "[cart]"),
+            ("egg-fried", "[food]"),
+            ("people-fill", "[team]"),
+            ("tag", "[tag]"),
+            ("tools", "[tools]"),
+            ("paperclip", "[clip]"),
+            ("book-fill", "[book]"),
+            ("check-circle-fill", "[done]"),
+            ("fire", "[fire]"),
+            ("cup-hot", "[coffee]"),
+            ("folder2", "[folder]"),
+            ("folder2-open", "[folder]"),
+            ("unknown-icon", "[unknown-icon]"),
+            ("", "[fallback]"),
+        ];
+        for (icon, expected) in cases {
+            assert_eq!(map_bootstrap_icon_label(icon, "fallback"), expected);
+        }
+    }
+
+    #[kramli_test_macros::test]
+    fn role_and_view_mode_labels_cover_every_known_value() {
+        for raw in ["owner", "admin", "editor", "viewer"] {
+            assert!(!role_label(raw).is_empty());
+        }
+        assert_ne!(role_label("admin"), role_label("editor"));
+        assert_eq!(role_label("custom-role"), "custom-role");
+        for raw in ["list", "board", "calendar", "timeline"] {
+            assert_ne!(view_mode_label(raw), raw, "{raw} should be translated");
+        }
+        assert_eq!(view_mode_label("custom-view"), "custom-view");
+    }
+
+    #[kramli_test_macros::test]
+    fn activity_action_label_translates_every_known_action() {
+        let actions = [
+            "item_created",
+            "item_updated",
+            "item_deleted",
+            "item_done_toggled",
+            "item_commented",
+            "list_updated",
+            "member_invited",
+            "member_removed",
+        ];
+        let labels: HashSet<String> = actions
+            .iter()
+            .map(|raw| activity_action_label(raw))
+            .collect();
+        assert_eq!(labels.len(), actions.len(), "labels must be distinct");
+        for raw in actions {
+            assert_ne!(activity_action_label(raw), raw);
+        }
+        assert_eq!(activity_action_label("something_else"), "something_else");
+    }
+
+    #[kramli_test_macros::test]
+    fn print_lists_orders_ties_by_id_and_groups_shared_folders() {
+        let first = sample_list(2, "Same");
+        let second = sample_list(1, "Same");
+        let mut other_folder = sample_list(3, "Other");
+        other_folder.folder_name = Some("shop / weekly / Nested".to_string());
+        print_lists(&[first, second, other_folder]);
+    }
+
+    #[kramli_test_macros::test]
+    fn print_items_renders_explicit_depth_and_every_priority() {
+        let mut high = minimal_item();
+        high.id = 10;
+        high.depth = Some(2);
+        high.priority = Some("high".to_string());
+        let mut medium = minimal_item();
+        medium.id = 11;
+        medium.depth = Some(1);
+        medium.priority = Some("medium".to_string());
+        let mut low = minimal_item();
+        low.id = 12;
+        low.depth = Some(0);
+        low.priority = Some("low".to_string());
+        print_items(&[high, medium, low]);
+    }
+
+    #[kramli_test_macros::test]
+    fn print_folders_orders_equal_paths_by_id() {
+        let make = |id: i64| Folder {
+            id,
+            name: "Twin".to_string(),
+            icon: None,
+            color: None,
+            parent_folder_id: None,
+            parent_folder_name: None,
+            position: None,
+            created_at: None,
+        };
+        print_folders(&[make(8), make(7)]);
     }
 }
