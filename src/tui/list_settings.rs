@@ -1,0 +1,595 @@
+use serde_json::{json, Map, Value};
+
+use crate::i18n::{tr, tr_args};
+use crate::models::{Folder, ShoppingList};
+
+use super::interaction::TextBuffer;
+use super::operations::OperationResult;
+use super::*;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ListDialogMode {
+    CreateList,
+    EditList,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ListSettingsState {
+    pub(crate) list_id: Option<i64>,
+    pub(crate) mode: ListDialogMode,
+    pub(crate) name: String,
+    pub(crate) folder_id: Option<i64>,
+    pub(crate) view_mode: ViewMode,
+    pub(crate) archived: bool,
+    pub(crate) archive_mode: String,
+    pub(crate) cursor: usize,
+    pub(crate) folder_index: usize,
+}
+
+impl ListSettingsState {
+    pub(crate) fn for_list(list: &ShoppingList) -> Self {
+        Self {
+            list_id: Some(list.id),
+            mode: ListDialogMode::EditList,
+            name: list.name.clone(),
+            folder_id: list.folder_id,
+            view_mode: ViewMode::from_api(list.view_mode.as_deref()),
+            archived: list.archived.unwrap_or(false),
+            archive_mode: list
+                .archive_mode
+                .clone()
+                .unwrap_or_else(|| "permanent".into()),
+            cursor: list.name.len(),
+            folder_index: 0,
+        }
+    }
+
+    fn create() -> Self {
+        Self {
+            list_id: None,
+            mode: ListDialogMode::CreateList,
+            name: String::new(),
+            folder_id: None,
+            view_mode: ViewMode::List,
+            archived: false,
+            archive_mode: "permanent".into(),
+            cursor: 0,
+            folder_index: 0,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum WorkspaceMutation {
+    ListSaved {
+        create: bool,
+        select_view: bool,
+        archive: Option<(bool, String)>,
+        result: Result<(ShoppingList, Option<Value>), String>,
+    },
+    ListDeleted {
+        list_id: i64,
+        result: Result<Value, String>,
+    },
+    FolderSaved {
+        result: Result<Folder, String>,
+    },
+    FolderDeleted {
+        folder_id: i64,
+        result: Result<Value, String>,
+    },
+    ViewModeSaved {
+        list_id: i64,
+        result: Result<ShoppingList, String>,
+    },
+}
+
+impl App {
+    pub(crate) fn open_list_settings(&mut self) {
+        let Some(list) = self.selected_list() else {
+            self.set_error_status(tr("output-no-lists"));
+            return;
+        };
+        let mut state = ListSettingsState::for_list(list);
+        state.folder_index = self
+            .folders
+            .iter()
+            .position(|folder| Some(folder.id) == state.folder_id)
+            .map_or(0, |index| index + 1);
+        self.list_settings = Some(state);
+        if !self.folders_loaded {
+            let api = self.api.clone();
+            self.spawn_operation(None, async move {
+                OperationResult::Folders {
+                    result: api.get("/folders").await,
+                }
+            });
+        }
+    }
+
+    pub(crate) fn open_create_list(&mut self) {
+        self.list_settings = Some(ListSettingsState::create());
+    }
+
+    pub(crate) fn handle_list_settings_key(&mut self, key: KeyEvent) {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('s') {
+            self.save_list_settings();
+            return;
+        }
+        let Some(state) = self.list_settings.as_mut() else {
+            return;
+        };
+        match key.code {
+            KeyCode::Esc => {
+                self.list_settings = None;
+                return;
+            }
+            KeyCode::Char('a') => {
+                self.open_create_list();
+                return;
+            }
+            KeyCode::Char('e') => {
+                self.open_list_settings();
+                return;
+            }
+            KeyCode::Char('d') => {
+                if let Some(list_id) = state.list_id {
+                    self.confirmation = Some(interaction::ConfirmationKind::DeleteList {
+                        list_id,
+                        name: state.name.clone(),
+                    });
+                }
+                return;
+            }
+            KeyCode::Char('c') => {
+                self.open_folder_name_dialog();
+                return;
+            }
+            KeyCode::Char('f') if state.folder_id.is_some() => {
+                let folder_id = state.folder_id.unwrap_or_default();
+                let name = self
+                    .folders
+                    .iter()
+                    .find(|folder| folder.id == folder_id)
+                    .map_or_else(|| tr("label-folder-id"), |folder| folder.name.clone());
+                self.confirmation =
+                    Some(interaction::ConfirmationKind::DeleteFolder { folder_id, name });
+                return;
+            }
+            KeyCode::Char('v') => {
+                state.view_mode = state.view_mode.next();
+                return;
+            }
+            KeyCode::Char('x') => {
+                state.archived = !state.archived;
+                return;
+            }
+            KeyCode::Char('m') => {
+                state.archive_mode = if state.archive_mode == "until_activity" {
+                    "permanent".into()
+                } else {
+                    "until_activity".into()
+                };
+                return;
+            }
+            KeyCode::Left | KeyCode::Right if key.modifiers.contains(KeyModifiers::ALT) => {
+                let count = self.folders.len() + 1;
+                state.folder_index = if key.code == KeyCode::Left {
+                    state.folder_index.saturating_sub(1)
+                } else {
+                    (state.folder_index + 1).min(count.saturating_sub(1))
+                };
+                state.folder_id = state
+                    .folder_index
+                    .checked_sub(1)
+                    .and_then(|index| self.folders.get(index))
+                    .map(|folder| folder.id);
+                return;
+            }
+            KeyCode::BackTab => {
+                state.folder_index = state.folder_index.saturating_sub(1);
+                state.folder_id = state
+                    .folder_index
+                    .checked_sub(1)
+                    .and_then(|index| self.folders.get(index))
+                    .map(|folder| folder.id);
+                return;
+            }
+            KeyCode::Tab => {
+                state.folder_index = (state.folder_index + 1) % (self.folders.len() + 1);
+                state.folder_id = state
+                    .folder_index
+                    .checked_sub(1)
+                    .and_then(|index| self.folders.get(index))
+                    .map(|folder| folder.id);
+                return;
+            }
+            _ => {}
+        }
+        let mut buffer = TextBuffer::new(state.name.clone());
+        buffer.cursor = state.cursor.min(buffer.value.len());
+        if buffer.apply_key(key) {
+            state.name = buffer.value;
+            state.cursor = buffer.cursor;
+        }
+    }
+
+    pub(crate) fn open_folder_name_dialog(&mut self) {
+        let folder = self
+            .list_settings
+            .as_ref()
+            .and_then(|state| state.folder_id)
+            .and_then(|id| self.folders.iter().find(|folder| folder.id == id));
+        self.editor = Some(EditorState {
+            item_id: folder.map(|folder| folder.id),
+            text: folder.map_or_else(String::new, |folder| folder.name.clone()),
+            ..EditorState::blank(EditorMode::FolderName, None)
+        });
+    }
+
+    pub(crate) fn save_list_settings(&mut self) {
+        let Some(state) = self.list_settings.clone() else {
+            return;
+        };
+        let name = state.name.trim();
+        if name.is_empty() {
+            self.editor_status = Some(tr("label-name"));
+            return;
+        }
+        let create = state.mode == ListDialogMode::CreateList;
+        let view_changed = state.list_id.is_some_and(|id| {
+            self.lists.iter().any(|list| {
+                list.id == id && list.view_mode.as_deref() != Some(state.view_mode.api_value())
+            })
+        });
+        let mut body = Map::new();
+        body.insert("name".to_string(), Value::String(name.to_string()));
+        body.insert(
+            "folder_id".to_string(),
+            state.folder_id.map_or(Value::Null, Value::from),
+        );
+        if view_changed || create {
+            body.insert(
+                "view_mode".to_string(),
+                Value::String(state.view_mode.api_value().to_string()),
+            );
+        }
+        let archive = state.list_id.filter(|list_id| {
+            self.lists.iter().any(|list| {
+                list.id == *list_id
+                    && (list.archived.unwrap_or(false) != state.archived
+                        || list.archive_mode.as_deref().unwrap_or("permanent")
+                            != state.archive_mode)
+            })
+        });
+        let api = self.api.clone();
+        self.spawn_operation(None, async move {
+            let result: Result<(ShoppingList, Option<Value>), String> = async {
+                let mut list: ShoppingList = if create {
+                    api.post("/lists", &Value::Object(body)).await?
+                } else {
+                    api.put(
+                        &format!("/lists/{}", state.list_id.unwrap_or_default()),
+                        &Value::Object(body),
+                    )
+                    .await?
+                };
+                let mut archive_response = None;
+                if let Some(list_id) = archive {
+                    let response: Value = api
+                        .post(
+                            &format!("/lists/{list_id}/archive"),
+                            &json!({
+                                "archived": state.archived,
+                                "archive_mode": state.archive_mode,
+                            }),
+                        )
+                        .await?;
+                    list.archived = response.get("archived").and_then(Value::as_bool);
+                    list.archive_mode = response
+                        .get("archive_mode")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    archive_response = Some(response);
+                }
+                Ok((list, archive_response))
+            }
+            .await;
+            OperationResult::WorkspaceMutation(WorkspaceMutation::ListSaved {
+                create,
+                select_view: create || view_changed,
+                archive: archive.map(|_| (state.archived, state.archive_mode)),
+                result,
+            })
+        });
+        self.list_settings = None;
+    }
+
+    pub(crate) fn start_delete_list(&mut self, list_id: i64) {
+        let api = self.api.clone();
+        self.spawn_operation(None, async move {
+            OperationResult::WorkspaceMutation(WorkspaceMutation::ListDeleted {
+                list_id,
+                result: api.delete(&format!("/lists/{list_id}")).await,
+            })
+        });
+        self.list_settings = None;
+    }
+
+    pub(crate) fn start_view_mode(&mut self, list_id: i64, mode: String) {
+        let api = self.api.clone();
+        self.spawn_operation(None, async move {
+            let result = api
+                .put(&format!("/lists/{list_id}"), &json!({"view_mode": mode}))
+                .await;
+            OperationResult::WorkspaceMutation(WorkspaceMutation::ViewModeSaved { list_id, result })
+        });
+    }
+
+    pub(crate) fn save_folder_name(&mut self, editor: &EditorState) {
+        let name = editor.text.trim().to_string();
+        if name.is_empty() {
+            self.editor_status = Some(tr("label-name"));
+            return;
+        }
+        let folder_id = editor.item_id;
+        let api = self.api.clone();
+        self.spawn_operation(Some(editor.clone()), async move {
+            let body = json!({"name": name});
+            let result = if let Some(folder_id) = folder_id {
+                api.put(&format!("/folders/{folder_id}"), &body).await
+            } else {
+                api.post("/folders", &body).await
+            };
+            OperationResult::WorkspaceMutation(WorkspaceMutation::FolderSaved { result })
+        });
+    }
+
+    pub(crate) fn start_delete_folder(&mut self, folder_id: i64) {
+        let api = self.api.clone();
+        self.spawn_operation(None, async move {
+            OperationResult::WorkspaceMutation(WorkspaceMutation::FolderDeleted {
+                folder_id,
+                result: api.delete(&format!("/folders/{folder_id}")).await,
+            })
+        });
+    }
+
+    pub(crate) fn apply_workspace_mutation(&mut self, mutation: WorkspaceMutation) {
+        match mutation {
+            WorkspaceMutation::ListSaved {
+                create,
+                select_view,
+                archive,
+                result: Ok((mut list, _)),
+            } => {
+                let id = list.id;
+                if let Some((archived, archive_mode)) = archive {
+                    list.archived = Some(archived);
+                    list.archive_mode = Some(archive_mode);
+                }
+                let mode = ViewMode::from_api(list.view_mode.as_deref());
+                if let Some(existing) = self.lists.iter_mut().find(|list| list.id == id) {
+                    *existing = list;
+                } else {
+                    self.lists.push(list);
+                }
+                sort_lists_for_tui(&mut self.lists);
+                self.selected_list = self
+                    .lists
+                    .iter()
+                    .position(|list| list.id == id)
+                    .unwrap_or(0);
+                if create {
+                    self.pending_open_list_id = Some(id);
+                }
+                if select_view {
+                    self.content_mode = mode;
+                    if self.mode != ViewMode::Lists {
+                        self.mode = mode;
+                    }
+                }
+                self.list_settings = None;
+                self.set_status_text(if create {
+                    tr_args("cli-list-created", &[("id", id.to_string())])
+                } else {
+                    tr("cli-list-updated")
+                });
+                self.reload_lists_background();
+            }
+            WorkspaceMutation::ListDeleted {
+                list_id,
+                result: Ok(_),
+            } => {
+                self.lists.retain(|list| list.id != list_id);
+                self.items_cache.remove(&list_id);
+                self.selected_list = self.selected_list.min(self.lists.len().saturating_sub(1));
+                self.list_settings = None;
+                self.load_items_for_selected_list(false);
+                self.set_status_text(tr("cli-list-deleted"));
+            }
+            WorkspaceMutation::FolderSaved { result: Ok(folder) } => {
+                if let Some(existing) = self.folders.iter_mut().find(|entry| entry.id == folder.id)
+                {
+                    *existing = folder;
+                } else {
+                    self.folders.push(folder);
+                }
+                self.folders
+                    .sort_by(|left, right| left.name.cmp(&right.name));
+                self.folders_loaded = true;
+                self.editor = None;
+                self.set_status_text(tr("cli-folder-updated"));
+            }
+            WorkspaceMutation::FolderDeleted {
+                folder_id,
+                result: Ok(_),
+            } => {
+                self.folders.retain(|folder| folder.id != folder_id);
+                for list in &mut self.lists {
+                    if list.folder_id == Some(folder_id) {
+                        list.folder_id = None;
+                        list.folder_name = None;
+                    }
+                }
+                self.list_settings = None;
+                self.set_status_text(tr("cli-folder-deleted"));
+            }
+            WorkspaceMutation::ViewModeSaved {
+                list_id,
+                result: Ok(updated),
+                ..
+            } => {
+                if let Some(list) = self.lists.iter_mut().find(|list| list.id == list_id) {
+                    *list = updated;
+                }
+                self.set_status_text(tr("cli-list-updated"));
+            }
+            WorkspaceMutation::ListSaved {
+                result: Err(error), ..
+            }
+            | WorkspaceMutation::ListDeleted {
+                result: Err(error), ..
+            }
+            | WorkspaceMutation::FolderSaved { result: Err(error) }
+            | WorkspaceMutation::FolderDeleted {
+                result: Err(error), ..
+            } => {
+                self.set_error_status(error);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl ViewMode {
+    pub(crate) fn from_api(value: Option<&str>) -> Self {
+        match value {
+            Some("board") => Self::Kanban,
+            Some("calendar") => Self::Calendar,
+            _ => Self::List,
+        }
+    }
+
+    pub(crate) fn api_value(self) -> &'static str {
+        match self {
+            Self::Kanban => "board",
+            Self::Calendar => "calendar",
+            _ => "list",
+        }
+    }
+}
+
+pub(crate) fn handle_list_settings_mouse(app: &mut App, mouse: MouseEvent, area: Rect) {
+    if !matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+        return;
+    }
+    let (outer, inner) = centered_popup(area, 56, 88, 14, 16);
+    if !rect_contains(outer, mouse.column, mouse.row) {
+        app.list_settings = None;
+        return;
+    }
+    let row = mouse.row.saturating_sub(inner.y);
+    match row {
+        2 => {
+            if let Some(state) = app.list_settings.as_mut() {
+                state.cursor = state.name.len();
+            }
+        }
+        4 => app.handle_list_settings_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::empty())),
+        5 => app.handle_list_settings_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::empty())),
+        6 => app.handle_list_settings_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::empty())),
+        7 => app.handle_list_settings_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::empty())),
+        _ => {}
+    }
+}
+
+pub(crate) fn draw_list_settings(frame: &mut Frame<'_>, app: &App) {
+    let Some(state) = app.list_settings.as_ref() else {
+        return;
+    };
+    let (outer, inner) = centered_popup(frame.area(), 56, 88, 14, 16);
+    let content_width = inner.width.max(1) as usize;
+    frame.render_widget(Clear, outer);
+    frame.render_widget(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(ACCENT))
+            .style(Style::default().bg(SURFACE_BG))
+            .title(tr("tui-list-settings-title")),
+        outer,
+    );
+    let title = if state.mode == ListDialogMode::CreateList {
+        tr("tui-list-create")
+    } else {
+        tr("tui-list-edit")
+    };
+    let folder = state.folder_id.and_then(|id| {
+        app.folders
+            .iter()
+            .find(|folder| folder.id == id)
+            .map(|folder| folder.name.as_str())
+    });
+    let cursor = state.cursor.min(state.name.len());
+    let rows = vec![
+        Line::from(title),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled(
+                format!("{}: ", tr("label-name").trim_end_matches(':')),
+                Style::default().fg(MUTED_TEXT),
+            ),
+            Span::styled(
+                format!("{}▏{}", &state.name[..cursor], &state.name[cursor..]),
+                Style::default().fg(Color::White).bg(FIELD_BG),
+            ),
+        ]),
+        Line::from(format!(
+            "{}: {}",
+            tr("label-folder-id"),
+            folder.unwrap_or("-")
+        )),
+        Line::from(format!(
+            "{}: {}",
+            tr("label-view"),
+            view_mode_title(state.view_mode)
+        )),
+        Line::from(format!(
+            "{}: {}",
+            tr("tui-archive-label"),
+            if state.archived {
+                tr("label-on")
+            } else {
+                tr("label-off")
+            }
+        )),
+        Line::from(format!(
+            "{}: {}",
+            tr("tui-archive-mode-label"),
+            if state.archive_mode == "until_activity" {
+                tr("tui-archive-until-activity")
+            } else {
+                tr("tui-archive-permanent")
+            }
+        )),
+        Line::from(""),
+        Line::from(tr("tui-list-settings-shortcuts")),
+        Line::from(tr("tui-list-settings-management")),
+    ];
+    let mut rows = rows;
+    let help_start = rows.len().saturating_sub(2);
+    let shortcuts = rows[help_start].to_string();
+    let management = rows[help_start + 1].to_string();
+    let mut wrapped = interaction::wrap_display_lines(&shortcuts, content_width);
+    wrapped.extend(interaction::wrap_display_lines(&management, content_width));
+    rows.splice(help_start.., wrapped.into_iter().map(Line::from));
+    frame.render_widget(Paragraph::new(rows).wrap(Wrap { trim: true }), inner);
+}
+
+fn view_mode_title(mode: ViewMode) -> String {
+    match mode {
+        ViewMode::List | ViewMode::Lists => tr("view-list"),
+        ViewMode::Kanban => tr("view-board"),
+        ViewMode::Calendar => tr("view-calendar"),
+    }
+}

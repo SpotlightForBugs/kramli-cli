@@ -86,17 +86,24 @@ kramli -i
 Controls:
 
 ```text
-q              quit
+q              quit; confirm if the current editor has unsaved changes
 Tab / Shift+Tab switch mode (list / board / calendar)
 1, 2, 3        switch mode directly
-Arrow keys     move selection
+l              open the full-width list menu; Enter returns to the work view
+Arrow keys     move selection or the text cursor in the editor
 Enter          load list (left pane) or open editor (right pane)
-e              open item editor
-Ctrl+S         save in editor
+a              quick capture: enter text once, then save
+e              grouped item editor with content, schedule, organization, and health fields
+Ctrl+P or :    searchable action palette
+Ctrl+S         save in the background; failed saves retain the editor text
+Esc            close a dialog; confirm before discarding edits
+Alt+Up/Down    cycle choices or complete tags (Ctrl+Up/Down also works)
 Space          toggle done for selected item
 r              refresh lists/items
 Mouse click    tabs, lists, cards, calendar rows, action buttons, editor controls
 ```
+
+The item editor includes parent item ID, assignee IDs, color, and reminder days before. Empty reminder fields are sent as cleared values. Recurrence, archive, and view-mode settings are editable from the list settings dialog (`s`). Deletes and discarded edits require confirmation. Narrow terminals use a list menu instead of a fixed side rail; wide terminals show the list rail, work queue, and inspector. Board, calendar, notes, comments, attachments, and terminal image fallbacks use the existing views. The TUI pre-caches list data for instant startup and refreshes in the background.
 
 Notes:
 
@@ -109,8 +116,10 @@ Notes:
 - Viewing a list sends the cross-device handoff automatically. Manual handoff is also available with `kramli handoff`.
 - Image protocol detection runs automatically; no user setup is required.
 - Press `P` or choose `Attach` in the footer to upload an image to the selected item. Enter a local path in the attachment editor; the item list reloads after a successful upload.
-- Select a plain-text note and press `e` or `Enter` to edit it. `Enter` adds a line and `Ctrl+S` saves. If saving fails, the editor keeps the unsaved text.
-- Notes with formatting or embedded content remain visible but read-only in the TUI. Edit those notes in the web or mobile app.
+- Select a note and press `e` or `Enter` to open the Quill-style rich-text editor. Click to place the cursor or drag to select. The bottom toolbar provides bold, italic, underline, `H1`, `H2`, bullet and numbered lists, quote, code block, and links.
+- `Ctrl` or `Cmd` with `B`, `I`, or `U` formats text; `C`, `X`, and `V` use the system clipboard; `Z` and `Y` undo and redo. `Ctrl+S`/`Cmd+S` saves in the background without closing. `Ctrl+Enter`/`Cmd+Enter` saves and closes only after a successful, conflict-free response. `Esc` closes with confirmation for unsaved changes. `Tab` and arrow keys reach the toolbar.
+- Rich notes with formatting and embedded content are fully editable; unknown Delta attributes and embeds are preserved.
+- Mermaid code blocks show editable source above a local preview when `mmdc` from [`@mermaid-js/mermaid-cli`](https://github.com/mermaid-js/mermaid-cli) and a local Chromium-compatible browser are installed. The preview uses the terminal's graphics protocol or Unicode half blocks. If either dependency is unavailable or rendering fails, the source remains visible. No cloud renderer is used, and nothing is downloaded at render time. Override discovery with `KRAMLI_MERMAID_CLI`, `KRAMLI_MERMAID_CONFIG`, `KRAMLI_MERMAID_PUPPETEER_CONFIG`, or `KRAMLI_MERMAID_CHROME`.
 - Force a specific inline image protocol with `KRAMLI_TUI_IMAGE_PROTOCOL`:
   - `imgcat` / `iterm2`
   - `kitty`
@@ -118,7 +127,7 @@ Notes:
   - `halfblocks`
   - `auto` (default) or `off`
 - Inline Bootstrap icon color follows `KRAMLI_TUI_THEME=light|dark` or `KRAMLI_TUI_ICON_COLOR=#1f4f8f`.
-- Bootstrap list icons, in the TUI and in plain command output, are loaded only after you approve the first-run prompt. Override with `KRAMLI_BOOTSTRAP_ICONS=1` or `KRAMLI_BOOTSTRAP_ICONS=0`.
+- List and toolbar icons always use locally bundled SVG artwork. The toolbar uses readable text and Unicode symbols when the terminal cannot display inline graphics. No consent prompt, download, or icon opt-out is required.
 
 Create an API key at [kramli.de/settings#api-keys](https://kramli.de/settings#api-keys) if you prefer `kramli login --api-key`.
 
@@ -156,8 +165,8 @@ The API key and the server URL are stored together in one OS keychain entry, so 
 
 - Default/fallback language is English (`en`).
 - Locale priority: `KRAMLI_LANG` -> profile language (`/api/profile.lang`) -> `LC_ALL` -> `LC_MESSAGES` -> `LANG` -> `en`.
-- Supported language codes: `en`, `de`, `fr`, `es`, `it`, `nl`, `pl`, `pt`, `ru`, `tr`, `uk`, `ar`, `ja`, `ko`, `zh`.
-- Icon style for terminal output: plain commands such as `lists list`, `lists show`, `folders list`, and `search` draw the same Bootstrap icon images as the TUI when Bootstrap icons are enabled, stdout is a terminal, and the terminal speaks the iTerm2 or Kitty image protocol (not inside tmux or screen). Otherwise they print text labels. Set `KRAMLI_ICON_STYLE=label`, `emoji`, or `raw` to force a text style; `KRAMLI_TUI_IMAGE_PROTOCOL=off` also disables the images.
+- Supported language codes: `en`, `de`, `fr`, `es`, `it`, `nl`, `pl`, `pt`, `ru`, `tr`, `uk`, `ar`, `ja`, `ko`, `zh`, `fa`.
+- Icon style for terminal output: plain commands such as `lists list`, `lists show`, `folders list`, and `search` always draw the same locally bundled icons as the TUI when stdout is a terminal and speaks the iTerm2, Kitty, or Sixel image protocol (not inside tmux or screen). Text fallbacks use official vendored Bootstrap font codepoints, never emoji substitutes. Set `KRAMLI_ICON_STYLE=label` (or `text`) for bracketed names, `raw` for raw icon identifiers, or `font` (default) for font codepoints; legacy `emoji` also selects `font`. `KRAMLI_TUI_IMAGE_PROTOCOL=off` disables inline images and uses the text fallback. No runtime downloads are used.
 
 Examples:
 
@@ -165,7 +174,7 @@ Examples:
 KRAMLI_LANG=de kramli status
 KRAMLI_LANG=fr kramli lists list
 KRAMLI_LANG=pt_BR kramli profile
-KRAMLI_ICON_STYLE=emoji kramli lists list
+KRAMLI_ICON_STYLE=label kramli lists list
 ```
 
 Check for a new CLI release manually:
@@ -180,19 +189,16 @@ Enable automatic daily update checks (disabled by default):
 KRAMLI_AUTO_UPDATE_CHECK=1 kramli status
 ```
 
-On first interactive use, Kramli asks two quick questions:
+On first interactive use, Kramli asks whether to send anonymous crash and hang reports. Reports are scrubbed before sending and do not include OS usernames, IP addresses, hostnames, request bodies, or API credentials. This telemetry preference is independent of the always-on bundled icon artwork, which needs no consent or opt-out.
 
-- Send anonymous crash and hang reports? This helps catch broken releases. Reports are scrubbed before sending and do not include OS usernames, IP addresses, hostnames, request bodies, or API credentials.
-- Load Bootstrap list icons in the TUI? If enabled, the TUI may fetch SVG icons from `https://icons.getbootstrap.com`.
+Sentry error reports and performance traces are scrubbed again at the transport boundary. This includes transaction and span fields, so metadata such as note content, Delta operations, links, headers, user details, and other free-form payload data is not sent. Only low-cardinality operation names, outcomes, versions, timings, and allow-listed numeric diagnostics are retained. Local icon artwork and Mermaid rendering remain entirely offline.
 
-Your answers are saved locally. Machine-readable commands such as `--json`, `batch`, `mcp`, and completions never stop for prompts.
+Your answer is saved locally. Machine-readable commands such as `--json`, `batch`, `mcp`, and completions never stop for prompts.
 
 You can also override the saved choices with environment variables:
 
 - Enable crash and hang reports: `KRAMLI_TELEMETRY=1`
 - Disable crash and hang reports: `KRAMLI_TELEMETRY=0`, `KRAMLI_NO_TELEMETRY=1`, or `DO_NOT_TRACK=1`
-- Enable Bootstrap icons: `KRAMLI_BOOTSTRAP_ICONS=1`
-- Disable Bootstrap icons: `KRAMLI_BOOTSTRAP_ICONS=0`
 
 Example:
 
@@ -200,7 +206,7 @@ Example:
 KRAMLI_TELEMETRY=0 kramli status
 ```
 
-Boolean env vars accept `1`, `true`, `on`, or `yes` to enable and `0`, `false`, `off`, or `no` to disable. Bootstrap icons also support the aliases `KRAMLI_TUI_BOOTSTRAP_ICONS` and `KRAMLI_LOAD_BOOTSTRAP_ICONS`.
+Boolean env vars accept `1`, `true`, `on`, or `yes` to enable and `0`, `false`, `off`, or `no` to disable.
 
 ## Image attachments
 
@@ -212,7 +218,7 @@ The MCP tool `upload_item_attachment` is disabled by default. Enable it explicit
 
 `lists create --type note --note-content <TEXT>` creates a note. `lists show` returns or prints its content. `lists update --note-content <TEXT>` replaces a plain note, and an empty value clears it. A list's type is fixed when the list is created.
 
-Before updating a note, the CLI reads its current Delta and version. It sends a versioned update only when the Delta contains plain text that can be preserved exactly. Notes with formatting, embeds, malformed operations, or ambiguous trailing whitespace are rejected instead of flattened.
+Before updating a note, the CLI reads its current Delta and version. The Quill-style editor edits the canonical Delta directly; Markdown is only a projection. Non-overlapping live edits merge automatically; overlapping changes show a conflict view with local, server, and merged choices.
 
 MCP clients can use `create_list` and `update_list`. `create_list` accepts `list_type: "note"` and `note_content`. `update_list` omits `list_type` because list types are immutable. Note updates perform the same GET plus versioned PUT used by the raw CLI and TUI.
 
@@ -228,6 +234,44 @@ kramli invite accept https://kram.li/i/<TOKEN> --confirm
 Inspection performs a read only. Acceptance proceeds only when inspection resolves to an explicit `accept` action; an unresolved or invalid invite is never posted.
 
 MCP clients must call `inspect_invite` first. Call `accept_invite` only when the inspection result is resolved and its action is `accept`, passing the same token with `confirmed: true`. Confirmation is mandatory and the token must come from the inspected invite; `accept_invite` rechecks the invite before sending the mutation.
+
+## Natural-language dates
+
+`--due` and `--planned` accept ISO dates (`2026-12-31`), day words (`today`, `morgen`, `übermorgen`), and natural-language phrases in the account's locale:
+
+```bash
+kramli items add <LIST_ID> "Zahnarzt" --planned "nächsten Freitag um 14:30"
+kramli items add <LIST_ID> "Milch" --due "morgen"
+kramli items update <ID> --due "in zwei Wochen"
+```
+
+Phrases are resolved by the server through Duckling. ISO dates and day words are fast and work offline. If Duckling is unavailable or cannot read a phrase, the command fails without saving a different date.
+
+## Calendar
+
+```bash
+kramli calendar range --from today --to tomorrow
+kramli calendar sources
+kramli calendar feeds list
+kramli calendar feeds create "https://example.com/cal.ics" --name "Feiertage"
+kramli calendar feeds update <ID> --enabled false
+kramli calendar feeds delete <ID> --yes
+kramli calendar schedule <ITEM_ID> --due 2027-01-15 --due-time 09:00
+```
+
+`calendar range` returns items and external feed events in the date window. `calendar sources` lists toggleable calendar sources. `calendar schedule` moves an item's due or planned date with optimistic locking (`--revision`).
+
+## Keyboard shortcuts
+
+The TUI shows platform-native modifier labels:
+
+| Platform | Control | Alt | Example |
+|---|---|---|---|
+| macOS | ⌃ | ⌥ | ⌃S, ⌃P |
+| Linux (de) | Strg+ | Alt+ | Strg+S |
+| Linux/Windows | Ctrl+ | Alt+ | Ctrl+S |
+
+Remap any action with `KRAMLI_TUI_KEY_<ACTION>`, for example `KRAMLI_TUI_KEY_ADD=n kramli -i`. The parser accepts `ctrl`, `strg`, `cmd`, `command`, `super`, `win`, `opt`, `option`, `meta`, `alt`, `shift`, `umschalt`, and arrow keys (`up`, `down`, `left`, `right`). Set `KRAMLI_TUI_KEY_STYLE=text` on macOS to prefer `Ctrl+` over `⌃`.
 
 ## License
 

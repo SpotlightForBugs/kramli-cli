@@ -1,0 +1,656 @@
+//! Local Mermaid-to-SVG rendering and terminal image preparation.
+//!
+//! The optional `@mermaid-js/mermaid-cli` executable runs against a local
+//! Chromium installation. Nothing is downloaded or sent to a rendering service.
+//! If the executable or browser is unavailable, callers retain the source view.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use image::{load_from_memory, DynamicImage};
+use ratatui::layout::Rect;
+use ratatui_image::picker::{Picker, ProtocolType};
+use ratatui_image::protocol::StatefulProtocol;
+use ratatui_image::{Resize, ResizeEncodeRender};
+
+const MAX_SOURCE_BYTES: usize = 128 * 1024;
+const MAX_SVG_BYTES: usize = 8 * 1024 * 1024;
+const MAX_DIMENSION: u32 = 4096;
+const RENDER_TIMEOUT: Duration = Duration::from_secs(15);
+const COMMAND_ENV: &str = "KRAMLI_MERMAID_CLI";
+const PUPPETEER_ENV: &str = "KRAMLI_MERMAID_PUPPETEER_CONFIG";
+const CHROME_ENV: &str = "KRAMLI_MERMAID_CHROME";
+const CONFIG_ENV: &str = "KRAMLI_MERMAID_CONFIG";
+const EDITOR_BACKGROUND: &str = "#121c27";
+
+pub(crate) fn looks_like_mermaid(source: &str) -> bool {
+    let source = source.trim_start();
+    [
+        "graph ",
+        "graph\n",
+        "flowchart ",
+        "flowchart\n",
+        "sequenceDiagram",
+        "classDiagram",
+        "stateDiagram",
+        "erDiagram",
+        "gantt",
+        "pie",
+        "mindmap",
+        "timeline",
+    ]
+    .iter()
+    .any(|prefix| source.starts_with(prefix))
+}
+
+struct MermaidRequest {
+    source: String,
+    area: Rect,
+    picker: Picker,
+    protocol: Option<StatefulProtocol>,
+}
+
+struct MermaidResult {
+    source: String,
+    area: Rect,
+    result: Result<StatefulProtocol, String>,
+}
+
+/// Owns rendering jobs and ready-to-draw protocols. Blocking process and image
+/// work happens on its worker thread, never in Ratatui's draw closure.
+pub(crate) struct MermaidRenderer {
+    requests: mpsc::Sender<MermaidRequest>,
+    results: mpsc::Receiver<MermaidResult>,
+    dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    images: HashMap<String, StatefulProtocol>,
+    encoded_areas: HashMap<String, Rect>,
+    failed: HashSet<String>,
+    pending: HashMap<String, Rect>,
+    recent: VecDeque<String>,
+    owner: Option<u64>,
+}
+
+const MAX_CACHED_IMAGES: usize = 8;
+
+impl Default for MermaidRenderer {
+    fn default() -> Self {
+        let (request_tx, request_rx) = mpsc::channel::<MermaidRequest>();
+        let (result_tx, result_rx) = mpsc::channel::<MermaidResult>();
+        let dirty = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_dirty = std::sync::Arc::clone(&dirty);
+        std::thread::Builder::new()
+            .name("kramli-mermaid".to_string())
+            .spawn(move || {
+                while let Ok(request) = request_rx.recv() {
+                    let MermaidRequest {
+                        source,
+                        area,
+                        picker,
+                        protocol,
+                    } = request;
+                    let result = render_request(&source, area, &picker, protocol);
+                    if result_tx
+                        .send(MermaidResult {
+                            source,
+                            area,
+                            result,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    worker_dirty.store(true, std::sync::atomic::Ordering::Release);
+                }
+            })
+            .expect("Mermaid worker thread should start");
+        Self {
+            requests: request_tx,
+            results: result_rx,
+            dirty,
+            images: HashMap::new(),
+            encoded_areas: HashMap::new(),
+            failed: HashSet::new(),
+            pending: HashMap::new(),
+            recent: VecDeque::new(),
+            owner: None,
+        }
+    }
+}
+
+fn render_request(
+    source: &str,
+    area: Rect,
+    picker: &Picker,
+    protocol: Option<StatefulProtocol>,
+) -> Result<StatefulProtocol, String> {
+    let mut protocol = match protocol {
+        Some(protocol) => protocol,
+        None => {
+            let svg = render_with_mermaid_cli(source)?;
+            let image = rasterize_svg(&svg)?;
+            picker.new_resize_protocol(image)
+        }
+    };
+    let resize = Resize::Fit(None);
+    let mut size = protocol.size_for(resize.clone(), area.into());
+    if picker.protocol_type() == ProtocolType::Halfblocks {
+        size.width = size.width.saturating_mul(2).min(area.width);
+        protocol.resize_encode(&Resize::Scale(None), size);
+    } else {
+        protocol.resize_encode(&resize, size);
+    }
+    if let Some(result) = protocol.last_encoding_result() {
+        result.map_err(|error| error.to_string())?;
+    }
+    Ok(protocol)
+}
+
+impl MermaidRenderer {
+    pub(crate) fn set_owner(&mut self, owner: Option<u64>) {
+        if self.owner == owner {
+            return;
+        }
+        self.owner = owner;
+        self.pending.clear();
+        self.images.clear();
+        self.encoded_areas.clear();
+        self.failed.clear();
+        self.recent.clear();
+        while self.results.try_recv().is_ok() {}
+    }
+
+    fn remember(&mut self, source: &str) {
+        self.recent.retain(|recent| recent != source);
+        self.recent.push_back(source.to_string());
+        while self.recent.len() > MAX_CACHED_IMAGES {
+            let Some(oldest) = self.recent.pop_front() else {
+                break;
+            };
+            if self.pending.contains_key(&oldest) {
+                self.recent.push_back(oldest);
+                if self
+                    .recent
+                    .iter()
+                    .all(|source| self.pending.contains_key(source))
+                {
+                    break;
+                }
+                continue;
+            }
+            self.images.remove(&oldest);
+            self.encoded_areas.remove(&oldest);
+            self.failed.remove(&oldest);
+        }
+    }
+
+    /// Move completed worker results into the UI-owned cache.
+    pub(crate) fn refresh(&mut self) {
+        self.dirty
+            .store(false, std::sync::atomic::Ordering::Release);
+        while let Ok(completed) = self.results.try_recv() {
+            if !self.pending.contains_key(&completed.source) {
+                continue;
+            }
+            self.pending.remove(&completed.source);
+            self.remember(&completed.source);
+            match completed.result {
+                Ok(protocol) => {
+                    self.failed.remove(&completed.source);
+                    self.encoded_areas
+                        .insert(completed.source.clone(), completed.area);
+                    self.images.insert(completed.source, protocol);
+                }
+                Err(_) => {
+                    self.images.remove(&completed.source);
+                    self.encoded_areas.remove(&completed.source);
+                    self.failed.insert(completed.source);
+                }
+            }
+        }
+    }
+
+    /// Return an already encoded image, or schedule work and retain the source
+    /// fallback until a later redraw. `Picker` is cheap to clone and carries
+    /// the terminal protocol and font geometry needed by the worker.
+    pub(crate) fn image(
+        &mut self,
+        source: &str,
+        picker: &Picker,
+        area: Rect,
+    ) -> Option<&mut StatefulProtocol> {
+        self.refresh();
+        if area.width == 0
+            || area.height == 0
+            || source.len() > MAX_SOURCE_BYTES
+            || self.failed.contains(source)
+        {
+            return None;
+        }
+        if self.pending.contains_key(source) {
+            return None;
+        }
+        if !self.images.contains_key(source)
+            && !self.pending.is_empty()
+            && self.recent.len() >= MAX_CACHED_IMAGES
+        {
+            return None;
+        }
+        if self.encoded_areas.get(source) == Some(&area) {
+            self.remember(source);
+            return self.images.get_mut(source);
+        }
+
+        let protocol = self.images.remove(source);
+        self.encoded_areas.remove(source);
+        let request = MermaidRequest {
+            source: source.to_string(),
+            area,
+            picker: picker.clone(),
+            protocol,
+        };
+        if self.requests.send(request).is_err() {
+            self.failed.insert(source.to_string());
+            return None;
+        }
+        self.pending.insert(source.to_string(), area);
+        self.remember(source);
+        None
+    }
+
+    #[cfg(test)]
+    pub(crate) fn failed(&self, source: &str) -> bool {
+        self.failed.contains(source)
+    }
+
+    pub(crate) fn needs_redraw(&mut self) -> bool {
+        self.dirty.load(std::sync::atomic::Ordering::Acquire) || !self.pending.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_for_completion(&mut self) {
+        let completed = self
+            .results
+            .recv_timeout(Duration::from_secs(18))
+            .expect("Mermaid worker should finish before the test timeout");
+        match completed.result {
+            Ok(protocol) => {
+                self.pending.remove(&completed.source);
+                self.encoded_areas
+                    .insert(completed.source.clone(), completed.area);
+                self.images.insert(completed.source, protocol);
+            }
+            Err(_) => {
+                self.pending.remove(&completed.source);
+                self.failed.insert(completed.source);
+            }
+        }
+    }
+}
+
+/// Render through a caller-provided executable for deterministic integration tests.
+pub(crate) fn render_with_executable(
+    executable: &std::path::Path,
+    source: &str,
+) -> Result<Vec<u8>, String> {
+    if source.trim().is_empty() || source.len() > MAX_SOURCE_BYTES {
+        return Err("empty or oversized Mermaid source".to_string());
+    }
+    if executable.is_absolute() && !executable.is_file() {
+        return Err(format!("Mermaid CLI not found: {}", executable.display()));
+    }
+    if executable.is_absolute() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if !std::fs::metadata(executable)
+                .map(|metadata| metadata.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false)
+            {
+                return Err(format!(
+                    "Mermaid CLI is not executable: {}",
+                    executable.display()
+                ));
+            }
+        }
+    }
+    let mut command = Command::new(executable);
+    command
+        .args([
+            "--quiet",
+            "--input",
+            "-",
+            "--output",
+            "-",
+            "--theme",
+            "dark",
+            "--backgroundColor",
+            EDITOR_BACKGROUND,
+        ])
+        .args(mermaid_config_arguments()?)
+        .args(puppeteer_arguments()?)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command.spawn().map_err(|error| error.to_string())?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or("Mermaid CLI stdin is unavailable")?;
+    let source_bytes = source.as_bytes().to_vec();
+    let (input_tx, input_rx) = mpsc::channel();
+    let input = std::thread::spawn(move || {
+        let result = stdin.write_all(&source_bytes);
+        drop(stdin);
+        let _ = input_tx.send(result);
+    });
+    let stdout = read_bounded(
+        child
+            .stdout
+            .take()
+            .ok_or("Mermaid CLI stdout is unavailable")?,
+        (MAX_SVG_BYTES + 1) as u64,
+    );
+    let stderr = read_bounded(
+        child
+            .stderr
+            .take()
+            .ok_or("Mermaid CLI stderr is unavailable")?,
+        64 * 1024 + 1,
+    );
+
+    let deadline = Instant::now() + RENDER_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(error) => {
+                terminate_process_tree(&mut child);
+                let _ = child.wait();
+                let _ = input.join();
+                let _ = stdout.join();
+                let _ = stderr.join();
+                return Err(error.to_string());
+            }
+        }
+        if Instant::now() >= deadline {
+            terminate_process_tree(&mut child);
+            let _ = child.wait();
+            let _ = input.join();
+            let _ = stdout.join();
+            let _ = stderr.join();
+            return Err("Mermaid rendering timed out".to_string());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    if input_rx.recv_timeout(RENDER_TIMEOUT).is_err() {
+        terminate_process_tree(&mut child);
+        let _ = child.wait();
+        let _ = stdout.join();
+        let _ = stderr.join();
+        let _ = input.join();
+        return Err("could not send Mermaid source".to_string());
+    }
+    let _ = input.join();
+    let (output, stderr_output) = match (stdout.join(), stderr.join()) {
+        (Ok(Ok(output)), Ok(Ok(error_output))) => (output, error_output),
+        _ => {
+            terminate_process_tree(&mut child);
+            let _ = child.wait();
+            return Err("could not read Mermaid output".to_string());
+        }
+    };
+    if output.len() > MAX_SVG_BYTES || stderr_output.len() > 64 * 1024 {
+        return Err("Mermaid output is too large".to_string());
+    }
+    if !status.success() {
+        return Err(String::from_utf8_lossy(&stderr_output)
+            .lines()
+            .take(3)
+            .collect::<Vec<_>>()
+            .join(" "));
+    }
+    let start = output
+        .windows(4)
+        .position(|bytes| bytes == b"<svg")
+        .ok_or("Mermaid CLI returned no SVG")?;
+    if output.len() - start > MAX_SVG_BYTES {
+        return Err("Mermaid SVG is too large".to_string());
+    }
+    Ok(output[start..].to_vec())
+}
+
+fn read_bounded(
+    reader: impl Read + Send + 'static,
+    limit: u64,
+) -> std::thread::JoinHandle<std::io::Result<Vec<u8>>> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        reader.take(limit).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    })
+}
+
+fn terminate_process_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        // The child leads a new process group, so this also stops Chromium.
+        let _ = Command::new("kill")
+            .args(["-KILL", &format!("-{}", child.id())])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &child.id().to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+}
+
+fn render_with_mermaid_cli(source: &str) -> Result<Vec<u8>, String> {
+    render_with_executable(&mermaid_executable(), source)
+}
+
+fn mermaid_executable() -> PathBuf {
+    std::env::var_os(COMMAND_ENV)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("mmdc"))
+}
+
+fn mermaid_config_arguments() -> Result<Vec<String>, String> {
+    if let Some(path) = std::env::var_os(CONFIG_ENV) {
+        return Ok(vec![
+            "--configFile".into(),
+            path.to_string_lossy().into_owned(),
+        ]);
+    }
+    let root = std::env::temp_dir().join(format!("kramli-mermaid-{}", std::process::id()));
+    std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
+    let path = root.join("config.json");
+    std::fs::write(
+        &path,
+        concat!(
+            "{\"htmlLabels\":false,\"flowchart\":{\"htmlLabels\":false},",
+            "\"themeVariables\":{",
+            "\"background\":\"#121c27\",\"primaryColor\":\"#203e5a\",",
+            "\"mainBkg\":\"#203e5a\",\"primaryTextColor\":\"#ebf0f5\",",
+            "\"primaryBorderColor\":\"#7ec8ff\",\"nodeBorder\":\"#7ec8ff\",",
+            "\"lineColor\":\"#7ec8ff\",\"textColor\":\"#ebf0f5\"}}\n"
+        ),
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(vec![
+        "--configFile".into(),
+        path.to_string_lossy().into_owned(),
+    ])
+}
+
+fn puppeteer_arguments() -> Result<Vec<String>, String> {
+    if let Some(path) = std::env::var_os(PUPPETEER_ENV) {
+        return Ok(vec![
+            "--puppeteerConfigFile".to_string(),
+            path.to_string_lossy().into_owned(),
+        ]);
+    }
+    let executable =
+        chrome_executable().ok_or("no local Chromium browser found; set KRAMLI_MERMAID_CHROME")?;
+    let root = std::env::temp_dir().join(format!("kramli-mermaid-{}", std::process::id()));
+    let path = root.join("puppeteer.json");
+    std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
+    let config = format!(
+        "{{\"executablePath\":{},\"args\":[\"--disable-dev-shm-usage\",\"--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost\"]}}\n",
+        serde_json::to_string(&executable.to_string_lossy()).unwrap_or_default()
+    );
+    std::fs::write(&path, config).map_err(|error| error.to_string())?;
+    Ok(vec![
+        "--puppeteerConfigFile".to_string(),
+        path.to_string_lossy().into_owned(),
+    ])
+}
+
+fn chrome_executable() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os(CHROME_ENV).map(PathBuf::from) {
+        return path.is_file().then_some(path);
+    }
+    if cfg!(target_os = "macos") {
+        return [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        ]
+        .iter()
+        .map(PathBuf::from)
+        .find(|candidate| candidate.is_file());
+    }
+    if cfg!(target_os = "windows") {
+        let roots = ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"];
+        let suffixes = [
+            "Google/Chrome/Application/chrome.exe",
+            "Chromium/Application/chrome.exe",
+            "Microsoft/Edge/Application/msedge.exe",
+        ];
+        for root in roots.iter().filter_map(std::env::var_os) {
+            for suffix in suffixes {
+                let candidate = PathBuf::from(&root).join(suffix);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    [
+        "chromium",
+        "chromium-browser",
+        "google-chrome",
+        "google-chrome-stable",
+        "chrome",
+        "msedge",
+    ]
+    .iter()
+    .find_map(|name| executable_in_path(name))
+}
+
+fn executable_in_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for directory in std::env::split_paths(&path) {
+        let candidate = directory.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        #[cfg(windows)]
+        if let Some(extensions) = std::env::var_os("PATHEXT") {
+            for extension in extensions.to_string_lossy().split(';') {
+                let candidate = directory.join(format!("{name}{extension}"));
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn rasterize_svg(svg: &[u8]) -> Result<DynamicImage, String> {
+    if svg.len() > MAX_SVG_BYTES {
+        return Err("Mermaid SVG is too large".to_string());
+    }
+    let mut options = resvg::usvg::Options::default();
+    options.image_href_resolver.resolve_string = Box::new(|_, _| None);
+    options.fontdb_mut().load_system_fonts();
+    let tree = resvg::usvg::Tree::from_data(svg, &options).map_err(|error| error.to_string())?;
+    let size = tree.size();
+    let (width, height) = (size.width().ceil() as u32, size.height().ceil() as u32);
+    if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
+        return Err("invalid Mermaid dimensions".to_string());
+    }
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)
+        .ok_or_else(|| "cannot allocate Mermaid image".to_string())?;
+    pixmap.fill(resvg::tiny_skia::Color::from_rgba8(18, 28, 39, 255));
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::identity(),
+        &mut pixmap.as_mut(),
+    );
+    let png = pixmap.encode_png().map_err(|error| error.to_string())?;
+    load_from_memory(&png).map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[kramli_test_macros::test]
+    fn rasterize_svg_rejects_invalid_content() {
+        assert!(rasterize_svg(b"not an SVG").is_err());
+    }
+
+    #[kramli_test_macros::test]
+    fn renderer_caches_failures_instead_of_respawning() {
+        let mut renderer = MermaidRenderer::default();
+        let source = "flowchart LR\nA-->B";
+        let missing = PathBuf::from("/definitely/missing/mmdc");
+        crate::test_env::with_env_vars(&[(COMMAND_ENV, missing.to_str().unwrap())], || {
+            assert!(renderer
+                .image(source, &Picker::halfblocks(), Rect::new(0, 0, 60, 12))
+                .is_none());
+            renderer.wait_for_completion();
+        });
+        assert!(renderer.failed(source));
+        assert!(renderer
+            .image(source, &Picker::halfblocks(), Rect::new(0, 0, 60, 12))
+            .is_none());
+    }
+
+    #[kramli_test_macros::test]
+    fn executable_returns_only_the_svg_payload() {
+        let script =
+            std::env::temp_dir().join(format!("kramli-mermaid-test-{}", std::process::id()));
+        std::fs::write(&script, "#!/bin/sh\ncat >/dev/null\nprintf '<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"2\" height=\"2\"></svg>'\n")
+            .expect("mock renderer");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let svg = render_with_executable(&script, "flowchart LR\nA-->B").expect("SVG output");
+        assert!(svg.starts_with(b"<svg"));
+        let image = rasterize_svg(&svg).expect("SVG rasterization");
+        assert_eq!((image.width(), image.height()), (2, 2));
+        let _ = std::fs::remove_file(script);
+    }
+}

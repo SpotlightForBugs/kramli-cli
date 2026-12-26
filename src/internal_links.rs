@@ -854,8 +854,6 @@ mod tests {
         let server = tokio::spawn(async move {
             if let Some(ready) = ready {
                 let _ = ready.await;
-            } else {
-                ()
             }
             let mut requests = Vec::new();
             for response in responses {
@@ -901,8 +899,6 @@ mod tests {
         let server = tokio::spawn(async move {
             if let Some(ready) = ready {
                 let _ = ready.await;
-            } else {
-                ()
             }
             let mut requests = Vec::new();
             let mut responses = JoinSet::new();

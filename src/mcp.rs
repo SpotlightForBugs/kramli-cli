@@ -18,6 +18,10 @@ use crate::models::{parse_health_goal_parts, ItemAttributeFilter, ListItem, Shop
 use crate::note::{ensure_task_list, normalize_list_type, safe_update_payload};
 use crate::telemetry;
 
+#[path = "mcp_lifecycle.rs"]
+mod mcp_lifecycle;
+use mcp_lifecycle::{apply_tool_annotations, insert_optional_i64, validate_tool_arguments};
+
 const PROTOCOL_VERSION: &str = "2025-11-25";
 const OPTIONAL_PREVIEW_BUDGET: Duration = Duration::from_millis(1_500);
 
@@ -115,10 +119,23 @@ async fn dispatch_named_tool(
     name: &str,
     args: &Map<String, Value>,
 ) -> Result<Value, String> {
+    if let Some(result) = crate::calendar::dispatch_calendar_tool(api, name, args).await {
+        return result;
+    }
     match name {
         "list_lists" => list_lists(api).await,
         "create_list" => create_list(api, args).await,
         "update_list" => update_list(api, args).await,
+        "delete_list" => delete_list(api, args).await,
+        "list_folders" => list_folders(api).await,
+        "create_folder" => create_folder(api, args).await,
+        "update_folder" => update_folder(api, args).await,
+        "delete_folder" => delete_folder(api, args).await,
+        "list_members" => list_members(api, args).await,
+        "remove_member" => remove_member(api, args).await,
+        "update_member_role" => update_member_role(api, args).await,
+        "undo_list" => undo_list(api, args).await,
+        "redo_list" => redo_list(api, args).await,
         "list_items" => list_items(api, args).await,
         "create_item" => create_item(api, args).await,
         "update_item" => update_item(api, args).await,
@@ -132,6 +149,7 @@ async fn dispatch_named_tool(
         "activity" => activity(api, args).await,
         "list_item_comments" => list_item_comments(api, args).await,
         "add_item_comment" => add_item_comment(api, args).await,
+        "delete_item_comment" => delete_item_comment(api, args).await,
         "invite_member" => invite_member(api, args).await,
         "list_item_attachments" => list_item_attachments(api, args).await,
         "inspect_invite" => inspect_invite(api, args).await,
@@ -162,14 +180,16 @@ async fn handle_tool_call(params: &Value) -> Result<Value, String> {
     span.set_tag("action", mcp_tool_trace_name(name));
     span.set_data_i64("argument.count", args.len() as i64);
 
+    let result = match validate_tool_arguments(name, &args) {
+        Ok(()) if name == "get_item_attachment" => get_item_attachment(&api, &args).await,
+        Ok(()) => dispatch_named_tool(&api, name, &args).await,
+        Err(message) => Err(message),
+    };
     if name == "get_item_attachment" {
-        let result = get_item_attachment(&api, &args).await;
         span.set_status(result.is_ok());
         span.finish();
         return Ok(result.unwrap_or_else(tool_error_result));
     }
-
-    let result = dispatch_named_tool(&api, name, &args).await;
 
     span.set_status(result.is_ok());
     span.finish();
@@ -248,6 +268,16 @@ fn mcp_tool_trace_name(name: &str) -> &'static str {
         "list_lists" => "list_lists",
         "create_list" => "create_list",
         "update_list" => "update_list",
+        "delete_list" => "delete_list",
+        "list_folders" => "list_folders",
+        "create_folder" => "create_folder",
+        "update_folder" => "update_folder",
+        "delete_folder" => "delete_folder",
+        "list_members" => "list_members",
+        "remove_member" => "remove_member",
+        "update_member_role" => "update_member_role",
+        "undo_list" => "undo_list",
+        "redo_list" => "redo_list",
         "list_items" => "list_items",
         "create_item" => "create_item",
         "update_item" => "update_item",
@@ -261,9 +291,17 @@ fn mcp_tool_trace_name(name: &str) -> &'static str {
         "activity" => "activity",
         "list_item_comments" => "list_item_comments",
         "add_item_comment" => "add_item_comment",
+        "delete_item_comment" => "delete_item_comment",
         "invite_member" => "invite_member",
         "list_item_attachments" => "list_item_attachments",
         "get_item_attachment" => "get_item_attachment",
+        "calendar_range" => "calendar_range",
+        "calendar_sources" => "calendar_sources",
+        "list_calendar_feeds" => "list_calendar_feeds",
+        "create_calendar_feed" => "create_calendar_feed",
+        "update_calendar_feed" => "update_calendar_feed",
+        "delete_calendar_feed" => "delete_calendar_feed",
+        "update_item_schedule" => "update_item_schedule",
         "inspect_invite" => "inspect_invite",
         "accept_invite" => "accept_invite",
         _ => "unknown",
@@ -331,10 +369,107 @@ async fn update_list(api: &ApiClient, args: &Map<String, Value>) -> Result<Value
     api.put(&format!("/lists/{id}"), &payload).await
 }
 
+async fn delete_list(api: &ApiClient, args: &Map<String, Value>) -> Result<Value, String> {
+    if optional_bool(args, "confirmed")? != Some(true) {
+        return Err(tr("mcp-delete-list-confirmation-required"));
+    }
+    let id = required_i64(args, "id")?;
+    api.delete(&format!("/lists/{id}")).await
+}
+
+async fn list_folders(api: &ApiClient) -> Result<Value, String> {
+    api.get("/folders").await
+}
+
+async fn create_folder(api: &ApiClient, args: &Map<String, Value>) -> Result<Value, String> {
+    let mut body = Map::new();
+    body.insert(
+        "name".to_string(),
+        Value::String(required_string(args, "name")?),
+    );
+    insert_optional_string(args, &mut body, "icon", "icon")?;
+    insert_optional_string(args, &mut body, "color", "color")?;
+    insert_optional_i64(args, &mut body, "parent_folder_id")?;
+    api.post("/folders", &Value::Object(body)).await
+}
+
+async fn update_folder(api: &ApiClient, args: &Map<String, Value>) -> Result<Value, String> {
+    let id = required_i64(args, "id")?;
+    let mut body = Map::new();
+    insert_optional_string(args, &mut body, "name", "name")?;
+    insert_clearable_string(args, &mut body, "icon", "icon")?;
+    insert_clearable_string(args, &mut body, "color", "color")?;
+    insert_optional_i64(args, &mut body, "parent_folder_id")?;
+    if body.is_empty() {
+        return Err(tr("mcp-no-changes"));
+    }
+    api.put(&format!("/folders/{id}"), &Value::Object(body))
+        .await
+}
+
+async fn delete_folder(api: &ApiClient, args: &Map<String, Value>) -> Result<Value, String> {
+    let id = required_i64(args, "id")?;
+    api.delete(&format!("/folders/{id}")).await
+}
+
+async fn list_members(api: &ApiClient, args: &Map<String, Value>) -> Result<Value, String> {
+    let list_id = required_i64(args, "list_id")?;
+    api.get(&format!("/lists/{list_id}/members")).await
+}
+
+async fn remove_member(api: &ApiClient, args: &Map<String, Value>) -> Result<Value, String> {
+    let list_id = required_i64(args, "list_id")?;
+    let user_id = required_i64(args, "user_id")?;
+    api.delete(&format!("/lists/{list_id}/members/{user_id}"))
+        .await
+}
+
+async fn update_member_role(api: &ApiClient, args: &Map<String, Value>) -> Result<Value, String> {
+    let list_id = required_i64(args, "list_id")?;
+    let user_id = required_i64(args, "user_id")?;
+    let role = required_string(args, "role")?;
+    if !matches!(role.as_str(), "owner" | "admin" | "editor" | "viewer") {
+        return Err(tr_args("mcp-argument-invalid", &[("name", "role".into())]));
+    }
+    let role = if role == "viewer" { "reader" } else { &role };
+    api.patch_json(
+        &format!("/lists/{list_id}/members/{user_id}"),
+        &json!({"role": role}),
+    )
+    .await
+}
+
+async fn undo_list(api: &ApiClient, args: &Map<String, Value>) -> Result<Value, String> {
+    let list_id = required_i64(args, "list_id")?;
+    api.post(&format!("/lists/{list_id}/undo"), &empty_json_object())
+        .await
+}
+
+async fn redo_list(api: &ApiClient, args: &Map<String, Value>) -> Result<Value, String> {
+    let list_id = required_i64(args, "list_id")?;
+    api.post(&format!("/lists/{list_id}/redo"), &empty_json_object())
+        .await
+}
+
 async fn list_items(api: &ApiClient, args: &Map<String, Value>) -> Result<Value, String> {
     let list_id = required_i64(args, "list_id")?;
     let open = optional_bool(args, "open")?.unwrap_or(false);
     let completed = optional_bool(args, "completed")?.unwrap_or(false);
+    for (first, second) in [
+        ("open", "completed"),
+        ("newest", "oldest"),
+        ("untagged", "tag"),
+        ("top_level", "parent_item_id"),
+    ] {
+        let first_set = args.get(first).is_some_and(|value| !value.is_null());
+        let second_set = args.get(second).is_some_and(|value| !value.is_null());
+        if first_set && second_set {
+            return Err(tr_args(
+                "mcp-argument-conflict",
+                &[("first", first.into()), ("second", second.into())],
+            ));
+        }
+    }
     let state = optional_string(args, "state")?.map(|value| value.to_ascii_lowercase());
     let contains = optional_string(args, "contains")?.map(|value| value.to_lowercase());
     let newest = optional_bool(args, "newest")?.unwrap_or(false);
@@ -342,9 +477,14 @@ async fn list_items(api: &ApiClient, args: &Map<String, Value>) -> Result<Value,
     let offset = optional_i64(args, "offset")?
         .map(|value| value.max(0) as usize)
         .filter(|value| *value > 0);
-    let limit = optional_i64(args, "limit")?
-        .map(|value| value.max(0) as usize)
-        .filter(|value| *value > 0);
+    let limit = optional_i64(args, "limit")?;
+    if limit.is_some_and(|value| value < 0) {
+        return Err(tr_args("mcp-argument-invalid", &[("name", "limit".into())]));
+    }
+    if limit == Some(0) {
+        return Ok(json!([]));
+    }
+    let limit = limit.map(|value| value as usize).filter(|value| *value > 0);
     let attribute_filter = item_attribute_filter(api, list_id, args).await?;
     let items: Vec<ListItem> = api.get(&format!("/lists/{list_id}/items")).await?;
 
@@ -606,6 +746,13 @@ async fn add_item_comment(api: &ApiClient, args: &Map<String, Value>) -> Result<
         .await
 }
 
+async fn delete_item_comment(api: &ApiClient, args: &Map<String, Value>) -> Result<Value, String> {
+    let id = required_i64(args, "id")?;
+    let comment_id = required_i64(args, "comment_id")?;
+    api.delete(&format!("/items/{id}/comments/{comment_id}"))
+        .await
+}
+
 async fn invite_member(api: &ApiClient, args: &Map<String, Value>) -> Result<Value, String> {
     let list_id = required_i64(args, "list_id")?;
     let email = required_string(args, "email")?;
@@ -733,12 +880,73 @@ async fn search(api: &ApiClient, args: &Map<String, Value>) -> Result<Value, Str
 
 async fn activity(api: &ApiClient, args: &Map<String, Value>) -> Result<Value, String> {
     let list_id = required_i64(args, "list_id")?;
-    let limit = optional_i64(args, "limit")?
-        .unwrap_or(20)
-        .max(1)
-        .to_string();
-    api.get_query(&format!("/lists/{list_id}/activity"), &[("limit", &limit)])
-        .await
+    let limit = optional_i64(args, "limit")?.unwrap_or(20);
+    if limit <= 0 {
+        return Err(tr_args(
+            "mcp-argument-positive",
+            &[("name", "limit".into())],
+        ));
+    }
+    let before = optional_i64(args, "before")?;
+    if before.is_some_and(|cursor| cursor <= 0) {
+        return Err(tr_args(
+            "mcp-argument-positive",
+            &[("name", "before".into())],
+        ));
+    }
+    let all = optional_bool(args, "all")?.unwrap_or(false);
+    let envelope = optional_bool(args, "envelope")?.unwrap_or(false);
+    let limit_text = limit.to_string();
+    let mut entries = Vec::new();
+    let mut cursor = before;
+    let mut page_info = None;
+    for page in 0..1000 {
+        let mut query = vec![("limit", limit_text.as_str()), ("envelope", "1")];
+        let cursor_text = cursor.map(|value| value.to_string());
+        if let Some(cursor) = cursor_text.as_deref() {
+            query.push(("before", cursor));
+        }
+        let payload: Value = api
+            .get_query(&format!("/lists/{list_id}/activity"), &query)
+            .await?;
+        let Some(data) = payload.get("data").and_then(Value::as_array) else {
+            // Older servers return one bare array with no cursor metadata.
+            return Ok(payload);
+        };
+        entries.extend(data.iter().cloned());
+        page_info = payload.get("page_info").cloned();
+        let next = payload
+            .get("page_info")
+            .and_then(|info| info.get("next_cursor"))
+            .and_then(Value::as_i64)
+            .filter(|cursor| *cursor > 0);
+        if !all || next.is_none() {
+            break;
+        }
+        if next == cursor {
+            return Err(tr("cli-activity-cursor-not-advancing"));
+        }
+        if page == 999 {
+            return Err(tr_args(
+                "cli-activity-incomplete",
+                &[("pages", "1000".into())],
+            ));
+        }
+        cursor = next;
+    }
+    if envelope {
+        let info = page_info.unwrap_or_else(|| json!({}));
+        return Ok(json!({
+            "data": entries,
+            "page_info": {
+                "limit": limit,
+                "count": entries.len(),
+                "next_cursor": info.get("next_cursor").cloned().unwrap_or(Value::Null),
+                "truncated": info.get("truncated").and_then(Value::as_bool).unwrap_or(false),
+            }
+        }));
+    }
+    Ok(Value::Array(entries))
 }
 
 fn required_invite_link(
@@ -859,6 +1067,19 @@ fn tool_user_texts(name: &str, value: &Value) -> Vec<String> {
         "activity" => {
             for entry in value.as_array().into_iter().flatten() {
                 texts.push(crate::output::activity_detail_text(entry.get("detail")));
+            }
+            // A paginated response wraps entries in `data` and adds page
+            // metadata. Preserve that envelope in the tool result while
+            // extracting text from either supported collection shape.
+            for key in ["data", "activity", "activities"] {
+                for entry in value
+                    .get(key)
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    texts.push(crate::output::activity_detail_text(entry.get("detail")));
+                }
             }
         }
         _ => {}
@@ -1323,7 +1544,8 @@ fn content_length(headers: &str) -> Result<usize, String> {
 }
 
 fn tools() -> Vec<Value> {
-    vec![
+    let mut tools = crate::calendar::calendar_tools();
+    tools.extend(vec![
         json!({
             "name": "list_lists",
             "description": tr("mcp-tool-list-lists"),
@@ -1376,6 +1598,129 @@ fn tools() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "delete_list",
+            "description": tr("mcp-tool-delete-list"),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer"},
+                    "confirmed": {
+                        "type": "boolean",
+                        "description": tr("mcp-tool-delete-list-confirmed")
+                    }
+                },
+                "required": ["id", "confirmed"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "list_folders",
+            "description": tr("mcp-tool-list-folders"),
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "create_folder",
+            "description": tr("mcp-tool-create-folder"),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "icon": {"type": "string"},
+                    "color": {"type": "string"},
+                    "parent_folder_id": {"type": "integer", "description": "Optional parent folder ID."}
+                },
+                "required": ["name"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "update_folder",
+            "description": tr("mcp-tool-update-folder"),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer"},
+                    "name": {"type": "string"},
+                    "icon": {"type": "string", "description": "Send an empty string to clear it."},
+                    "color": {"type": "string", "description": "Send an empty string to clear it."},
+                    "parent_folder_id": {"type": ["integer", "null"], "description": "Send null to move the folder to the top level."}
+                },
+                "required": ["id"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "delete_folder",
+            "description": tr("mcp-tool-delete-folder"),
+            "inputSchema": {
+                "type": "object",
+                "properties": {"id": {"type": "integer"}},
+                "required": ["id"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "list_members",
+            "description": tr("mcp-tool-list-members"),
+            "inputSchema": {
+                "type": "object",
+                "properties": {"list_id": {"type": "integer"}},
+                "required": ["list_id"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "remove_member",
+            "description": tr("mcp-tool-remove-member"),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "list_id": {"type": "integer"},
+                    "user_id": {"type": "integer"}
+                },
+                "required": ["list_id", "user_id"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "update_member_role",
+            "description": tr("mcp-tool-update-member-role"),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "list_id": {"type": "integer"},
+                    "user_id": {"type": "integer"},
+                    "role": {"type": "string", "enum": ["owner", "admin", "editor", "viewer"]}
+                },
+                "required": ["list_id", "user_id", "role"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "undo_list",
+            "description": tr("mcp-tool-undo-list"),
+            "inputSchema": {
+                "type": "object",
+                "properties": {"list_id": {"type": "integer"}},
+                "required": ["list_id"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "redo_list",
+            "description": tr("mcp-tool-redo-list"),
+            "inputSchema": {
+                "type": "object",
+                "properties": {"list_id": {"type": "integer"}},
+                "required": ["list_id"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
             "name": "list_items",
             "description": tr("mcp-tool-list-items"),
             "inputSchema": {
@@ -1389,11 +1734,11 @@ fn tools() -> Vec<Value> {
                     "newest": {"type": "boolean"},
                     "oldest": {"type": "boolean"},
                     "offset": {"type": "integer", "description": "Skip this many items after filtering and sorting."},
-                    "limit": {"type": "integer"},
-                    "tag": {"type": "string", "description": "Only items with this tag."},
-                    "untagged": {"type": "boolean", "description": "Only items without tags."},
-                    "parent_item_id": {"type": "integer", "description": "Only direct children of this item."},
-                    "top_level": {"type": "boolean", "description": "Only top-level items."},
+                    "limit": {"type": ["integer", "null"], "minimum": 0, "description": "Maximum number of items. Null or omitted means unlimited; zero returns an empty list."},
+                    "tag": {"type": "string", "description": "Only items with this tag. Conflicts with untagged."},
+                    "untagged": {"type": "boolean", "description": "Only items without tags. Conflicts with tag."},
+                    "parent_item_id": {"type": "integer", "description": "Only direct children of this item. Conflicts with top_level."},
+                    "top_level": {"type": "boolean", "description": "Only top-level items. Conflicts with parent_item_id."},
                     "assignee": {"type": ["integer", "string"], "description": "Only items assigned to this member (user ID, @handle, email or name)."},
                     "priority": {"type": "string", "enum": ["high", "medium", "low", "none"], "description": "Only items with this priority."}
                 },
@@ -1585,7 +1930,10 @@ fn tools() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "list_id": {"type": "integer"},
-                    "limit": {"type": "integer"}
+                    "limit": {"type": "integer"},
+                    "before": {"type": "integer"},
+                    "all": {"type": "boolean"},
+                    "envelope": {"type": "boolean"}
                 },
                 "required": ["list_id"],
                 "additionalProperties": false
@@ -1611,6 +1959,19 @@ fn tools() -> Vec<Value> {
                     "text": {"type": "string"}
                 },
                 "required": ["id", "text"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "delete_item_comment",
+            "description": tr("mcp-tool-delete-item-comment"),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer", "description": "Item ID."},
+                    "comment_id": {"type": "integer"}
+                },
+                "required": ["id", "comment_id"],
                 "additionalProperties": false
             }
         }),
@@ -1678,7 +2039,9 @@ fn tools() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
-    ]
+    ]);
+    apply_tool_annotations(&mut tools);
+    tools
 }
 
 #[cfg(test)]
@@ -1733,8 +2096,6 @@ mod tests {
         let handle = tokio::spawn(async move {
             if let Some(ready) = ready {
                 let _ = ready.await;
-            } else {
-                ()
             }
             let mut requests = Vec::new();
             for body in responses {
@@ -4253,6 +4614,314 @@ mod tests {
         assert!(error.contains("limit"));
     }
 
+    #[kramli_test_macros::tokio_test]
+    async fn lifecycle_tools_use_server_routes_payloads_and_confirmation() {
+        let (api, requests) = api_with_responses(vec![
+            json!({"ok": true, "undo_token": "restore-list"}).to_string(),
+            json!([{"id": 3, "name": "Home"}]).to_string(),
+            json!({"id": 4, "name": "Nested", "parent_folder_id": 3}).to_string(),
+            json!({"id": 4, "name": "Top", "parent_folder_id": null}).to_string(),
+            json!({"ok": true}).to_string(),
+            json!([{"user_id": 9, "role": "editor"}]).to_string(),
+            json!({"ok": true}).to_string(),
+            json!({"ok": true, "role": "reader"}).to_string(),
+            json!({"ok": true, "action": "item_deleted"}).to_string(),
+            json!({"ok": true, "action": "item_created"}).to_string(),
+            json!({"ok": true, "item": {"id": 5, "comments": []}}).to_string(),
+        ])
+        .await;
+        let object = |value: Value| value.as_object().expect("object").clone();
+        for arguments in [json!({"id": 7}), json!({"id": 7, "confirmed": false})] {
+            assert!(super::delete_list(&api, &object(arguments)).await.is_err());
+        }
+        assert_eq!(
+            super::delete_list(&api, &object(json!({"id": 7, "confirmed": true})))
+                .await
+                .expect("confirmed delete")["undo_token"],
+            "restore-list"
+        );
+        assert_eq!(super::list_folders(&api).await.unwrap()[0]["id"], 3);
+        super::create_folder(
+            &api,
+            &object(json!({"name": "Nested", "icon": "folder", "parent_folder_id": 3})),
+        )
+        .await
+        .expect("create folder");
+        super::update_folder(&api, &object(json!({"id": 4, "parent_folder_id": null})))
+            .await
+            .expect("clear parent");
+        super::delete_folder(&api, &object(json!({"id": 4})))
+            .await
+            .expect("delete folder");
+        super::list_members(&api, &object(json!({"list_id": 7})))
+            .await
+            .expect("list members");
+        super::remove_member(&api, &object(json!({"list_id": 7, "user_id": 9})))
+            .await
+            .expect("remove member");
+        super::update_member_role(
+            &api,
+            &object(json!({"list_id": 7, "user_id": 9, "role": "viewer"})),
+        )
+        .await
+        .expect("viewer role");
+        super::undo_list(&api, &object(json!({"list_id": 7})))
+            .await
+            .expect("undo");
+        super::redo_list(&api, &object(json!({"list_id": 7})))
+            .await
+            .expect("redo");
+        assert_eq!(
+            super::delete_item_comment(&api, &object(json!({"id": 5, "comment_id": 2})))
+                .await
+                .expect("comment delete")["item"]["id"],
+            5
+        );
+        let requests = requests.await.expect("server should finish");
+        let first_lines = requests
+            .iter()
+            .map(|request| request.lines().next().unwrap_or_default())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            first_lines,
+            vec![
+                "DELETE /api/lists/7 HTTP/1.1",
+                "GET /api/folders HTTP/1.1",
+                "POST /api/folders HTTP/1.1",
+                "PUT /api/folders/4 HTTP/1.1",
+                "DELETE /api/folders/4 HTTP/1.1",
+                "GET /api/lists/7/members HTTP/1.1",
+                "DELETE /api/lists/7/members/9 HTTP/1.1",
+                "PATCH /api/lists/7/members/9 HTTP/1.1",
+                "POST /api/lists/7/undo HTTP/1.1",
+                "POST /api/lists/7/redo HTTP/1.1",
+                "DELETE /api/items/5/comments/2 HTTP/1.1",
+            ]
+        );
+        assert!(
+            requests[2].contains(r#""parent_folder_id":3"#),
+            "{}",
+            requests[2]
+        );
+        assert!(
+            requests[3].contains(r#""parent_folder_id":null"#),
+            "{}",
+            requests[3]
+        );
+        assert!(
+            requests[7].contains(r#""role":"reader""#),
+            "{}",
+            requests[7]
+        );
+
+        let api = ApiClient::for_tests("http://127.0.0.1:9");
+        assert!(super::update_folder(&api, &object(json!({"id": 4})))
+            .await
+            .is_err());
+        assert!(super::update_member_role(
+            &api,
+            &object(json!({"list_id": 7, "user_id": 9, "role": "moderator"})),
+        )
+        .await
+        .is_err());
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn lifecycle_dispatch_and_delete_confirmation_reject_invalid_input_before_http() {
+        let (api, requests) = api_with_responses(vec![
+            json!({"ok": true, "action": "item_deleted"}).to_string(),
+            json!({"ok": true}).to_string(),
+        ])
+        .await;
+        let base_url = api.base_url_for_tests().to_string();
+        let results = with_env_vars_async(
+            &[
+                ("KRAMLI_URL", base_url.as_str()),
+                ("KRAMLI_API_KEY", "kramli_test"),
+            ],
+            || async {
+                let rejected = handle_tool_call(&json!({
+                    "name": "delete_list",
+                    "arguments": {"id": 7, "confirmed": false, "unexpected": true}
+                }))
+                .await
+                .expect("invalid args return a tool error");
+                let missing_confirmation = handle_tool_call(&json!({
+                    "name": "delete_list", "arguments": {"id": 7}
+                }))
+                .await
+                .expect("confirmation guard returns a tool error");
+                let undone = handle_tool_call(&json!({
+                    "name": "undo_list", "arguments": {"list_id": 7}
+                }))
+                .await
+                .expect("undo dispatch");
+                let deleted = handle_tool_call(&json!({
+                    "name": "delete_list", "arguments": {"id": 7, "confirmed": true}
+                }))
+                .await
+                .expect("confirmed delete dispatch");
+                vec![rejected, missing_confirmation, undone, deleted]
+            },
+        )
+        .await;
+        assert_eq!(results[0]["isError"], true);
+        assert!(results[0]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("unexpected")));
+        assert_eq!(results[1]["isError"], true);
+        assert_eq!(
+            results[2]["structuredContent"]["data"]["action"],
+            "item_deleted"
+        );
+        assert_eq!(results[3]["structuredContent"]["data"]["ok"], true);
+        let requests = requests.await.expect("server should finish");
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].starts_with("POST /api/lists/7/undo "));
+        assert!(requests[1].starts_with("DELETE /api/lists/7 "));
+        for name in [
+            "delete_item_comment",
+            "list_folders",
+            "create_folder",
+            "update_folder",
+            "delete_folder",
+            "list_members",
+            "remove_member",
+            "update_member_role",
+            "delete_list",
+            "undo_list",
+            "redo_list",
+        ] {
+            assert_eq!(mcp_tool_trace_name(name), name);
+        }
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn list_items_rejects_filter_conflicts_and_enforces_limit_semantics() {
+        let api = ApiClient::for_tests("http://127.0.0.1:9");
+        for arguments in [
+            json!({"list_id": 7, "open": true, "completed": true}),
+            json!({"list_id": 7, "newest": true, "oldest": true}),
+            json!({"list_id": 7, "tag": "home", "untagged": true}),
+            json!({"list_id": 7, "parent_item_id": 9, "top_level": true}),
+            json!({"list_id": 7, "limit": -1}),
+        ] {
+            let error = list_items(&api, arguments.as_object().expect("object"))
+                .await
+                .expect_err("conflicting or negative filters must fail without HTTP");
+            assert!(!error.is_empty());
+        }
+        let zero = list_items(
+            &api,
+            json!({"list_id": 7, "limit": 0})
+                .as_object()
+                .expect("object"),
+        )
+        .await
+        .expect("zero limit does not need to fetch items");
+        assert_eq!(zero, json!([]));
+
+        let items = json!([
+            {"id": 1, "list_id": 7, "text": "First"},
+            {"id": 2, "list_id": 7, "text": "Second"}
+        ]);
+        let (api, requests) = api_with_responses(vec![items.to_string(), items.to_string()]).await;
+        for limit in [Value::Null, Value::from(1)] {
+            let args = json!({"list_id": 7, "limit": limit});
+            let result = list_items(&api, args.as_object().expect("object"))
+                .await
+                .expect("null and positive limits are valid");
+            assert_eq!(
+                result.as_array().map(Vec::len),
+                Some(if args["limit"].is_null() { 2 } else { 1 })
+            );
+        }
+        assert_eq!(requests.await.expect("server should finish").len(), 2);
+    }
+
+    #[kramli_test_macros::test]
+    fn all_tool_schemas_have_complete_behavior_annotations_and_lifecycle_arguments() {
+        let tools = tools();
+        assert!(tools.len() >= 31);
+        for tool in &tools {
+            let name = tool["name"].as_str().expect("tool name");
+            let annotations = &tool["annotations"];
+            for key in [
+                "readOnlyHint",
+                "destructiveHint",
+                "idempotentHint",
+                "openWorldHint",
+            ] {
+                assert!(annotations[key].is_boolean(), "{name} lacks {key}");
+            }
+            assert_eq!(annotations["openWorldHint"], true, "{name}");
+            if name.starts_with("list_")
+                || name.starts_with("get_")
+                || matches!(
+                    name,
+                    "search"
+                        | "activity"
+                        | "inspect_invite"
+                        | "calendar_range"
+                        | "calendar_sources"
+                )
+            {
+                assert_eq!(annotations["readOnlyHint"], true, "{name}");
+                assert_eq!(annotations["idempotentHint"], true, "{name}");
+            } else {
+                assert_eq!(annotations["readOnlyHint"], false, "{name}");
+            }
+            if name.starts_with("delete_")
+                || matches!(
+                    name,
+                    "remove_member" | "undo_list" | "redo_list" | "toggle_item_done"
+                )
+            {
+                assert_eq!(annotations["destructiveHint"], true, "{name}");
+            } else {
+                assert_eq!(annotations["destructiveHint"], false, "{name}");
+            }
+        }
+        for (name, expected) in [
+            ("delete_item_comment", vec!["id", "comment_id"]),
+            ("delete_list", vec!["id", "confirmed"]),
+            ("create_folder", vec!["name"]),
+            ("update_folder", vec!["id"]),
+            ("remove_member", vec!["list_id", "user_id"]),
+            ("update_member_role", vec!["list_id", "user_id", "role"]),
+            ("undo_list", vec!["list_id"]),
+            ("redo_list", vec!["list_id"]),
+        ] {
+            let tool = tools
+                .iter()
+                .find(|tool| tool["name"] == name)
+                .expect("tool");
+            let required = tool["inputSchema"]["required"]
+                .as_array()
+                .expect("required")
+                .iter()
+                .map(|value| value.as_str().expect("required name"))
+                .collect::<Vec<_>>();
+            assert_eq!(required, expected, "{name}");
+        }
+    }
+
+    #[kramli_test_macros::test]
+    fn structured_results_preserve_wrapped_activity_metadata_and_extract_its_text() {
+        let activity = json!({
+            "data": [{"id": 9, "detail": {"text": "https://kramli.de/privacy"}}],
+            "page_info": {"next_cursor": 9, "truncated": true}
+        });
+        let result = super::tool_result_with_previews(activity.clone(), Vec::new(), false);
+        assert_eq!(result["structuredContent"]["data"], activity);
+        assert_eq!(super::tool_user_texts("activity", &activity).len(), 1);
+        let single_collection = json!({"activity": [{"detail": {"text": "Changed"}}]});
+        assert_eq!(
+            super::tool_user_texts("activity", &single_collection).len(),
+            1
+        );
+    }
+
     #[kramli_test_macros::test]
     fn io_error_helpers_name_the_failing_step() {
         let make = || std::io::Error::other("pipe closed");
@@ -4453,8 +5122,7 @@ mod tests {
         assert_eq!(filter.priority.as_deref(), Some("high"));
         let error = super::item_attribute_filter(&api, 7, &object(json!({"priority": "urgent"})))
             .await
-            .err()
-            .expect("unknown priority must fail");
+            .expect_err("unknown priority must fail");
         assert!(error.contains("urgent"), "{error}");
 
         assert!(super::user_refs(&object(json!({"assignee": true})), "assignee").is_err());

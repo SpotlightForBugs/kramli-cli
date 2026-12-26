@@ -16,7 +16,7 @@ static_loader! {
 static ACTIVE_LOCALE: OnceLock<RwLock<LanguageIdentifier>> = OnceLock::new();
 
 const SUPPORTED_LANGS: &[&str] = &[
-    "en", "de", "fr", "es", "it", "nl", "pl", "pt", "ru", "tr", "uk", "ar", "ja", "ko", "zh",
+    "en", "de", "fr", "es", "it", "nl", "pl", "pt", "ru", "tr", "uk", "ar", "ja", "ko", "zh", "fa",
 ];
 const KRAMLI_LANG_ENV: &str = "KRAMLI_LANG";
 const LOCALE_ENV_VARS: &[&str] = &[KRAMLI_LANG_ENV, "LC_ALL", "LC_MESSAGES", "LANG"];

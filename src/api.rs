@@ -72,6 +72,11 @@ impl ApiClient {
         &self.base_url
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn live_connection_details(&self) -> (String, String) {
+        (self.base_url.clone(), self.api_key.clone())
+    }
+
     /// Build an API client from persisted configuration and keychain credentials.
     pub(crate) fn new(config: &Config) -> Result<Self, String> {
         #[cfg(test)]
@@ -270,6 +275,8 @@ impl ApiClient {
     {
         let mut attempt = 0;
         let mut wait_ms = 0_u128;
+        #[cfg(test)]
+        tokio::task::yield_now().await;
         loop {
             wait_ms = wait_ms.saturating_add(self.wait_for_rate_limit().await);
             let resp = match build_request().send().await {
@@ -626,6 +633,7 @@ impl ApiClient {
             retry_after_seconds: Self::retry_after_seconds(headers),
             server_message: Some(server_message),
             rendered: rendered.clone(),
+            payload: serde_json::from_slice::<Value>(body).ok(),
         });
         rendered
     }
@@ -864,6 +872,61 @@ impl ApiClient {
         };
         self.finish_response_span(&span, "POST", path, resp.status().as_u16());
         let result = Self::handle(resp, Some(&span)).await;
+        span.set_status(result.is_ok());
+        span.finish();
+        result
+    }
+
+    /// PUT a note and retain its structured conflict response with the result.
+    pub(crate) async fn put_note<B: Serialize>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<Value, (String, Option<Value>)> {
+        let span = self.request_span("PUT", path);
+        let url = self.url(path);
+        let headers = self.headers();
+        let payload = serde_json::to_value(body).map_err(|error| (error.to_string(), None))?;
+        let response = self
+            .send_with_retry(
+                || {
+                    self.client
+                        .put(&url)
+                        .headers(headers.clone())
+                        .json(&payload)
+                },
+                Some(&span),
+            )
+            .await;
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                span.set_status(false);
+                span.finish();
+                return Err((error, None));
+            }
+        };
+        let status = response.status();
+        self.finish_response_span(&span, "PUT", path, status.as_u16());
+        let headers = response.headers().clone();
+        let text = response.text().await.unwrap_or_default();
+        let result = if status.is_success() {
+            serde_json::from_str(&text).map_err(|error| {
+                (
+                    tr_args(
+                        "api-parse-response-error",
+                        &[
+                            ("error", error.to_string()),
+                            ("body", format!("[{} bytes]", text.len())),
+                        ],
+                    ),
+                    None,
+                )
+            })
+        } else {
+            let payload = serde_json::from_str(&text).ok();
+            Err((Self::api_error(status, &headers, text.as_bytes()), payload))
+        };
         span.set_status(result.is_ok());
         span.finish();
         result
@@ -1830,7 +1893,7 @@ GdzaWItrbfAg0TSf4sxw5mkc4g==\n\
                 ("CURL_CA_BUNDLE", ""),
                 ("REQUESTS_CA_BUNDLE", ""),
             ],
-            || ApiClient::extra_root_certificates(),
+            ApiClient::extra_root_certificates,
         );
         let _ = std::fs::remove_file(&path);
         assert_eq!(loaded.len(), 1);

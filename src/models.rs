@@ -71,6 +71,20 @@ pub(crate) struct ListItem {
     pub(crate) planned_date: Option<String>,
     pub(crate) planned_time: Option<String>,
     pub(crate) repeat_label: Option<String>,
+    #[serde(default)]
+    pub(crate) repeat_type: Option<String>,
+    #[serde(default)]
+    pub(crate) repeat_days: Option<Vec<i64>>,
+    #[serde(default)]
+    pub(crate) repeat_interval_value: Option<i64>,
+    #[serde(default)]
+    pub(crate) repeat_interval_unit: Option<String>,
+    #[serde(default)]
+    pub(crate) repeat_cron: Option<String>,
+    #[serde(default)]
+    pub(crate) repeat_start_date: Option<String>,
+    #[serde(default)]
+    pub(crate) repeat_end_date: Option<String>,
     pub(crate) reminder: Option<bool>,
     pub(crate) reminder_time: Option<String>,
     pub(crate) reminder_days_before: Option<i64>,

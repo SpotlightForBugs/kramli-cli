@@ -33,17 +33,29 @@ base64 = "0.22"
 image = "0.25"
 ratatui = "0.30"
 ratatui-image = { version = "11.0.2", default-features = false, features = ["tokio", "crossterm"] }
-resvg = { version = "0.47", default-features = false }
+resvg = { version = "0.47", default-features = false, features = ["text", "system-fonts"] }
 sentry = { version = "0.48", default-features = false, features = ["backtrace", "contexts", "debug-images", "panic", "release-health", "reqwest", "rustls"] }
 shell-words = "1"
 fluent-templates = "0.14"
 unic-langid = "0.9"
+unicode-segmentation = "1"
+unicode-width = "0.2"
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
+tokio-tungstenite = { version = "=0.28.0", default-features = false, features = ["connect"] }
+arboard = { version = "3.6", default-features = false }
+pulldown-cmark = { version = "0.13", default-features = false }
+syntect = { version = "5.3", default-features = false, features = ["default-fancy"] }
+
+[build-dependencies]
+serde_json = "1"
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["native-tls"] }
+tokio-tungstenite = { version = "=0.28.0", default-features = false, features = ["native-tls"] }
 
 [target.'cfg(not(any(target_os = "macos", target_os = "windows")))'.dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"] }
+tokio-tungstenite = { version = "=0.28.0", default-features = false, features = ["rustls-tls-native-roots"] }
 
 [profile.release]
 strip = true

@@ -19,9 +19,6 @@ const KRAMLI_API_KEY_ENV: &str = "KRAMLI_API_KEY";
 const DO_NOT_TRACK_ENV: &str = "DO_NOT_TRACK";
 const KRAMLI_NO_TELEMETRY_ENV: &str = "KRAMLI_NO_TELEMETRY";
 const KRAMLI_TELEMETRY_ENV: &str = "KRAMLI_TELEMETRY";
-const KRAMLI_BOOTSTRAP_ICONS_ENV: &str = "KRAMLI_BOOTSTRAP_ICONS";
-const KRAMLI_TUI_BOOTSTRAP_ICONS_ENV: &str = "KRAMLI_TUI_BOOTSTRAP_ICONS";
-const KRAMLI_LOAD_BOOTSTRAP_ICONS_ENV: &str = "KRAMLI_LOAD_BOOTSTRAP_ICONS";
 
 #[cfg(test)]
 static TEST_KEYCHAIN_API_KEY: Mutex<Option<Result<Option<String>, String>>> = Mutex::new(None);
@@ -253,23 +250,6 @@ impl Config {
     /// Persist the user's telemetry preference.
     pub(crate) fn set_telemetry_enabled(&mut self, enabled: bool) {
         self.file.telemetry_enabled = Some(enabled);
-    }
-
-    /// Return whether Bootstrap icon rendering is enabled.
-    pub(crate) fn bootstrap_icons_enabled(&self) -> bool {
-        bootstrap_icons_env_override()
-            .or(self.file.bootstrap_icons_enabled)
-            .unwrap_or(false)
-    }
-
-    /// Return whether the user or environment has made an icon-loading choice.
-    pub(crate) fn bootstrap_icons_preference_set(&self) -> bool {
-        bootstrap_icons_env_override().is_some() || self.file.bootstrap_icons_enabled.is_some()
-    }
-
-    /// Persist the user's Bootstrap icon rendering preference.
-    pub(crate) fn set_bootstrap_icons_enabled(&mut self, enabled: bool) {
-        self.file.bootstrap_icons_enabled = Some(enabled);
     }
 
     /// Clear saved first-run privacy choices so they can be asked again.
@@ -635,20 +615,6 @@ fn telemetry_env_override() -> Option<bool> {
         .and_then(parse_env_bool)
 }
 
-fn bootstrap_icons_env_override() -> Option<bool> {
-    [
-        KRAMLI_BOOTSTRAP_ICONS_ENV,
-        KRAMLI_TUI_BOOTSTRAP_ICONS_ENV,
-        KRAMLI_LOAD_BOOTSTRAP_ICONS_ENV,
-    ]
-    .into_iter()
-    .find_map(|name| {
-        std::env::var(name)
-            .ok()
-            .and_then(|raw| parse_env_bool(&raw))
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -675,9 +641,6 @@ mod tests {
                 (DO_NOT_TRACK_ENV, ""),
                 (KRAMLI_NO_TELEMETRY_ENV, ""),
                 (KRAMLI_TELEMETRY_ENV, ""),
-                (KRAMLI_BOOTSTRAP_ICONS_ENV, ""),
-                (KRAMLI_TUI_BOOTSTRAP_ICONS_ENV, ""),
-                (KRAMLI_LOAD_BOOTSTRAP_ICONS_ENV, ""),
                 (
                     KRAMLI_CONFIG_PATH_ENV,
                     path.to_str()
@@ -705,9 +668,6 @@ mod tests {
                 (DO_NOT_TRACK_ENV, ""),
                 (KRAMLI_NO_TELEMETRY_ENV, ""),
                 (KRAMLI_TELEMETRY_ENV, ""),
-                (KRAMLI_BOOTSTRAP_ICONS_ENV, ""),
-                (KRAMLI_TUI_BOOTSTRAP_ICONS_ENV, ""),
-                (KRAMLI_LOAD_BOOTSTRAP_ICONS_ENV, ""),
                 (KRAMLI_CONFIG_PATH_ENV, "   "),
                 (TEST_BOOL_ENV, ""),
             ],
@@ -773,24 +733,21 @@ mod tests {
     }
 
     #[kramli_test_macros::test]
-    fn unset_preferences_are_disabled_until_user_answers() {
+    fn local_icons_are_always_enabled() {
         with_clean_config_env(|| {
             let cfg = config_file(None, None);
             assert!(!cfg.telemetry_enabled());
-            assert!(!cfg.bootstrap_icons_enabled());
         });
     }
 
     #[kramli_test_macros::test]
-    fn saved_preferences_control_telemetry_and_bootstrap_icons() {
+    fn saved_preferences_control_telemetry() {
         with_clean_config_env(|| {
             let cfg = config_file(Some(true), Some(true));
             assert!(cfg.telemetry_enabled());
-            assert!(cfg.bootstrap_icons_enabled());
 
             let cfg = config_file(Some(false), Some(false));
             assert!(!cfg.telemetry_enabled());
-            assert!(!cfg.bootstrap_icons_enabled());
         });
     }
 
@@ -812,11 +769,8 @@ mod tests {
             assert_eq!(cfg.base_url(), "https://example.test");
 
             cfg.set_telemetry_enabled(false);
-            cfg.set_bootstrap_icons_enabled(true);
             assert!(cfg.telemetry_preference_set());
-            assert!(cfg.bootstrap_icons_preference_set());
             assert!(!cfg.telemetry_enabled());
-            assert!(cfg.bootstrap_icons_enabled());
 
             cfg.set_update_check_state(
                 42,
@@ -832,7 +786,6 @@ mod tests {
 
             cfg.reset_privacy_preferences();
             assert!(!cfg.telemetry_preference_set());
-            assert!(!cfg.bootstrap_icons_preference_set());
         });
     }
 
@@ -860,7 +813,6 @@ mod tests {
             let cfg = Config::load_from_path(&path);
             assert_eq!(cfg.base_url(), DEFAULT_BASE_URL);
             assert!(cfg.telemetry_enabled());
-            assert!(cfg.bootstrap_icons_enabled());
             assert_eq!(cfg.update_check_last(), Some(123));
 
             let _ = fs::remove_file(path);
@@ -882,7 +834,6 @@ mod tests {
             let saved = Config::load_from_path(&path);
             assert_eq!(saved.base_url(), DEFAULT_BASE_URL);
             assert!(saved.telemetry_enabled());
-            assert!(!saved.bootstrap_icons_enabled());
 
             let _ = fs::remove_file(&path);
             if let Some(parent) = path.parent() {
@@ -904,9 +855,6 @@ mod tests {
                 (DO_NOT_TRACK_ENV, ""),
                 (KRAMLI_NO_TELEMETRY_ENV, ""),
                 (KRAMLI_TELEMETRY_ENV, ""),
-                (KRAMLI_BOOTSTRAP_ICONS_ENV, ""),
-                (KRAMLI_TUI_BOOTSTRAP_ICONS_ENV, ""),
-                (KRAMLI_LOAD_BOOTSTRAP_ICONS_ENV, ""),
                 (
                     KRAMLI_CONFIG_PATH_ENV,
                     home.join("config.json")
@@ -1409,7 +1357,6 @@ mod tests {
                 (KRAMLI_URL_ENV, "https://env.example"),
                 (KRAMLI_API_KEY_ENV, "env-key"),
                 (KRAMLI_TELEMETRY_ENV, "true"),
-                (KRAMLI_BOOTSTRAP_ICONS_ENV, "true"),
             ],
             || {
                 let cfg = config_file(Some(false), Some(false));
@@ -1426,8 +1373,6 @@ mod tests {
                 assert!(cfg.api_key_from_env());
                 assert!(cfg.telemetry_enabled());
                 assert!(cfg.telemetry_preference_set());
-                assert!(cfg.bootstrap_icons_enabled());
-                assert!(cfg.bootstrap_icons_preference_set());
             },
         );
 
@@ -1468,16 +1413,9 @@ mod tests {
             },
         );
 
-        with_env_vars(&[(KRAMLI_TUI_BOOTSTRAP_ICONS_ENV, "true")], || {
-            let cfg = config_file(None, None);
-            assert!(cfg.bootstrap_icons_enabled());
-            assert!(cfg.bootstrap_icons_preference_set());
-        });
-
-        with_env_vars(&[(KRAMLI_LOAD_BOOTSTRAP_ICONS_ENV, "false")], || {
-            let cfg = config_file(None, Some(true));
-            assert!(!cfg.bootstrap_icons_enabled());
-            assert!(cfg.bootstrap_icons_preference_set());
+        with_env_vars(&[("KRAMLI_BOOTSTRAP_ICONS", "0")], || {
+            let cfg = config_file(None, Some(false));
+            assert!(!cfg.telemetry_enabled());
         });
     }
 
