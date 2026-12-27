@@ -231,7 +231,7 @@ pub(crate) fn handle_grouped_editor_key(
     if expand_active_editor_section(editor, key) || handle_editor_movement_key(editor, key) {
         return true;
     }
-    if let Some(()) = handle_editor_choice_key(editor, key, choices) {
+    if handle_editor_choice_key(editor, key, choices).is_some() {
         return true;
     }
     if key.code == KeyCode::Enter {
@@ -558,7 +558,8 @@ pub(crate) fn wrap_display_lines(value: &str, width: usize) -> Vec<String> {
         return vec![String::default()];
     }
     let mut lines = Vec::new();
-    for logical_line in value.split('\n') {
+    let trailing_empty_line = (value.is_empty() || value.ends_with('\n')).then_some("");
+    for logical_line in value.lines().chain(trailing_empty_line) {
         let mut line = String::default();
         let mut column = 0;
         for grapheme in logical_line.graphemes(true) {
@@ -747,6 +748,13 @@ mod tests {
         }];
         assert_eq!(item_at_layout_row(&layout, 1), Some(4));
         assert_eq!(item_at_layout_row(&layout, 2), None);
+    }
+
+    #[kramli_test_macros::test]
+    fn wrapping_preserves_empty_and_trailing_logical_lines() {
+        assert_eq!(wrap_display_lines("", 8), vec![""]);
+        assert_eq!(wrap_display_lines("a\n", 8), vec!["a", ""]);
+        assert_eq!(wrap_display_lines("\n\n", 8), vec!["", "", ""]);
     }
 
     #[kramli_test_macros::test]

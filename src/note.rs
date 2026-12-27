@@ -2517,13 +2517,16 @@ fn merge_changed_lines(
         }
         let next_local = local_changes.get(local_index);
         let next_remote = remote_changes.get(remote_index);
-        let next_start = next_local
+        let Some(next_start) = next_local
             .map(|change| change.old_start)
             .into_iter()
             .chain(next_remote.map(|change| change.old_start))
             .chain(conflicts.get(conflict_index).map(|hunk| hunk.start_line))
             .min()
-            .unwrap_or(base.len());
+        else {
+            merged.extend(strings(base, cursor..base.len()));
+            break;
+        };
         if cursor < next_start {
             merged.push(base[cursor].clone());
             cursor += 1;

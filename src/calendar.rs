@@ -384,62 +384,74 @@ fn calendar_command_from_mcp(
     args: &Map<String, Value>,
 ) -> Result<Option<CalendarCmd>, String> {
     match name {
-        "calendar_range" => {
-            let from = optional_mcp_string(args, "from")?;
-            let start = optional_mcp_string(args, "start")?;
-            let to = optional_mcp_string(args, "to")?;
-            let end = optional_mcp_string(args, "end")?;
-            Ok(Some(CalendarCmd::Range {
-                from,
-                to,
-                start,
-                end,
-                list_ids: optional_mcp_list_ids(args, "list_ids")?,
-                include_done: optional_mcp_bool(args, "include_done")?,
-                include_feeds: optional_mcp_bool(args, "include_feeds")?,
-            }))
-        }
+        "calendar_range" => mcp_range_command(args).map(Some),
         "calendar_sources" => Ok(Some(CalendarCmd::Sources)),
         "list_calendar_feeds" => Ok(Some(CalendarCmd::Feeds {
             action: CalendarFeedCmd::List,
         })),
-        "create_calendar_feed" => Ok(Some(CalendarCmd::Feeds {
-            action: CalendarFeedCmd::Create {
-                url: required_mcp_string(args, "url")?,
-                name: optional_mcp_string(args, "name")?,
-                color: optional_mcp_string(args, "color")?,
-            },
-        })),
-        "update_calendar_feed" => Ok(Some(CalendarCmd::Feeds {
-            action: CalendarFeedCmd::Update {
-                id: positive_required_mcp_id(args, "id")?,
-                name: optional_mcp_string(args, "name")?,
-                url: optional_mcp_string(args, "url")?,
-                color: optional_mcp_string(args, "color")?,
-                enabled: optional_mcp_bool(args, "enabled")?,
-            },
-        })),
-        "delete_calendar_feed" => {
-            let id = positive_required_mcp_id(args, "id")?;
-            if optional_mcp_bool(args, "confirmed")? != Some(true) {
-                return Err(tr("mcp-delete-feed-confirmation-required"));
-            }
-            Ok(Some(CalendarCmd::Feeds {
-                action: CalendarFeedCmd::Delete { id, yes: true },
-            }))
-        }
-        "update_item_schedule" => Ok(Some(CalendarCmd::Schedule {
-            item_id: positive_required_mcp_id(args, "item_id")?,
-            due: None,
-            due_date: optional_mcp_schedule_value(args, "due_date")?,
-            planned: None,
-            planned_date: optional_mcp_schedule_value(args, "planned_date")?,
-            due_time: optional_mcp_schedule_value(args, "due_time")?,
-            planned_time: optional_mcp_schedule_value(args, "planned_time")?,
-            revision: positive_optional_mcp_id(args, "revision")?,
-        })),
+        "create_calendar_feed" => mcp_create_feed_command(args).map(Some),
+        "update_calendar_feed" => mcp_update_feed_command(args).map(Some),
+        "delete_calendar_feed" => mcp_delete_feed_command(args).map(Some),
+        "update_item_schedule" => mcp_schedule_command(args).map(Some),
         _ => Ok(None),
     }
+}
+
+fn mcp_range_command(args: &Map<String, Value>) -> Result<CalendarCmd, String> {
+    Ok(CalendarCmd::Range {
+        from: optional_mcp_string(args, "from")?,
+        to: optional_mcp_string(args, "to")?,
+        start: optional_mcp_string(args, "start")?,
+        end: optional_mcp_string(args, "end")?,
+        list_ids: optional_mcp_list_ids(args, "list_ids")?,
+        include_done: optional_mcp_bool(args, "include_done")?,
+        include_feeds: optional_mcp_bool(args, "include_feeds")?,
+    })
+}
+
+fn mcp_create_feed_command(args: &Map<String, Value>) -> Result<CalendarCmd, String> {
+    Ok(CalendarCmd::Feeds {
+        action: CalendarFeedCmd::Create {
+            url: required_mcp_string(args, "url")?,
+            name: optional_mcp_string(args, "name")?,
+            color: optional_mcp_string(args, "color")?,
+        },
+    })
+}
+
+fn mcp_update_feed_command(args: &Map<String, Value>) -> Result<CalendarCmd, String> {
+    Ok(CalendarCmd::Feeds {
+        action: CalendarFeedCmd::Update {
+            id: positive_required_mcp_id(args, "id")?,
+            name: optional_mcp_string(args, "name")?,
+            url: optional_mcp_string(args, "url")?,
+            color: optional_mcp_string(args, "color")?,
+            enabled: optional_mcp_bool(args, "enabled")?,
+        },
+    })
+}
+
+fn mcp_delete_feed_command(args: &Map<String, Value>) -> Result<CalendarCmd, String> {
+    let id = positive_required_mcp_id(args, "id")?;
+    if optional_mcp_bool(args, "confirmed")? != Some(true) {
+        return Err(tr("mcp-delete-feed-confirmation-required"));
+    }
+    Ok(CalendarCmd::Feeds {
+        action: CalendarFeedCmd::Delete { id, yes: true },
+    })
+}
+
+fn mcp_schedule_command(args: &Map<String, Value>) -> Result<CalendarCmd, String> {
+    Ok(CalendarCmd::Schedule {
+        item_id: positive_required_mcp_id(args, "item_id")?,
+        due: None,
+        due_date: optional_mcp_schedule_value(args, "due_date")?,
+        planned: None,
+        planned_date: optional_mcp_schedule_value(args, "planned_date")?,
+        due_time: optional_mcp_schedule_value(args, "due_time")?,
+        planned_time: optional_mcp_schedule_value(args, "planned_time")?,
+        revision: positive_optional_mcp_id(args, "revision")?,
+    })
 }
 
 fn validate_calendar_command(command: &CalendarCmd) -> Result<(), String> {
@@ -524,68 +536,17 @@ async fn execute_calendar(
             include_done,
             include_feeds,
         } => {
-            let mut input =
-                range_input(from, to, start, end, list_ids, include_done, include_feeds)?;
-            input.start = resolve_calendar_day(api, &input.start)
-                .await?
-                .date
-                .ok_or_else(|| tr("calendar-range-start-required"))?;
-            input.end = resolve_calendar_day(api, &input.end)
-                .await?
-                .date
-                .ok_or_else(|| tr("calendar-range-end-required"))?;
-            let query = range_query(&input)?;
-            let borrowed: Vec<(&str, &str)> = query
-                .iter()
-                .map(|(key, value)| (key.as_str(), value.as_str()))
-                .collect();
-            let value = api.get_query("/calendar/range", &borrowed).await?;
-            Ok((value, CalendarOutput::Range))
+            execute_calendar_range(
+                api,
+                range_input(from, to, start, end, list_ids, include_done, include_feeds)?,
+            )
+            .await
         }
         CalendarCmd::Sources => {
             let value = api.get("/calendar/sources").await?;
             Ok((value, CalendarOutput::Sources))
         }
-        CalendarCmd::Feeds {
-            action: CalendarFeedCmd::List,
-        } => {
-            let value = api.get("/calendar/feeds").await?;
-            Ok((value, CalendarOutput::Feeds))
-        }
-        CalendarCmd::Feeds {
-            action: CalendarFeedCmd::Create { url, name, color },
-        } => {
-            let body = feed_create_body(&url, name, color)?;
-            let value = api.post("/calendar/feeds", &body).await?;
-            Ok((value, CalendarOutput::FeedCreated))
-        }
-        CalendarCmd::Feeds {
-            action:
-                CalendarFeedCmd::Update {
-                    id,
-                    name,
-                    url,
-                    color,
-                    enabled,
-                },
-        } => {
-            let body = feed_update_body(name, url, color, enabled)?;
-            let value = api
-                .patch_json(
-                    &format!("/calendar/feeds/{}", positive_calendar_id(id)?),
-                    &body,
-                )
-                .await?;
-            Ok((value, CalendarOutput::FeedUpdated))
-        }
-        CalendarCmd::Feeds {
-            action: CalendarFeedCmd::Delete { id, .. },
-        } => {
-            let value = api
-                .delete(&format!("/calendar/feeds/{}", positive_calendar_id(id)?))
-                .await?;
-            Ok((value, CalendarOutput::FeedDeleted))
-        }
+        CalendarCmd::Feeds { action } => execute_calendar_feed(api, action).await,
         CalendarCmd::Schedule {
             item_id,
             due,
@@ -603,18 +564,86 @@ async fn execute_calendar(
                 planned_time,
                 revision,
             )?;
-            let mut body = body.as_object().cloned().unwrap_or_default();
-            resolve_schedule_fields(api, &mut body).await?;
-            let body = Value::Object(body);
+            execute_item_schedule(api, item_id, body).await
+        }
+    }
+}
+
+async fn execute_calendar_feed(
+    api: &ApiClient,
+    action: CalendarFeedCmd,
+) -> Result<(Value, CalendarOutput), String> {
+    match action {
+        CalendarFeedCmd::List => {
+            let value = api.get("/calendar/feeds").await?;
+            Ok((value, CalendarOutput::Feeds))
+        }
+        CalendarFeedCmd::Create { url, name, color } => {
+            let body = feed_create_body(&url, name, color)?;
+            let value = api.post("/calendar/feeds", &body).await?;
+            Ok((value, CalendarOutput::FeedCreated))
+        }
+        CalendarFeedCmd::Update {
+            id,
+            name,
+            url,
+            color,
+            enabled,
+        } => {
+            let body = feed_update_body(name, url, color, enabled)?;
             let value = api
                 .patch_json(
-                    &format!("/items/{}/schedule", positive_calendar_id(item_id)?),
+                    &format!("/calendar/feeds/{}", positive_calendar_id(id)?),
                     &body,
                 )
                 .await?;
-            Ok((value, CalendarOutput::ScheduleUpdated))
+            Ok((value, CalendarOutput::FeedUpdated))
+        }
+        CalendarFeedCmd::Delete { id, .. } => {
+            let value = api
+                .delete(&format!("/calendar/feeds/{}", positive_calendar_id(id)?))
+                .await?;
+            Ok((value, CalendarOutput::FeedDeleted))
         }
     }
+}
+
+async fn execute_calendar_range(
+    api: &ApiClient,
+    mut input: RangeInput,
+) -> Result<(Value, CalendarOutput), String> {
+    input.start = resolve_calendar_day(api, &input.start)
+        .await?
+        .date
+        .ok_or_else(|| tr("calendar-range-start-required"))?;
+    input.end = resolve_calendar_day(api, &input.end)
+        .await?
+        .date
+        .ok_or_else(|| tr("calendar-range-end-required"))?;
+    let query = range_query(&input)?;
+    let borrowed: Vec<(&str, &str)> = query
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect();
+    let value = api.get_query("/calendar/range", &borrowed).await?;
+    Ok((value, CalendarOutput::Range))
+}
+
+async fn execute_item_schedule(
+    api: &ApiClient,
+    item_id: i64,
+    body: Value,
+) -> Result<(Value, CalendarOutput), String> {
+    let mut body = body.as_object().cloned().unwrap_or_default();
+    resolve_schedule_fields(api, &mut body).await?;
+    let body = Value::Object(body);
+    let value = api
+        .patch_json(
+            &format!("/items/{}/schedule", positive_calendar_id(item_id)?),
+            &body,
+        )
+        .await?;
+    Ok((value, CalendarOutput::ScheduleUpdated))
 }
 
 fn range_input(
@@ -929,7 +958,7 @@ fn optional_mcp_schedule_value(
 ) -> Result<Option<String>, String> {
     match args.get(name) {
         None => Ok(None),
-        Some(Value::Null) => Ok(Some(String::new())),
+        Some(Value::Null) => Ok(Some(String::default())),
         Some(Value::String(value)) => Ok(Some(value.trim().to_string())),
         _ => Err(tr_args(
             "mcp-argument-must-string",
@@ -1591,7 +1620,7 @@ mod tests {
             item_id: 72,
             due: Some("morgen 14:30".to_string()),
             due_date: None,
-            planned: Some(String::new()),
+            planned: Some(String::default()),
             planned_date: None,
             due_time: None,
             planned_time: None,

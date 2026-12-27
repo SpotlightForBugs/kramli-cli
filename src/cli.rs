@@ -7708,7 +7708,7 @@ mod tests {
                 crate::config::set_test_keychain_api_key(Ok(None));
                 let cfg = Config::load();
                 assert!(cfg.api_key_from_file());
-                assert_eq!(cfg.api_key_from_env(), false);
+                assert!(!cfg.api_key_from_env());
                 run_status(true)
                     .await
                     .expect("JSON status should identify the file key source");
@@ -8666,6 +8666,17 @@ fn command_trace_name(command: &Commands) -> &'static str {
         Commands::Login { .. } => "login",
         Commands::Logout => "logout",
         Commands::Status => "status",
+        Commands::Profile => "profile",
+        Commands::Ping => "ping",
+        Commands::Config => "config",
+        Commands::UpdateCheck => "update_check",
+        Commands::Mcp => "mcp",
+        _ => resource_command_trace_name(command),
+    }
+}
+
+fn resource_command_trace_name(command: &Commands) -> &'static str {
+    match command {
         Commands::Lists { .. } => "lists",
         Commands::Items { .. } => "items",
         Commands::Folders { .. } => "folders",
@@ -8677,17 +8688,13 @@ fn command_trace_name(command: &Commands) -> &'static str {
         Commands::Invite { .. } => "invite",
         Commands::Undo { .. } => "undo",
         Commands::Redo { .. } => "redo",
-        Commands::Profile => "profile",
         Commands::Security { .. } => "security",
         Commands::AcceptTerms { .. } => "accept_terms",
         Commands::Handoff { .. } => "handoff",
-        Commands::Ping => "ping",
-        Commands::Config => "config",
-        Commands::UpdateCheck => "update_check",
         Commands::Privacy { .. } => "privacy",
-        Commands::Mcp => "mcp",
         Commands::Batch { .. } => "batch",
         Commands::Completions { .. } => "completions",
+        _ => unreachable!("top-level commands are handled by command_trace_name"),
     }
 }
 

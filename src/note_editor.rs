@@ -337,7 +337,7 @@ impl NoteEditorState {
         let text = self.selected_text();
         if !text.is_empty() {
             self.system_clipboard.write(&text);
-            self.clipboard = text.clone();
+            self.clipboard.clone_from(&text);
             if cut {
                 self.replace_selection("");
             }
@@ -747,23 +747,11 @@ impl NoteEditorState {
     }
 
     pub(crate) fn handle_key(&mut self, key: KeyEvent) -> NoteEditorAction {
-        if key.modifiers.contains(KeyModifiers::CONTROL)
-            && !key.modifiers.contains(KeyModifiers::SHIFT)
-            && !key.modifiers.contains(KeyModifiers::SUPER)
-            && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
-        {
+        if is_plain_control_quit(key) {
             return NoteEditorAction::Quit;
         }
         if self.pending_discard {
-            match key.code {
-                KeyCode::Enter => return NoteEditorAction::Close,
-                KeyCode::Esc => {
-                    self.pending_discard = false;
-                    self.status = None;
-                }
-                _ => {}
-            }
-            return NoteEditorAction::None;
+            return self.handle_discard_key(key);
         }
         if self.mode == NoteEditorMode::Conflict {
             return self.handle_conflict_key(key);
@@ -775,90 +763,109 @@ impl NoteEditorState {
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER)
         {
-            let select = key.modifiers.contains(KeyModifiers::SHIFT);
-            match key.code {
-                KeyCode::Char('s') => return NoteEditorAction::Save,
-                KeyCode::Enter => return NoteEditorAction::SaveAndClose,
-                KeyCode::Char('z') => {
-                    self.undo();
-                    return NoteEditorAction::None;
-                }
-                KeyCode::Char('y') => {
-                    self.redo();
-                    return NoteEditorAction::None;
-                }
-                KeyCode::Char('b') => return self.apply_toolbar(ToolbarButton::Bold),
-                KeyCode::Char('i') => return self.apply_toolbar(ToolbarButton::Italic),
-                KeyCode::Char('u') => return self.apply_toolbar(ToolbarButton::Underline),
-                KeyCode::Char('k') => return self.apply_toolbar(ToolbarButton::Link),
-                KeyCode::Char('x') => {
-                    self.copy_selection(true);
-                    return NoteEditorAction::None;
-                }
-
-                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::SUPER) => {
-                    self.copy_selection(false);
-                    return NoteEditorAction::None;
-                }
-                KeyCode::Char('C') if key.modifiers.contains(KeyModifiers::SHIFT) => {
-                    self.copy_selection(false);
-                    return NoteEditorAction::None;
-                }
-                KeyCode::Char('v') => {
-                    self.paste_system_clipboard();
-                    return NoteEditorAction::None;
-                }
-                KeyCode::Char('a') => {
-                    self.anchor = Some(0);
-                    self.cursor = plain_document_length(&self.document);
-                    return NoteEditorAction::None;
-                }
-                KeyCode::Left => {
-                    self.move_left(select, true);
-                    return NoteEditorAction::None;
-                }
-                KeyCode::Right => {
-                    self.move_right(select, true);
-                    return NoteEditorAction::None;
-                }
-                KeyCode::BackTab => {
-                    self.toolbar_focus = true;
-                    self.toolbar_selection = self
-                        .toolbar_selection
-                        .checked_sub(1)
-                        .unwrap_or_else(|| TOOLBAR_BUTTONS.len() - 1);
-                    return NoteEditorAction::None;
-                }
-                KeyCode::Tab => {
-                    self.toolbar_focus = true;
-                    self.toolbar_selection = (self.toolbar_selection + 1) % TOOLBAR_BUTTONS.len();
-                    return NoteEditorAction::None;
-                }
-                _ => return NoteEditorAction::None,
-            }
+            return self.handle_modified_key(key);
         }
         if self.toolbar_focus {
-            match key.code {
-                KeyCode::Left => {
-                    self.toolbar_selection = self.toolbar_selection.saturating_sub(1);
-                    return NoteEditorAction::None;
-                }
-                KeyCode::Right => {
-                    self.toolbar_selection =
-                        (self.toolbar_selection + 1).min(TOOLBAR_BUTTONS.len() - 1);
-                    return NoteEditorAction::None;
-                }
-                KeyCode::Enter | KeyCode::Char(' ') => {
-                    self.toolbar_focus = false;
-                    return self.apply_toolbar(TOOLBAR_BUTTONS[self.toolbar_selection]);
-                }
-                KeyCode::Tab | KeyCode::BackTab | KeyCode::Esc => {
-                    self.toolbar_focus = false;
-                    return NoteEditorAction::None;
-                }
-                _ => return NoteEditorAction::None,
-            }
+            return self.handle_toolbar_key(key);
         }
+        self.handle_document_key(key)
+    }
+
+    fn handle_discard_key(&mut self, key: KeyEvent) -> NoteEditorAction {
+        match key.code {
+            KeyCode::Enter => NoteEditorAction::Close,
+            KeyCode::Esc => {
+                self.pending_discard = false;
+                self.status = None;
+                NoteEditorAction::None
+            }
+            _ => NoteEditorAction::None,
+        }
+    }
+
+    fn handle_modified_key(&mut self, key: KeyEvent) -> NoteEditorAction {
+        let select = key.modifiers.contains(KeyModifiers::SHIFT);
+        match key.code {
+            KeyCode::Char('s') => NoteEditorAction::Save,
+            KeyCode::Enter => NoteEditorAction::SaveAndClose,
+            KeyCode::Char('z') => {
+                self.undo();
+                NoteEditorAction::None
+            }
+            KeyCode::Char('y') => {
+                self.redo();
+                NoteEditorAction::None
+            }
+            KeyCode::Char('b') => self.apply_toolbar(ToolbarButton::Bold),
+            KeyCode::Char('i') => self.apply_toolbar(ToolbarButton::Italic),
+            KeyCode::Char('u') => self.apply_toolbar(ToolbarButton::Underline),
+            KeyCode::Char('k') => self.apply_toolbar(ToolbarButton::Link),
+            KeyCode::Char('x') => {
+                self.copy_selection(true);
+                NoteEditorAction::None
+            }
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::SUPER) => {
+                self.copy_selection(false);
+                NoteEditorAction::None
+            }
+            KeyCode::Char('C') if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.copy_selection(false);
+                NoteEditorAction::None
+            }
+            KeyCode::Char('v') => {
+                self.paste_system_clipboard();
+                NoteEditorAction::None
+            }
+            KeyCode::Char('a') => {
+                self.anchor = Some(0);
+                self.cursor = plain_document_length(&self.document);
+                NoteEditorAction::None
+            }
+            KeyCode::Left => {
+                self.move_left(select, true);
+                NoteEditorAction::None
+            }
+            KeyCode::Right => {
+                self.move_right(select, true);
+                NoteEditorAction::None
+            }
+            KeyCode::BackTab => {
+                self.toolbar_focus = true;
+                self.toolbar_selection = self
+                    .toolbar_selection
+                    .checked_sub(1)
+                    .unwrap_or_else(|| TOOLBAR_BUTTONS.len() - 1);
+                NoteEditorAction::None
+            }
+            KeyCode::Tab => {
+                self.toolbar_focus = true;
+                self.toolbar_selection = (self.toolbar_selection + 1) % TOOLBAR_BUTTONS.len();
+                NoteEditorAction::None
+            }
+            _ => NoteEditorAction::None,
+        }
+    }
+
+    fn handle_toolbar_key(&mut self, key: KeyEvent) -> NoteEditorAction {
+        match key.code {
+            KeyCode::Left => {
+                self.toolbar_selection = self.toolbar_selection.saturating_sub(1);
+            }
+            KeyCode::Right => {
+                self.toolbar_selection =
+                    (self.toolbar_selection + 1).min(TOOLBAR_BUTTONS.len() - 1);
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                self.toolbar_focus = false;
+                return self.apply_toolbar(TOOLBAR_BUTTONS[self.toolbar_selection]);
+            }
+            KeyCode::Tab | KeyCode::BackTab | KeyCode::Esc => self.toolbar_focus = false,
+            _ => {}
+        }
+        NoteEditorAction::None
+    }
+
+    fn handle_document_key(&mut self, key: KeyEvent) -> NoteEditorAction {
         let select = key.modifiers.contains(KeyModifiers::SHIFT);
         match key.code {
             KeyCode::Esc => return self.request_close(),
@@ -871,22 +878,8 @@ impl NoteEditorState {
                 self.toolbar_selection = 0;
             }
             KeyCode::Enter => self.replace_selection("\n"),
-            KeyCode::Backspace => {
-                if self.selection().0 == self.selection().1 && self.cursor > 0 {
-                    self.anchor = Some(previous_grapheme_boundary(&self.text(), self.cursor));
-                }
-                self.replace_selection("");
-            }
-            KeyCode::Delete => {
-                if self.selection().0 == self.selection().1 {
-                    self.anchor = Some(next_grapheme_boundary(
-                        &self.text(),
-                        self.cursor,
-                        plain_document_length(&self.document),
-                    ));
-                }
-                self.replace_selection("");
-            }
+            KeyCode::Backspace => self.delete_grapheme(false),
+            KeyCode::Delete => self.delete_grapheme(true),
             KeyCode::Left => self.move_left(select, false),
             KeyCode::Right => self.move_right(select, false),
             KeyCode::Up => self.move_vertical(false, select),
@@ -916,6 +909,22 @@ impl NoteEditorState {
             _ => {}
         }
         NoteEditorAction::None
+    }
+
+    fn delete_grapheme(&mut self, forward: bool) {
+        if self.selection().0 == self.selection().1 {
+            let text = self.text();
+            if forward {
+                self.anchor = Some(next_grapheme_boundary(
+                    &text,
+                    self.cursor,
+                    plain_document_length(&self.document),
+                ));
+            } else if self.cursor > 0 {
+                self.anchor = Some(previous_grapheme_boundary(&text, self.cursor));
+            }
+        }
+        self.replace_selection("");
     }
 
     fn handle_conflict_key(&mut self, key: KeyEvent) -> NoteEditorAction {
@@ -1210,6 +1219,13 @@ fn plain_document_length(document: &NoteDocument) -> usize {
                 + usize::from(line.has_newline)
         })
         .sum()
+}
+
+fn is_plain_control_quit(key: KeyEvent) -> bool {
+    key.modifiers.contains(KeyModifiers::CONTROL)
+        && !key.modifiers.contains(KeyModifiers::SHIFT)
+        && !key.modifiers.contains(KeyModifiers::SUPER)
+        && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

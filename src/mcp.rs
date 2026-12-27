@@ -114,10 +114,6 @@ async fn handle_message(message: Value) -> Option<Value> {
     }
 }
 
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "A single dispatch table keeps tool names and handler coverage aligned."
-)]
 async fn dispatch_named_tool(
     api: &ApiClient,
     name: &str,
@@ -126,20 +122,10 @@ async fn dispatch_named_tool(
     if let Some(result) = crate::calendar::dispatch_calendar_tool(api, name, args).await {
         return result;
     }
+    if let Some(result) = dispatch_workspace_tool(api, name, args).await {
+        return result;
+    }
     match name {
-        "list_lists" => list_lists(api).await,
-        "create_list" => create_list(api, args).await,
-        "update_list" => update_list(api, args).await,
-        "delete_list" => delete_list(api, args).await,
-        "list_folders" => list_folders(api).await,
-        "create_folder" => create_folder(api, args).await,
-        "update_folder" => update_folder(api, args).await,
-        "delete_folder" => delete_folder(api, args).await,
-        "list_members" => list_members(api, args).await,
-        "remove_member" => remove_member(api, args).await,
-        "update_member_role" => update_member_role(api, args).await,
-        "undo_list" => undo_list(api, args).await,
-        "redo_list" => redo_list(api, args).await,
         "list_items" => list_items(api, args).await,
         "create_item" => create_item(api, args).await,
         "update_item" => update_item(api, args).await,
@@ -160,6 +146,30 @@ async fn dispatch_named_tool(
         "accept_invite" => accept_invite(api, args).await,
         _ => Err(tr_args("mcp-unknown-tool", &[("name", name.to_string())])),
     }
+}
+
+async fn dispatch_workspace_tool(
+    api: &ApiClient,
+    name: &str,
+    args: &Map<String, Value>,
+) -> Option<Result<Value, String>> {
+    let result = match name {
+        "list_lists" => list_lists(api).await,
+        "create_list" => create_list(api, args).await,
+        "update_list" => update_list(api, args).await,
+        "delete_list" => delete_list(api, args).await,
+        "list_folders" => list_folders(api).await,
+        "create_folder" => create_folder(api, args).await,
+        "update_folder" => update_folder(api, args).await,
+        "delete_folder" => delete_folder(api, args).await,
+        "list_members" => list_members(api, args).await,
+        "remove_member" => remove_member(api, args).await,
+        "update_member_role" => update_member_role(api, args).await,
+        "undo_list" => undo_list(api, args).await,
+        "redo_list" => redo_list(api, args).await,
+        _ => return None,
+    };
+    Some(result)
 }
 
 async fn handle_tool_call(params: &Value) -> Result<Value, String> {
@@ -4796,7 +4806,7 @@ mod tests {
         assert!(results[0]["content"][0]["text"]
             .as_str()
             .is_some_and(|text| text.contains("unexpected")));
-        assert_eq!(results[1]["isError"], true);
+        assert!(results[1]["isError"].as_bool().unwrap_or(false));
         assert_eq!(
             results[2]["structuredContent"]["data"]["action"],
             "item_deleted"

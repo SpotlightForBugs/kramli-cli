@@ -18,6 +18,21 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").ok_or("OUT_DIR is not set")?);
+    write_icon_lookup(&out_dir, &icons)?;
+    write_font_lookup(&out_dir, &manifest_dir)?;
+
+    println!("cargo:rerun-if-changed={}", icons_dir.display());
+    println!(
+        "cargo:rerun-if-changed={}",
+        manifest_dir
+            .join("assets/bootstrap-icons/font/bootstrap-icons.json")
+            .display()
+    );
+    println!("cargo:rerun-if-changed=build.rs");
+    Ok(())
+}
+
+fn write_icon_lookup(out_dir: &Path, icons: &[String]) -> Result<(), Box<dyn Error>> {
     let output = File::create(out_dir.join("bootstrap_icons.rs"))?;
     let mut output = BufWriter::new(output);
 
@@ -40,7 +55,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     writeln!(output, "    }}")?;
     writeln!(output, "}}")?;
     output.flush()?;
+    Ok(())
+}
 
+fn write_font_lookup(out_dir: &Path, manifest_dir: &Path) -> Result<(), Box<dyn Error>> {
     let font_dir = manifest_dir.join("assets/bootstrap-icons/font");
     let font_map_path = font_dir.join("bootstrap-icons.json");
     let font_map: std::collections::BTreeMap<String, u32> =
@@ -63,10 +81,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     writeln!(font_output, "    char::from_u32(codepoint)")?;
     writeln!(font_output, "}}")?;
     font_output.flush()?;
-
-    println!("cargo:rerun-if-changed={}", icons_dir.display());
-    println!("cargo:rerun-if-changed={}", font_map_path.display());
-    println!("cargo:rerun-if-changed=build.rs");
     Ok(())
 }
 
@@ -75,7 +89,7 @@ fn icon_names(icons_dir: &Path) -> Result<Vec<String>, Box<dyn Error>> {
 
     for entry in fs::read_dir(icons_dir)? {
         let entry = entry?;
-        if !entry.file_type()?.is_file() {
+        if entry.file_type()?.is_dir() {
             continue;
         }
 
