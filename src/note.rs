@@ -454,10 +454,9 @@ impl NoteDocument {
                 conflicts: Vec::new(),
             });
         }
-        rebased.saved_markdown = submitted.markdown.clone();
         let local = self.markdown.clone();
         let outcome = rebased.merge_remote(server, old_base, &local)?;
-        rebased.saved_markdown = submitted.markdown.clone();
+        rebased.saved_markdown.clone_from(&submitted.markdown);
         *self = rebased;
         Ok(outcome)
     }
@@ -503,8 +502,7 @@ impl NoteDocument {
         let local_plain = self
             .rich_ops
             .as_deref()
-            .map(quill_plain_text)
-            .unwrap_or_else(|| local.clone());
+            .map_or_else(|| local.clone(), quill_plain_text);
         let old_base_plain = quill_plain_text(&old_base.base_delta);
         let old_base_merge = if self.rich_ops.is_some() {
             old_base_plain.clone()
@@ -1069,7 +1067,7 @@ struct QuillVisibleLine {
 fn quill_lines_from_ops(ops: &[DeltaOp]) -> Vec<QuillVisibleLine> {
     let mut result = Vec::new();
     let mut current = Vec::new();
-    let mut text = String::new();
+    let mut text = String::default();
     let mut opaque = false;
     for op in ops {
         if let Some(value) = op.as_text() {
@@ -1197,29 +1195,80 @@ fn apply_quill_ops(
     {
         return Err(tr("cli-note-formatting-unsafe"));
     }
-
+    let format = QuillInlineFormat {
+        bold,
+        italic,
+        underline,
+        strike,
+        code,
+        link,
+    };
     let mut chars = flatten_quill_chars(source);
     if end > chars.len() {
         return Err(tr("cli-note-formatting-unsafe"));
     }
-
-    let line_ranges = quill_line_ranges(&chars);
-    let affected = line_ranges
+    let affected = affected_quill_lines(&chars, start, end)?;
+    set_affected_quill_blocks(&mut chars, &affected, block);
+    let insertion_attributes =
+        quill_insertion_attributes(&chars, start, end, replacement, &format, insertion_override);
+    let newline_attributes = chars[start..end]
         .iter()
-        .copied()
+        .chain(chars[end..].iter())
+        .find(|character| character.ch == '\n' && character.embed.is_none())
+        .map(|character| character.attributes.clone())
+        .unwrap_or_default();
+    let mut edited = replace_quill_chars(
+        &chars,
+        start,
+        end,
+        replacement,
+        &insertion_attributes,
+        &newline_attributes,
+        block,
+    );
+    let replacement_end = start + replacement.chars().count();
+    apply_quill_inline_format(&mut edited[start..replacement_end], &format);
+    ensure_quill_newline(&mut edited, block);
+    Ok(rebuild_quill_ops(&edited))
+}
+
+#[derive(Clone, Debug, Default)]
+struct QuillInlineFormat {
+    bold: Option<bool>,
+    italic: Option<bool>,
+    underline: Option<bool>,
+    strike: Option<bool>,
+    code: Option<bool>,
+    link: Option<String>,
+}
+
+fn affected_quill_lines(
+    chars: &[QuillChar],
+    start: usize,
+    end: usize,
+) -> Result<Vec<(usize, usize)>, String> {
+    let affected = quill_line_ranges(chars)
+        .into_iter()
         .filter(|(line_start, line_end)| range_touches_line(start, end, *line_start, *line_end))
         .collect::<Vec<_>>();
     if affected
         .iter()
-        .any(|(line_start, line_end)| quill_line_is_opaque(&chars, *line_start, *line_end))
+        .any(|(line_start, line_end)| quill_line_is_opaque(chars, *line_start, *line_end))
     {
         return Err(tr("note-embed-edit-blocked"));
     }
+    Ok(affected)
+}
 
+fn set_affected_quill_blocks(
+    chars: &mut [QuillChar],
+    affected: &[(usize, usize)],
+    block: Option<QuillBlockStyle>,
+) {
     // Retain all unrelated attributes on newline operations. A requested block
     // style changes only the canonical block keys.
     if let Some(style) = block {
-        for (line_start, line_end) in &affected {
+        for (line_start, line_end) in affected {
             if let Some(newline) = chars[*line_start..*line_end]
                 .iter_mut()
                 .find(|character| character.ch == '\n' && character.embed.is_none())
@@ -1228,24 +1277,27 @@ fn apply_quill_ops(
             }
         }
     }
+}
 
+fn quill_inline_style_at(chars: &[QuillChar], position: usize) -> Option<InlineStyle> {
+    chars
+        .get(position)
+        .filter(|character| character.ch != '\n' && character.embed.is_none())
+        .map(|character| InlineStyle::from_attributes(&character.attributes))
+}
+
+fn quill_selected_style(
+    chars: &[QuillChar],
+    start: usize,
+    end: usize,
+    replacement: &str,
+) -> InlineStyle {
     let left_style = start
         .checked_sub(1)
-        .and_then(|position| chars.get(position))
-        .filter(|character| character.ch != '\n' && character.embed.is_none())
-        .map(|character| InlineStyle::from_attributes(&character.attributes));
-    let right_style = chars
-        .get(start)
-        .filter(|character| character.ch != '\n' && character.embed.is_none())
-        .map(|character| InlineStyle::from_attributes(&character.attributes));
-    let selected_style = if start == end && !replacement.is_empty() {
-        chars
-            .get(start)
-            .filter(|character| character.ch != '\n' && character.embed.is_none())
-            .map(|character| InlineStyle::from_attributes(&character.attributes))
-            .or(left_style)
-            .or(right_style)
-            .unwrap_or_default()
+        .and_then(|position| quill_inline_style_at(chars, position));
+    let right_style = quill_inline_style_at(chars, start);
+    if start == end && !replacement.is_empty() {
+        right_style.or(left_style).unwrap_or_default()
     } else {
         chars[start..end]
             .iter()
@@ -1254,36 +1306,52 @@ fn apply_quill_ops(
             .or(left_style)
             .or(right_style)
             .unwrap_or_default()
-    };
+    }
+}
+
+fn quill_insertion_attributes(
+    chars: &[QuillChar],
+    start: usize,
+    end: usize,
+    replacement: &str,
+    format: &QuillInlineFormat,
+    insertion_override: Option<Map<String, Value>>,
+) -> Map<String, Value> {
+    let selected_style = quill_selected_style(chars, start, end, replacement);
     let insertion_style = InlineStyle {
-        bold: bold.unwrap_or(selected_style.bold),
-        italic: italic.unwrap_or(selected_style.italic),
-        underline: underline.unwrap_or(selected_style.underline),
-        strike: strike.unwrap_or(selected_style.strike),
-        code: code.unwrap_or(selected_style.code),
-        link: match link.as_deref() {
+        bold: format.bold.unwrap_or(selected_style.bold),
+        italic: format.italic.unwrap_or(selected_style.italic),
+        underline: format.underline.unwrap_or(selected_style.underline),
+        strike: format.strike.unwrap_or(selected_style.strike),
+        code: format.code.unwrap_or(selected_style.code),
+        link: match format.link.as_deref() {
             None => selected_style.link.clone(),
             Some("") => None,
             Some(url) => Some(url.to_string()),
         },
     };
-    let mut insertion_attributes = insertion_override.unwrap_or_default();
+    let mut attributes = insertion_override.unwrap_or_default();
     if start == end && !replacement.is_empty() {
         let mut inherited = Map::new();
         insertion_style.apply_to(&mut inherited);
         for (key, value) in inherited {
-            insertion_attributes.entry(key).or_insert(value);
+            attributes.entry(key).or_insert(value);
         }
     } else {
-        insertion_style.apply_to(&mut insertion_attributes);
+        insertion_style.apply_to(&mut attributes);
     }
-    let newline_attributes = chars[start..end]
-        .iter()
-        .chain(chars[end..].iter())
-        .find(|character| character.ch == '\n' && character.embed.is_none())
-        .map(|character| character.attributes.clone())
-        .unwrap_or_default();
+    attributes
+}
 
+fn replace_quill_chars(
+    chars: &[QuillChar],
+    start: usize,
+    end: usize,
+    replacement: &str,
+    insertion_attributes: &Map<String, Value>,
+    newline_attributes: &Map<String, Value>,
+    block: Option<QuillBlockStyle>,
+) -> Vec<QuillChar> {
     // Sending the selected text unchanged is the explicit format-selection
     // operation. An empty replacement remains a normal deletion.
     let selected_text: String = chars[start..end]
@@ -1310,20 +1378,22 @@ fn apply_quill_ops(
         }
     }
     edited.extend_from_slice(&chars[end..]);
-    let replacement_end = start + replacement.chars().count();
+    edited
+}
 
+fn apply_quill_inline_format(chars: &mut [QuillChar], format: &QuillInlineFormat) {
     // Only explicitly supplied styles change existing characters. Unspecified
     // styles (including mixed-style selections) remain exactly as they were.
-    for character in &mut edited[start..replacement_end] {
+    for character in chars {
         if character.ch == '\n' || character.embed.is_some() {
             continue;
         }
         for (toggle, key) in [
-            (bold, "b"),
-            (italic, "i"),
-            (underline, "u"),
-            (strike, "s"),
-            (code, "c"),
+            (format.bold, "b"),
+            (format.italic, "i"),
+            (format.underline, "u"),
+            (format.strike, "s"),
+            (format.code, "c"),
         ] {
             if let Some(enabled) = toggle {
                 if enabled {
@@ -1335,7 +1405,7 @@ fn apply_quill_ops(
                 }
             }
         }
-        if let Some(url) = link.as_deref() {
+        if let Some(url) = format.link.as_deref() {
             character.attributes.remove("a");
             character.attributes.remove("link");
             if !url.is_empty() {
@@ -1345,18 +1415,20 @@ fn apply_quill_ops(
             }
         }
     }
+}
 
-    if !edited
+fn ensure_quill_newline(chars: &mut Vec<QuillChar>, block: Option<QuillBlockStyle>) {
+    if chars
         .last()
         .is_some_and(|character| character.ch == '\n' && character.embed.is_none())
     {
-        let mut attributes = Map::new();
-        if let Some(style) = block {
-            set_quill_block(&mut attributes, style);
-        }
-        edited.push(QuillChar::text('\n', attributes));
+        return;
     }
-    Ok(rebuild_quill_ops(&edited))
+    let mut attributes = Map::new();
+    if let Some(style) = block {
+        set_quill_block(&mut attributes, style);
+    }
+    chars.push(QuillChar::text('\n', attributes));
 }
 
 fn set_quill_block(attributes: &mut Map<String, Value>, block: QuillBlockStyle) {
@@ -1420,12 +1492,17 @@ fn normalize_markdown(markdown: &str) -> String {
     normalized.trim_end_matches('\n').to_string()
 }
 
+/// Split only on LF, including the final empty field. Unlike `str::lines`,
+/// this preserves CR bytes and trailing empty lines in canonical Delta text.
 fn source_lines(markdown: &str) -> Vec<&str> {
-    if markdown.is_empty() {
-        vec![""]
-    } else {
-        markdown.split('\n').collect()
+    let mut lines = Vec::new();
+    let mut start = 0;
+    for (end, _) in markdown.match_indices('\n') {
+        lines.push(&markdown[start..end]);
+        start = end + 1;
     }
+    lines.push(&markdown[start..]);
+    lines
 }
 
 fn render_lines(lines: &[DocumentLine]) -> String {
@@ -1482,7 +1559,7 @@ fn safe_link(url: &str) -> bool {
 }
 
 fn markdown_escape(text: &str) -> String {
-    let mut result = String::new();
+    let mut result = String::default();
     for ch in text.chars() {
         if matches!(
             ch,
@@ -1516,7 +1593,7 @@ fn code_span(text: &str) -> String {
 }
 
 fn project_segments(segments: &[Segment]) -> Option<String> {
-    let mut result = String::new();
+    let mut result = String::default();
     let mut index = 0;
     while index < segments.len() {
         let Segment::Text { text, attributes } = &segments[index];
@@ -1601,7 +1678,7 @@ fn line_prefix(attributes: &Map<String, Value>, continuation: bool) -> String {
             }
         }
         Some("quote") => "> ".to_string(),
-        _ => String::new(),
+        _ => String::default(),
     };
     format!("{indentation}{prefix}")
 }
@@ -1632,7 +1709,7 @@ fn project_lines(ops: &[DeltaOp]) -> (Vec<DocumentLine>, Vec<OpaqueEmbed>) {
     };
     for op in ops {
         if let Some(text) = op.as_text() {
-            let parts = text.split('\n').collect::<Vec<_>>();
+            let parts = source_lines(text);
             for (index, part) in parts.iter().enumerate() {
                 if !part.is_empty() {
                     pending.push(DeltaOp::text(*part, op.attributes.clone()));
@@ -1772,7 +1849,7 @@ fn project_lines(ops: &[DeltaOp]) -> (Vec<DocumentLine>, Vec<OpaqueEmbed>) {
     }
     if lines.is_empty() {
         lines.push(DocumentLine {
-            markdown: String::new(),
+            markdown: String::default(),
             ops: Vec::new(),
             segments: Vec::new(),
             kind: LineKind::Plain,
@@ -1881,7 +1958,7 @@ fn strings(value: &[String], range: std::ops::Range<usize>) -> Vec<String> {
 fn merge_markdown_projection_lines(base_lines: &[DocumentLine], edited: &str) -> Vec<String> {
     let mut lines = Vec::new();
     let mut fenced = Vec::new();
-    for line in edited.split('\n') {
+    for line in source_lines(edited) {
         if line.trim_start().starts_with("```") {
             if fenced.is_empty() {
                 fenced.push(line.to_string());
@@ -1900,7 +1977,7 @@ fn merge_markdown_projection_lines(base_lines: &[DocumentLine], edited: &str) ->
         lines.extend(fenced);
     }
     if base_lines.is_empty() && lines.is_empty() {
-        vec![String::new()]
+        vec![String::default()]
     } else {
         lines
     }
@@ -2107,105 +2184,144 @@ fn parse_inline(source: &str, inherited: &Map<String, Value>) -> Result<Vec<Delt
 impl InlineParser<'_> {
     fn parse(&mut self, inherited: &Map<String, Value>) -> Result<Vec<DeltaOp>, String> {
         let mut ops = Vec::new();
-        let mut plain = String::new();
+        let mut plain = String::default();
         while self.position < self.source.len() {
             let rest = self.remaining();
-            if rest.starts_with("\\") && self.position + 1 < self.source.len() {
+            if rest.starts_with('\\') && self.position + 1 < self.source.len() {
                 plain.push(self.source[self.position + 1]);
                 self.position += 2;
                 continue;
             }
-            if rest.starts_with('`') {
-                let count = rest.chars().take_while(|ch| *ch == '`').count();
-                let delimiter = "`".repeat(count);
-                if let Some(end) = self.find_from(self.position + count, &delimiter) {
-                    if !plain.is_empty() {
-                        push_op(&mut ops, DeltaOp::text(&plain, inherited.clone()));
-                        plain.clear();
-                    }
-                    let text = self.slice(self.position + count, end);
-                    let mut attrs = inherited.clone();
-                    attrs.insert("c".to_string(), Value::Bool(true));
-                    push_op(&mut ops, DeltaOp::text(text, attrs));
-                    self.position = end + count;
-                    continue;
-                }
-            }
-            let matched = ["***", "___", "~~", "**", "__", "*", "_"]
-                .into_iter()
-                .find(|delimiter| rest.starts_with(delimiter));
-            if let Some(delimiter) = matched {
-                let count = delimiter.chars().count();
-                if let Some(end) = self.find_from(self.position + count, delimiter) {
-                    if end > self.position + count {
-                        if !plain.is_empty() {
-                            push_op(&mut ops, DeltaOp::text(&plain, inherited.clone()));
-                            plain.clear();
-                        }
-                        let inner = self.slice(self.position + count, end);
-                        let mut attrs = inherited.clone();
-                        match delimiter {
-                            "**" | "__" | "***" | "___" => {
-                                attrs.insert("b".to_string(), Value::Bool(true));
-                            }
-                            "~~" => {
-                                attrs.insert("s".to_string(), Value::Bool(true));
-                            }
-                            _ => {
-                                attrs.insert("i".to_string(), Value::Bool(true));
-                            }
-                        }
-                        if delimiter.len() == 3 {
-                            attrs.insert("i".to_string(), Value::Bool(true));
-                        }
-                        for op in parse_inline(&inner, &attrs)? {
-                            push_op(&mut ops, op);
-                        }
-                        self.position = end + count;
-                        continue;
-                    }
-                }
-            }
-            if rest.starts_with("<u>") {
-                if let Some(end) = self.find_from(self.position + 3, "</u>") {
-                    if !plain.is_empty() {
-                        push_op(&mut ops, DeltaOp::text(&plain, inherited.clone()));
-                        plain.clear();
-                    }
-                    let inner = self.slice(self.position + 3, end);
-                    let mut attrs = inherited.clone();
-                    attrs.insert("u".to_string(), Value::Bool(true));
-                    for op in parse_inline(&inner, &attrs)? {
-                        push_op(&mut ops, op);
-                    }
-                    self.position = end + 4;
-                    continue;
-                }
-            }
-            if rest.starts_with('[') {
-                if let Some((label, url, end)) = parse_link(self.source, self.position) {
-                    if safe_link(&url) {
-                        if !plain.is_empty() {
-                            push_op(&mut ops, DeltaOp::text(&plain, inherited.clone()));
-                            plain.clear();
-                        }
-                        let mut attrs = inherited.clone();
-                        attrs.insert("a".to_string(), Value::String(url));
-                        for op in parse_inline(&label, &attrs)? {
-                            push_op(&mut ops, op);
-                        }
-                        self.position = end;
-                        continue;
-                    }
-                }
+            if self.parse_code_span(&rest, inherited, &mut plain, &mut ops)?
+                || self.parse_emphasis(&rest, inherited, &mut plain, &mut ops)?
+                || self.parse_underline(&rest, inherited, &mut plain, &mut ops)?
+                || self.parse_inline_link(&rest, inherited, &mut plain, &mut ops)?
+            {
+                continue;
             }
             plain.push(self.source[self.position]);
             self.position += 1;
         }
-        if !plain.is_empty() {
-            push_op(&mut ops, DeltaOp::text(plain, inherited.clone()));
-        }
+        flush_plain_inline(&mut ops, &mut plain, inherited);
         Ok(ops)
+    }
+
+    fn parse_code_span(
+        &mut self,
+        rest: &str,
+        inherited: &Map<String, Value>,
+        plain: &mut String,
+        ops: &mut Vec<DeltaOp>,
+    ) -> Result<bool, String> {
+        if !rest.starts_with('`') {
+            return Ok(false);
+        }
+        let count = rest.chars().take_while(|ch| *ch == '`').count();
+        let delimiter = "`".repeat(count);
+        let Some(end) = self.find_from(self.position + count, &delimiter) else {
+            return Ok(false);
+        };
+        flush_plain_inline(ops, plain, inherited);
+        let text = self.slice(self.position + count, end);
+        let mut attrs = inherited.clone();
+        attrs.insert("c".to_string(), Value::Bool(true));
+        push_op(ops, DeltaOp::text(text, attrs));
+        self.position = end + count;
+        Ok(true)
+    }
+
+    fn parse_emphasis(
+        &mut self,
+        rest: &str,
+        inherited: &Map<String, Value>,
+        plain: &mut String,
+        ops: &mut Vec<DeltaOp>,
+    ) -> Result<bool, String> {
+        let Some(delimiter) = ["***", "___", "~~", "**", "__", "*", "_"]
+            .into_iter()
+            .find(|delimiter| rest.starts_with(delimiter))
+        else {
+            return Ok(false);
+        };
+        let count = delimiter.chars().count();
+        let Some(end) = self.find_from(self.position + count, delimiter) else {
+            return Ok(false);
+        };
+        if end == self.position + count {
+            return Ok(false);
+        }
+        flush_plain_inline(ops, plain, inherited);
+        let inner = self.slice(self.position + count, end);
+        let mut attrs = inherited.clone();
+        match delimiter {
+            "**" | "__" | "***" | "___" => {
+                attrs.insert("b".to_string(), Value::Bool(true));
+            }
+            "~~" => {
+                attrs.insert("s".to_string(), Value::Bool(true));
+            }
+            _ => {
+                attrs.insert("i".to_string(), Value::Bool(true));
+            }
+        }
+        if delimiter.len() == 3 {
+            attrs.insert("i".to_string(), Value::Bool(true));
+        }
+        for op in parse_inline(&inner, &attrs)? {
+            push_op(ops, op);
+        }
+        self.position = end + count;
+        Ok(true)
+    }
+
+    fn parse_underline(
+        &mut self,
+        rest: &str,
+        inherited: &Map<String, Value>,
+        plain: &mut String,
+        ops: &mut Vec<DeltaOp>,
+    ) -> Result<bool, String> {
+        if !rest.starts_with("<u>") {
+            return Ok(false);
+        }
+        let Some(end) = self.find_from(self.position + 3, "</u>") else {
+            return Ok(false);
+        };
+        flush_plain_inline(ops, plain, inherited);
+        let inner = self.slice(self.position + 3, end);
+        let mut attrs = inherited.clone();
+        attrs.insert("u".to_string(), Value::Bool(true));
+        for op in parse_inline(&inner, &attrs)? {
+            push_op(ops, op);
+        }
+        self.position = end + 4;
+        Ok(true)
+    }
+
+    fn parse_inline_link(
+        &mut self,
+        rest: &str,
+        inherited: &Map<String, Value>,
+        plain: &mut String,
+        ops: &mut Vec<DeltaOp>,
+    ) -> Result<bool, String> {
+        if !rest.starts_with('[') {
+            return Ok(false);
+        }
+        let Some((label, url, end)) = parse_link(self.source, self.position) else {
+            return Ok(false);
+        };
+        if !safe_link(&url) {
+            return Ok(false);
+        }
+        flush_plain_inline(ops, plain, inherited);
+        let mut attrs = inherited.clone();
+        attrs.insert("a".to_string(), Value::String(url));
+        for op in parse_inline(&label, &attrs)? {
+            push_op(ops, op);
+        }
+        self.position = end;
+        Ok(true)
     }
 
     fn remaining(&self) -> String {
@@ -2221,6 +2337,12 @@ impl InlineParser<'_> {
 
     fn slice(&self, start: usize, end: usize) -> String {
         self.source[start..end].iter().collect()
+    }
+}
+
+fn flush_plain_inline(ops: &mut Vec<DeltaOp>, plain: &mut String, inherited: &Map<String, Value>) {
+    if !plain.is_empty() {
+        push_op(ops, DeltaOp::text(std::mem::take(plain), inherited.clone()));
     }
 }
 
@@ -2271,36 +2393,56 @@ fn three_way_merge(base: &str, local: &str, remote: &str) -> MergeOutcome {
         .into_iter()
         .map(str::to_string)
         .collect::<Vec<_>>();
-    let local_changes = line_diff(&base, &local);
-    let remote_changes = line_diff(&base, &remote);
-    let mut conflicts: Vec<ConflictHunk> = Vec::new();
-    for left in local_changes
-        .iter()
+    let local_changes = changed_diff_ops(line_diff(&base, &local));
+    let remote_changes = changed_diff_ops(line_diff(&base, &remote));
+    let mut conflicts = merge_conflict_ranges(&local_changes, &remote_changes, &local, &remote);
+    fill_conflict_bases(&mut conflicts, &base);
+    let merged = merge_changed_lines(
+        &base,
+        &local,
+        &remote,
+        &local_changes,
+        &remote_changes,
+        &conflicts,
+    );
+    fill_conflict_sides(
+        &mut conflicts,
+        &base,
+        &local,
+        &remote,
+        &local_changes,
+        &remote_changes,
+    );
+    MergeOutcome {
+        markdown: merged,
+        merged_delta: None,
+        conflicts,
+    }
+}
+
+fn changed_diff_ops(changes: Vec<DiffOp>) -> Vec<DiffOp> {
+    changes
+        .into_iter()
         .filter(|change| change.tag != DiffTag::Equal)
-    {
-        for right in remote_changes
-            .iter()
-            .filter(|change| change.tag != DiffTag::Equal)
-        {
-            if left == right
-                && strings(&local, left.new_start..left.new_end)
-                    == strings(&remote, right.new_start..right.new_end)
-            {
-                continue;
-            }
-            let touching_insert = left.old_start == left.old_end
-                && right.old_start == right.old_end
-                && left.old_start == right.old_start;
-            let left_inside = left.old_start == left.old_end
-                && right.old_start < left.old_start
-                && left.old_start < right.old_end;
-            let right_inside = right.old_start == right.old_end
-                && left.old_start < right.old_start
-                && right.old_start < left.old_end;
-            let overlap = left.old_start != left.old_end
-                && right.old_start != right.old_end
-                && left.old_start.max(right.old_start) < left.old_end.min(right.old_end);
-            if !(touching_insert || left_inside || right_inside || overlap) {
+        .collect()
+}
+
+fn duplicate_diff(left: &DiffOp, right: &DiffOp, local: &[String], remote: &[String]) -> bool {
+    left == right
+        && strings(local, left.new_start..left.new_end)
+            == strings(remote, right.new_start..right.new_end)
+}
+
+fn merge_conflict_ranges(
+    local_changes: &[DiffOp],
+    remote_changes: &[DiffOp],
+    local: &[String],
+    remote: &[String],
+) -> Vec<ConflictHunk> {
+    let mut conflicts: Vec<ConflictHunk> = Vec::new();
+    for left in local_changes {
+        for right in remote_changes {
+            if duplicate_diff(left, right, local, remote) || !diff_ops_overlap(left, right) {
                 continue;
             }
             let start = left.old_start.min(right.old_start);
@@ -2314,47 +2456,67 @@ fn three_way_merge(base: &str, local: &str, remote: &str) -> MergeOutcome {
             conflicts.push(ConflictHunk {
                 start_line: start,
                 end_line: end,
-                base: strings(&base, start..end).join("\n"),
-                local: String::new(),
-                server: String::new(),
+                base: String::default(),
+                local: String::default(),
+                server: String::default(),
             });
         }
     }
+    conflicts
+}
+
+fn diff_ops_overlap(left: &DiffOp, right: &DiffOp) -> bool {
+    let left_insert = left.old_start == left.old_end;
+    let right_insert = right.old_start == right.old_end;
+    (left_insert && right_insert && left.old_start == right.old_start)
+        || (left_insert && right.old_start < left.old_start && left.old_start < right.old_end)
+        || (right_insert && left.old_start < right.old_start && right.old_start < left.old_end)
+        || (!left_insert
+            && !right_insert
+            && left.old_start.max(right.old_start) < left.old_end.min(right.old_end))
+}
+
+fn fill_conflict_bases(conflicts: &mut [ConflictHunk], base: &[String]) {
+    for hunk in conflicts {
+        hunk.base = strings(base, hunk.start_line..hunk.end_line).join("\n");
+    }
+}
+
+fn skip_conflicted_changes(changes: &[DiffOp], index: &mut usize, hunk: &ConflictHunk) {
+    while changes
+        .get(*index)
+        .is_some_and(|change| change.old_start < hunk.end_line && change.old_end >= hunk.start_line)
+    {
+        *index += 1;
+    }
+}
+
+fn merge_changed_lines(
+    base: &[String],
+    local: &[String],
+    remote: &[String],
+    local_changes: &[DiffOp],
+    remote_changes: &[DiffOp],
+    conflicts: &[ConflictHunk],
+) -> String {
     let mut merged = Vec::new();
     let mut cursor = 0;
     let mut local_index = 0;
     let mut remote_index = 0;
-    let local_filtered = local_changes
-        .iter()
-        .filter(|change| change.tag != DiffTag::Equal)
-        .collect::<Vec<_>>();
-    let remote_filtered = remote_changes
-        .iter()
-        .filter(|change| change.tag != DiffTag::Equal)
-        .collect::<Vec<_>>();
     let mut conflict_index = 0;
     while cursor <= base.len() {
-        let conflict = conflicts.get(conflict_index).cloned();
-        if let Some(hunk) = &conflict {
+        if let Some(hunk) = conflicts.get(conflict_index) {
             if cursor == hunk.start_line {
-                merged.extend(strings(&base, hunk.start_line..hunk.end_line));
+                merged.extend(strings(base, hunk.start_line..hunk.end_line));
                 cursor = hunk.end_line;
                 conflict_index += 1;
-                while local_filtered.get(local_index).is_some_and(|change| {
-                    change.old_start < hunk.end_line && change.old_end >= hunk.start_line
-                }) {
-                    local_index += 1;
-                }
-                while remote_filtered.get(remote_index).is_some_and(|change| {
-                    change.old_start < hunk.end_line && change.old_end >= hunk.start_line
-                }) {
-                    remote_index += 1;
-                }
+                skip_conflicted_changes(local_changes, &mut local_index, hunk);
+                skip_conflicted_changes(remote_changes, &mut remote_index, hunk);
                 continue;
             }
         }
-        let next_local = local_filtered.get(local_index).copied();
-        let next_remote = remote_filtered.get(remote_index).copied();
+        let next_local = local_changes.get(local_index);
+        let next_remote = remote_changes.get(remote_index);
         let next_start = next_local
             .map(|change| change.old_start)
             .into_iter()
@@ -2368,11 +2530,7 @@ fn three_way_merge(base: &str, local: &str, remote: &str) -> MergeOutcome {
             continue;
         }
         let duplicate = next_local.is_some_and(|left| {
-            next_remote.is_some_and(|right| {
-                left == right
-                    && strings(&local, left.new_start..left.new_end)
-                        == strings(&remote, right.new_start..right.new_end)
-            })
+            next_remote.is_some_and(|right| duplicate_diff(left, right, local, remote))
         });
         let prefer_local = next_local
             .is_some_and(|left| next_remote.is_none_or(|right| left.old_start <= right.old_start));
@@ -2382,7 +2540,7 @@ fn three_way_merge(base: &str, local: &str, remote: &str) -> MergeOutcome {
             next_remote
         };
         if let Some(change) = change {
-            let source = if prefer_local { &local } else { &remote };
+            let source = if prefer_local { local } else { remote };
             if !duplicate || prefer_local {
                 merged.extend(strings(source, change.new_start..change.new_end));
             }
@@ -2402,35 +2560,27 @@ fn three_way_merge(base: &str, local: &str, remote: &str) -> MergeOutcome {
     if cursor < base.len() {
         merged.extend_from_slice(&base[cursor..]);
     }
-    for hunk in &mut conflicts {
-        let local_text = apply_fragment(
-            &base,
-            &local,
-            &local_filtered,
-            hunk.start_line,
-            hunk.end_line,
-        );
-        let server_text = apply_fragment(
-            &base,
-            &remote,
-            &remote_filtered,
-            hunk.start_line,
-            hunk.end_line,
-        );
-        hunk.local = local_text;
-        hunk.server = server_text;
-    }
-    MergeOutcome {
-        markdown: merged.join("\n"),
-        merged_delta: None,
-        conflicts,
+    merged.join("\n")
+}
+
+fn fill_conflict_sides(
+    conflicts: &mut [ConflictHunk],
+    base: &[String],
+    local: &[String],
+    remote: &[String],
+    local_changes: &[DiffOp],
+    remote_changes: &[DiffOp],
+) {
+    for hunk in conflicts {
+        hunk.local = apply_fragment(base, local, local_changes, hunk.start_line, hunk.end_line);
+        hunk.server = apply_fragment(base, remote, remote_changes, hunk.start_line, hunk.end_line);
     }
 }
 
 fn apply_fragment(
     base: &[String],
     edited: &[String],
-    changes: &[&DiffOp],
+    changes: &[DiffOp],
     start: usize,
     end: usize,
 ) -> String {
@@ -3414,7 +3564,7 @@ mod tests {
         assert!(doc.quill_lines()[0].runs.iter().all(|run| run.bold));
         let delta: Value = serde_json::from_str(&doc.to_delta_json().unwrap()).unwrap();
         assert_eq!(delta[0]["insert"], "one");
-        assert_eq!(delta[0]["attributes"]["b"], true);
+        assert!(delta[0]["attributes"]["b"].as_bool().unwrap_or_default());
         assert_eq!(delta[1]["insert"], "\n");
     }
 

@@ -6,6 +6,7 @@ use crate::models::{ItemComment, ListItem, Member};
 use crate::note::NoteDocument;
 
 use super::interaction::ConfirmationKind;
+use super::list_settings::WorkspaceMutation;
 use super::*;
 
 #[derive(Clone, Debug)]
@@ -17,7 +18,7 @@ pub(crate) struct PendingOperation {
 
 #[derive(Debug)]
 pub(crate) enum OperationResult {
-    WorkspaceMutation(super::list_settings::WorkspaceMutation),
+    WorkspaceMutation(WorkspaceMutation),
     Folders {
         result: Result<Vec<crate::models::Folder>, String>,
     },
@@ -112,144 +113,8 @@ impl App {
         ) {
             self.live_refresh_after = Some(Instant::now() + Duration::from_millis(1200));
         }
-        let failed = match &result {
-            OperationResult::ItemSaved { result, .. }
-            | OperationResult::ItemToggled { result, .. } => result.is_err(),
-            OperationResult::NoteSaved { result, .. } => result.is_err(),
-            OperationResult::ItemDeleted { result, .. }
-            | OperationResult::Invite { result, .. }
-            | OperationResult::Undo { result, .. } => result.is_err(),
-            OperationResult::CommentAdded { result, .. } => result.is_err(),
-            OperationResult::AttachmentUploaded { result, .. } => result.is_err(),
-            OperationResult::Members { result } => result.is_err(),
-            OperationResult::Folders { result } => result.is_err(),
-            OperationResult::WorkspaceMutation(mutation) => match mutation {
-                super::list_settings::WorkspaceMutation::ListSaved { result, .. } => {
-                    result.is_err()
-                }
-                super::list_settings::WorkspaceMutation::ListDeleted { result, .. }
-                | super::list_settings::WorkspaceMutation::FolderDeleted { result, .. } => {
-                    result.is_err()
-                }
-                super::list_settings::WorkspaceMutation::ViewModeSaved { result, .. } => {
-                    result.is_err()
-                }
-                super::list_settings::WorkspaceMutation::FolderSaved { result } => result.is_err(),
-            },
-        };
-
-        if failed {
-            let note_conflict = match &result {
-                OperationResult::NoteSaved {
-                    list_id,
-                    editor_instance_id,
-                    result: Err((_, error_payload)),
-                    ..
-                } => error_payload
-                    .as_ref()
-                    .and_then(live_sync::note_conflict_payload)
-                    .map(|payload| (*list_id, *editor_instance_id, payload)),
-                _ => None,
-            };
-            let failed_note = match &result {
-                OperationResult::NoteSaved {
-                    list_id,
-                    editor_instance_id,
-                    result: Err(_),
-                    ..
-                } => Some((*list_id, *editor_instance_id)),
-                _ => None,
-            };
-            let error = match result {
-                OperationResult::ItemSaved { result, .. }
-                | OperationResult::ItemToggled { result, .. } => result.unwrap_err(),
-                OperationResult::ItemDeleted { result, .. }
-                | OperationResult::Invite { result, .. }
-                | OperationResult::Undo { result, .. } => result.unwrap_err(),
-                OperationResult::NoteSaved { result, .. } => result.unwrap_err().0,
-                OperationResult::CommentAdded { result, .. } => result.unwrap_err(),
-                OperationResult::AttachmentUploaded { result, .. } => result.unwrap_err(),
-                OperationResult::Members { result } => result.unwrap_err(),
-                OperationResult::Folders { result } => result.unwrap_err(),
-                OperationResult::WorkspaceMutation(mutation) => match mutation {
-                    super::list_settings::WorkspaceMutation::ListSaved { result, .. } => {
-                        result.unwrap_err()
-                    }
-                    super::list_settings::WorkspaceMutation::ListDeleted { result, .. }
-                    | super::list_settings::WorkspaceMutation::FolderDeleted { result, .. } => {
-                        result.unwrap_err()
-                    }
-                    super::list_settings::WorkspaceMutation::ViewModeSaved { result, .. } => {
-                        result.unwrap_err()
-                    }
-                    super::list_settings::WorkspaceMutation::FolderSaved { result } => {
-                        result.unwrap_err()
-                    }
-                },
-            };
-            if let Some((list_id, editor_instance_id, payload)) = note_conflict {
-                let span = crate::telemetry::TraceSpan::child("note.conflict", "note.conflict");
-                span.set_tag("outcome", "conflict");
-                span.set_data_i64(
-                    "note_version",
-                    payload
-                        .get("note_version")
-                        .and_then(Value::as_i64)
-                        .unwrap_or_default(),
-                );
-                span.set_status(false);
-                span.finish();
-                let incoming = payload.get("note_version").and_then(Value::as_i64);
-                let cached = self
-                    .note_detail_cache
-                    .get(&list_id)
-                    .and_then(|cached| cached.get("note_version"))
-                    .and_then(Value::as_i64);
-                if incoming.is_some_and(|version| cached.is_none_or(|cached| version >= cached)) {
-                    self.note_detail_cache.insert(list_id, payload.clone());
-                }
-                if let Some(editor) = self.note_editor.as_mut().filter(|editor| {
-                    editor.list_id == list_id && editor.instance_id == editor_instance_id
-                }) {
-                    editor.saving = false;
-                    match editor.document.rebase_remote(&payload) {
-                        Ok(outcome) => {
-                            editor.apply_merge_outcome(outcome, payload);
-                            editor.status = Some(error.clone());
-                        }
-                        Err(parse_error) => editor.status = Some(parse_error),
-                    }
-                }
-            }
-            if let Some((list_id, before)) = pending.before_items {
-                self.items_cache.insert(list_id, before.clone());
-                if self.selected_list_id() == Some(list_id) {
-                    self.items = before;
-                }
-                self.mark_cache_dirty();
-            }
-            let failed_note_instance = failed_note;
-            if let Some((list_id, instance_id)) = failed_note_instance {
-                if let Some(editor) = self
-                    .note_editor
-                    .as_mut()
-                    .filter(|editor| editor.list_id == list_id && editor.instance_id == instance_id)
-                {
-                    editor.saving = false;
-                    editor.pending_operation_id = None;
-                    editor.save_again = false;
-                    editor.status = Some(error.clone());
-                }
-            }
-            if let Some(editor) = pending.editor {
-                if self.editor.is_none() {
-                    self.editor = Some(editor);
-                }
-                self.editor_status = Some(error);
-            } else {
-                self.set_error_status(error);
-            }
-            self.status_is_error = true;
+        if operation_result_failed(&result) {
+            self.apply_failed_operation(pending, result);
             return;
         }
 
@@ -259,43 +124,7 @@ impl App {
             OperationResult::ItemSaved {
                 mode,
                 result: Ok(updated),
-            } => {
-                self.items.retain(|item| item.id >= 0);
-                let updated_id = updated.id;
-                let list_id = updated.list_id.or(pending.list_id);
-                if self.selected_list_id() == list_id {
-                    upsert_item(&mut self.items, updated.clone());
-                    self.set_selected_item_by_id(updated_id);
-                    self.items_cache
-                        .insert(list_id.unwrap_or(0), self.items.clone());
-                } else if let Some(list_id) = list_id {
-                    self.items_cache
-                        .entry(list_id)
-                        .and_modify(|items| upsert_item(items, updated.clone()))
-                        .or_insert_with(|| vec![updated.clone()]);
-                }
-                self.mark_cache_dirty();
-                if let Some(editor) = pending.editor {
-                    if self.editor.as_ref().is_some_and(|active| {
-                        active.item_id == editor.item_id
-                            && active.mode == editor.mode
-                            && workspace::editor_values(active) == workspace::editor_values(&editor)
-                    }) {
-                        self.editor = None;
-                    }
-                }
-                self.invalidate_item_link_previews(updated_id);
-                self.set_status_text(
-                    if matches!(mode, EditorMode::Create | EditorMode::QuickAdd) {
-                        tr_args("cli-item-created", &[("id", updated_id.to_string())])
-                    } else {
-                        tr("cli-item-updated")
-                    },
-                );
-                self.refresh_selected_image_background();
-                self.load_comments_for_selected_item();
-                self.load_link_previews_for_selected_item();
-            }
+            } => self.apply_item_saved(mode, updated, pending),
             OperationResult::ItemToggled {
                 item_id,
                 result: Ok(updated),
@@ -313,113 +142,20 @@ impl App {
             OperationResult::ItemDeleted {
                 item_id,
                 result: Ok(_),
-            } => {
-                self.invalidate_item_link_previews(item_id);
-                #[cfg(test)]
-                if self.simulate_missing_deleted_item {
-                    self.items.clear();
-                }
-                if let Some(index) = self.items.iter().position(|item| item.id == item_id) {
-                    self.items.remove(index);
-                    self.selected_item = index.min(self.items.len().saturating_sub(1));
-                    if let Some(list_id) = self.selected_list_id() {
-                        self.items_cache.insert(list_id, self.items.clone());
-                    }
-                } else if pending.before_items.is_none() {
-                    self.reload_items_force_background();
-                }
-                self.mark_cache_dirty();
-                self.refresh_selected_image_background();
-                self.set_status_text(tr("cli-item-deleted"));
-                self.load_link_previews_for_selected_item();
-            }
+            } => self.apply_item_deleted(item_id, pending.before_items.is_none()),
             OperationResult::NoteSaved {
                 list_id,
                 editor_instance_id,
                 submitted_revision,
                 document,
                 result: Ok(updated),
-            } => {
-                let response_valid = NoteDocument::from_payload(&updated).is_ok();
-                let response_version = updated.get("note_version").and_then(Value::as_i64);
-                let cached_version = self
-                    .note_detail_cache
-                    .get(&list_id)
-                    .and_then(|cached| cached.get("note_version"))
-                    .and_then(Value::as_i64);
-                let newer_live_snapshot = response_version
-                    .is_some_and(|version| cached_version.is_some_and(|cached| version < cached));
-                if response_valid && !newer_live_snapshot {
-                    self.note_detail_cache.insert(list_id, updated.clone());
-                }
-                let mut close_requested = false;
-                let mut save_again = false;
-                let mut acknowledgement_failed = None;
-                if let Some(editor) = self.note_editor.as_mut().filter(|editor| {
-                    editor.list_id == list_id && editor.instance_id == editor_instance_id
-                }) {
-                    editor.saving = false;
-                    editor.pending_operation_id = None;
-                    save_again = editor.save_again;
-                    editor.save_again = false;
-                    close_requested =
-                        editor.close_after_save && editor.revision == submitted_revision;
-                    let merge_result = editor
-                        .document
-                        .acknowledge_save(&updated, &document)
-                        .and_then(|outcome| {
-                            if !outcome.conflicts.is_empty() || !newer_live_snapshot {
-                                return Ok(outcome);
-                            }
-                            match self.note_detail_cache.get(&list_id) {
-                                Some(remote) => editor.document.rebase_remote(remote),
-                                None => Ok(outcome),
-                            }
-                        });
-                    let remote_payload = if newer_live_snapshot {
-                        self.note_detail_cache
-                            .get(&list_id)
-                            .cloned()
-                            .unwrap_or_else(|| updated.clone())
-                    } else {
-                        updated.clone()
-                    };
-                    match merge_result {
-                        Ok(outcome) => {
-                            editor.acknowledgement_failed = false;
-                            let has_conflicts = !outcome.conflicts.is_empty();
-                            close_requested &= !has_conflicts;
-                            editor.apply_merge_outcome(outcome, remote_payload);
-                            if has_conflicts {
-                                close_requested = false;
-                            } else if editor.revision != submitted_revision {
-                                editor.refresh_from_document();
-                            }
-                        }
-                        Err(error) => {
-                            editor.acknowledgement_failed = true;
-                            editor.status = Some(error.clone());
-                            acknowledgement_failed = Some(error);
-                            close_requested = false;
-                        }
-                    }
-                    if !save_again {
-                        editor.close_after_save = close_requested;
-                    }
-                }
-                if let Some(error) = acknowledgement_failed {
-                    self.set_error_status(error);
-                } else {
-                    self.set_status_text(tr("tui-note-saved"));
-                }
-                self.invalidate_link_preview_owner(&note_preview_owner(list_id));
-                self.load_link_previews_for_note(list_id);
-                if close_requested {
-                    self.note_editor = None;
-                } else if save_again && !self.status_is_error {
-                    self.save_rich_note_editor();
-                }
-            }
+            } => self.apply_note_saved(
+                list_id,
+                editor_instance_id,
+                submitted_revision,
+                document,
+                updated,
+            ),
             OperationResult::CommentAdded {
                 item_id,
                 result: Ok(comment),
@@ -475,6 +211,235 @@ impl App {
                 self.reload_items_force_background();
             }
             _ => {}
+        }
+    }
+
+    fn apply_failed_operation(&mut self, pending: PendingOperation, result: OperationResult) {
+        let note_conflict = failed_note_conflict(&result);
+        let failed_note = failed_note_identity(&result);
+        let error = operation_result_error(result);
+        if let Some((list_id, editor_instance_id, payload)) = note_conflict {
+            self.apply_note_save_conflict(list_id, editor_instance_id, payload, &error);
+        }
+        if let Some((list_id, before)) = pending.before_items {
+            self.items_cache.insert(list_id, before.clone());
+            if self.selected_list_id() == Some(list_id) {
+                self.items = before;
+            }
+            self.mark_cache_dirty();
+        }
+        if let Some((list_id, instance_id)) = failed_note {
+            if let Some(editor) = self
+                .note_editor
+                .as_mut()
+                .filter(|editor| editor.list_id == list_id && editor.instance_id == instance_id)
+            {
+                editor.saving = false;
+                editor.pending_operation_id = None;
+                editor.save_again = false;
+                editor.status = Some(error.clone());
+            }
+        }
+        if let Some(editor) = pending.editor {
+            if self.editor.is_none() {
+                self.editor = Some(editor);
+            }
+            self.editor_status = Some(error);
+        } else {
+            self.set_error_status(error);
+        }
+        self.status_is_error = true;
+    }
+
+    fn apply_note_save_conflict(
+        &mut self,
+        list_id: i64,
+        editor_instance_id: u64,
+        payload: Value,
+        error: &str,
+    ) {
+        let span = crate::telemetry::TraceSpan::child("note.conflict", "note.conflict");
+        span.set_tag("outcome", "conflict");
+        span.set_data_i64(
+            "note_version",
+            payload
+                .get("note_version")
+                .and_then(Value::as_i64)
+                .unwrap_or_default(),
+        );
+        span.set_status(false);
+        span.finish();
+        let incoming = payload.get("note_version").and_then(Value::as_i64);
+        let cached = self
+            .note_detail_cache
+            .get(&list_id)
+            .and_then(|cached| cached.get("note_version"))
+            .and_then(Value::as_i64);
+        if incoming.is_some_and(|version| cached.is_none_or(|cached| version >= cached)) {
+            self.note_detail_cache.insert(list_id, payload.clone());
+        }
+        if let Some(editor) = self
+            .note_editor
+            .as_mut()
+            .filter(|editor| editor.list_id == list_id && editor.instance_id == editor_instance_id)
+        {
+            editor.saving = false;
+            match editor.document.rebase_remote(&payload) {
+                Ok(outcome) => {
+                    editor.apply_merge_outcome(outcome, payload);
+                    editor.status = Some(error.to_string());
+                }
+                Err(parse_error) => editor.status = Some(parse_error),
+            }
+        }
+    }
+
+    fn apply_item_saved(&mut self, mode: EditorMode, updated: ListItem, pending: PendingOperation) {
+        self.items.retain(|item| item.id >= 0);
+        let updated_id = updated.id;
+        let list_id = updated.list_id.or(pending.list_id);
+        if self.selected_list_id() == list_id {
+            upsert_item(&mut self.items, updated.clone());
+            self.set_selected_item_by_id(updated_id);
+            self.items_cache
+                .insert(list_id.unwrap_or(0), self.items.clone());
+        } else if let Some(list_id) = list_id {
+            self.items_cache
+                .entry(list_id)
+                .and_modify(|items| upsert_item(items, updated.clone()))
+                .or_insert_with(|| vec![updated.clone()]);
+        }
+        self.mark_cache_dirty();
+        if let Some(editor) = pending.editor {
+            if self.editor.as_ref().is_some_and(|active| {
+                active.item_id == editor.item_id
+                    && active.mode == editor.mode
+                    && workspace::editor_values(active) == workspace::editor_values(&editor)
+            }) {
+                self.editor = None;
+            }
+        }
+        self.invalidate_item_link_previews(updated_id);
+        self.set_status_text(
+            if matches!(mode, EditorMode::Create | EditorMode::QuickAdd) {
+                tr_args("cli-item-created", &[("id", updated_id.to_string())])
+            } else {
+                tr("cli-item-updated")
+            },
+        );
+        self.refresh_selected_image_background();
+        self.load_comments_for_selected_item();
+        self.load_link_previews_for_selected_item();
+    }
+
+    fn apply_item_deleted(&mut self, item_id: i64, reload_if_missing: bool) {
+        self.invalidate_item_link_previews(item_id);
+        #[cfg(test)]
+        if self.simulate_missing_deleted_item {
+            self.items.clear();
+        }
+        if let Some(index) = self.items.iter().position(|item| item.id == item_id) {
+            self.items.remove(index);
+            self.selected_item = index.min(self.items.len().saturating_sub(1));
+            if let Some(list_id) = self.selected_list_id() {
+                self.items_cache.insert(list_id, self.items.clone());
+            }
+        } else if reload_if_missing {
+            self.reload_items_force_background();
+        }
+        self.mark_cache_dirty();
+        self.refresh_selected_image_background();
+        self.set_status_text(tr("cli-item-deleted"));
+        self.load_link_previews_for_selected_item();
+    }
+
+    fn apply_note_saved(
+        &mut self,
+        list_id: i64,
+        editor_instance_id: u64,
+        submitted_revision: u64,
+        document: NoteDocument,
+        updated: Value,
+    ) {
+        let response_valid = NoteDocument::from_payload(&updated).is_ok();
+        let response_version = updated.get("note_version").and_then(Value::as_i64);
+        let cached_version = self
+            .note_detail_cache
+            .get(&list_id)
+            .and_then(|cached| cached.get("note_version"))
+            .and_then(Value::as_i64);
+        let newer_live_snapshot = response_version
+            .is_some_and(|version| cached_version.is_some_and(|cached| version < cached));
+        if response_valid && !newer_live_snapshot {
+            self.note_detail_cache.insert(list_id, updated.clone());
+        }
+        let mut close_requested = false;
+        let mut save_again = false;
+        let mut acknowledgement_failed = None;
+        if let Some(editor) = self
+            .note_editor
+            .as_mut()
+            .filter(|editor| editor.list_id == list_id && editor.instance_id == editor_instance_id)
+        {
+            editor.saving = false;
+            editor.pending_operation_id = None;
+            save_again = editor.save_again;
+            editor.save_again = false;
+            close_requested = editor.close_after_save && editor.revision == submitted_revision;
+            let merge_result = editor
+                .document
+                .acknowledge_save(&updated, &document)
+                .and_then(|outcome| {
+                    if !outcome.conflicts.is_empty() || !newer_live_snapshot {
+                        return Ok(outcome);
+                    }
+                    match self.note_detail_cache.get(&list_id) {
+                        Some(remote) => editor.document.rebase_remote(remote),
+                        None => Ok(outcome),
+                    }
+                });
+            let remote_payload = if newer_live_snapshot {
+                self.note_detail_cache
+                    .get(&list_id)
+                    .cloned()
+                    .unwrap_or_else(|| updated.clone())
+            } else {
+                updated.clone()
+            };
+            match merge_result {
+                Ok(outcome) => {
+                    editor.acknowledgement_failed = false;
+                    let has_conflicts = !outcome.conflicts.is_empty();
+                    close_requested &= !has_conflicts;
+                    editor.apply_merge_outcome(outcome, remote_payload);
+                    if has_conflicts {
+                        close_requested = false;
+                    } else if editor.revision != submitted_revision {
+                        editor.refresh_from_document();
+                    }
+                }
+                Err(error) => {
+                    editor.acknowledgement_failed = true;
+                    editor.status = Some(error.clone());
+                    acknowledgement_failed = Some(error);
+                    close_requested = false;
+                }
+            }
+            if !save_again {
+                editor.close_after_save = close_requested;
+            }
+        }
+        if let Some(error) = acknowledgement_failed {
+            self.set_error_status(error);
+        } else {
+            self.set_status_text(tr("tui-note-saved"));
+        }
+        self.invalidate_link_preview_owner(&note_preview_owner(list_id));
+        self.load_link_previews_for_note(list_id);
+        if close_requested {
+            self.note_editor = None;
+        } else if save_again && !self.status_is_error {
+            self.save_rich_note_editor();
         }
     }
 
@@ -695,6 +660,84 @@ impl App {
                 .await;
             OperationResult::Undo { result }
         });
+    }
+}
+
+fn operation_result_failed(result: &OperationResult) -> bool {
+    match result {
+        OperationResult::ItemSaved { result, .. } | OperationResult::ItemToggled { result, .. } => {
+            result.is_err()
+        }
+        OperationResult::NoteSaved { result, .. } => result.is_err(),
+        OperationResult::ItemDeleted { result, .. }
+        | OperationResult::Invite { result, .. }
+        | OperationResult::Undo { result, .. } => result.is_err(),
+        OperationResult::CommentAdded { result, .. } => result.is_err(),
+        OperationResult::AttachmentUploaded { result, .. } => result.is_err(),
+        OperationResult::Members { result } => result.is_err(),
+        OperationResult::Folders { result } => result.is_err(),
+        OperationResult::WorkspaceMutation(mutation) => match mutation {
+            WorkspaceMutation::ListSaved { result, .. } => result.is_err(),
+            WorkspaceMutation::ListDeleted { result, .. }
+            | WorkspaceMutation::FolderDeleted { result, .. } => result.is_err(),
+            WorkspaceMutation::ViewModeSaved { result, .. } => result.is_err(),
+            WorkspaceMutation::FolderSaved { result } => result.is_err(),
+        },
+    }
+}
+
+fn failed_note_conflict(result: &OperationResult) -> Option<(i64, u64, Value)> {
+    let OperationResult::NoteSaved {
+        list_id,
+        editor_instance_id,
+        result: Err((_, error_payload)),
+        ..
+    } = result
+    else {
+        return None;
+    };
+    error_payload
+        .as_ref()
+        .and_then(live_sync::note_conflict_payload)
+        .map(|payload| (*list_id, *editor_instance_id, payload))
+}
+
+fn failed_note_identity(result: &OperationResult) -> Option<(i64, u64)> {
+    match result {
+        OperationResult::NoteSaved {
+            list_id,
+            editor_instance_id,
+            result: Err(_),
+            ..
+        } => Some((*list_id, *editor_instance_id)),
+        _ => None,
+    }
+}
+
+fn operation_result_error(result: OperationResult) -> String {
+    match result {
+        OperationResult::ItemSaved { result, .. } | OperationResult::ItemToggled { result, .. } => {
+            result.unwrap_err()
+        }
+        OperationResult::ItemDeleted { result, .. }
+        | OperationResult::Invite { result, .. }
+        | OperationResult::Undo { result, .. } => result.unwrap_err(),
+        OperationResult::NoteSaved { result, .. } => result.unwrap_err().0,
+        OperationResult::CommentAdded { result, .. } => result.unwrap_err(),
+        OperationResult::AttachmentUploaded { result, .. } => result.unwrap_err(),
+        OperationResult::Members { result } => result.unwrap_err(),
+        OperationResult::Folders { result } => result.unwrap_err(),
+        OperationResult::WorkspaceMutation(mutation) => workspace_mutation_error(mutation),
+    }
+}
+
+fn workspace_mutation_error(mutation: WorkspaceMutation) -> String {
+    match mutation {
+        WorkspaceMutation::ListSaved { result, .. } => result.unwrap_err(),
+        WorkspaceMutation::ListDeleted { result, .. }
+        | WorkspaceMutation::FolderDeleted { result, .. } => result.unwrap_err(),
+        WorkspaceMutation::ViewModeSaved { result, .. } => result.unwrap_err(),
+        WorkspaceMutation::FolderSaved { result } => result.unwrap_err(),
     }
 }
 

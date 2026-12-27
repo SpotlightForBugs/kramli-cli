@@ -114,6 +114,10 @@ async fn handle_message(message: Value) -> Option<Value> {
     }
 }
 
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "A single dispatch table keeps tool names and handler coverage aligned."
+)]
 async fn dispatch_named_tool(
     api: &ApiClient,
     name: &str,
@@ -264,48 +268,52 @@ fn mcp_method_trace_name(method: &str) -> &'static str {
 }
 
 fn mcp_tool_trace_name(name: &str) -> &'static str {
-    match name {
-        "list_lists" => "list_lists",
-        "create_list" => "create_list",
-        "update_list" => "update_list",
-        "delete_list" => "delete_list",
-        "list_folders" => "list_folders",
-        "create_folder" => "create_folder",
-        "update_folder" => "update_folder",
-        "delete_folder" => "delete_folder",
-        "list_members" => "list_members",
-        "remove_member" => "remove_member",
-        "update_member_role" => "update_member_role",
-        "undo_list" => "undo_list",
-        "redo_list" => "redo_list",
-        "list_items" => "list_items",
-        "create_item" => "create_item",
-        "update_item" => "update_item",
-        "toggle_item_done" => "toggle_item_done",
-        "reorder_item" => "reorder_item",
-        "delete_item" => "delete_item",
-        "upload_item_attachment" => "upload_item_attachment",
-        "get_list" => "get_list",
-        "get_item" => "get_item",
-        "search" => "search",
-        "activity" => "activity",
-        "list_item_comments" => "list_item_comments",
-        "add_item_comment" => "add_item_comment",
-        "delete_item_comment" => "delete_item_comment",
-        "invite_member" => "invite_member",
-        "list_item_attachments" => "list_item_attachments",
-        "get_item_attachment" => "get_item_attachment",
-        "calendar_range" => "calendar_range",
-        "calendar_sources" => "calendar_sources",
-        "list_calendar_feeds" => "list_calendar_feeds",
-        "create_calendar_feed" => "create_calendar_feed",
-        "update_calendar_feed" => "update_calendar_feed",
-        "delete_calendar_feed" => "delete_calendar_feed",
-        "update_item_schedule" => "update_item_schedule",
-        "inspect_invite" => "inspect_invite",
-        "accept_invite" => "accept_invite",
-        _ => "unknown",
-    }
+    const KNOWN_TOOLS: &[&str] = &[
+        "list_lists",
+        "create_list",
+        "update_list",
+        "delete_list",
+        "list_folders",
+        "create_folder",
+        "update_folder",
+        "delete_folder",
+        "list_members",
+        "remove_member",
+        "update_member_role",
+        "undo_list",
+        "redo_list",
+        "list_items",
+        "create_item",
+        "update_item",
+        "toggle_item_done",
+        "reorder_item",
+        "delete_item",
+        "upload_item_attachment",
+        "get_list",
+        "get_item",
+        "search",
+        "activity",
+        "list_item_comments",
+        "add_item_comment",
+        "delete_item_comment",
+        "invite_member",
+        "list_item_attachments",
+        "get_item_attachment",
+        "calendar_range",
+        "calendar_sources",
+        "list_calendar_feeds",
+        "create_calendar_feed",
+        "update_calendar_feed",
+        "delete_calendar_feed",
+        "update_item_schedule",
+        "inspect_invite",
+        "accept_invite",
+    ];
+    KNOWN_TOOLS
+        .iter()
+        .copied()
+        .find(|candidate| *candidate == name)
+        .unwrap_or("unknown")
 }
 
 async fn list_lists(api: &ApiClient) -> Result<Value, String> {
@@ -451,83 +459,102 @@ async fn redo_list(api: &ApiClient, args: &Map<String, Value>) -> Result<Value, 
         .await
 }
 
+#[derive(Default)]
+struct ItemListQuery {
+    open: bool,
+    completed: bool,
+    state: Option<String>,
+    contains: Option<String>,
+    newest: bool,
+    oldest: bool,
+    offset: Option<usize>,
+    limit: Option<usize>,
+}
+
+impl ItemListQuery {
+    fn parse(args: &Map<String, Value>) -> Result<Option<Self>, String> {
+        for (first, second) in [
+            ("open", "completed"),
+            ("newest", "oldest"),
+            ("untagged", "tag"),
+            ("top_level", "parent_item_id"),
+        ] {
+            if argument_is_set(args, first) && argument_is_set(args, second) {
+                return Err(tr_args(
+                    "mcp-argument-conflict",
+                    &[("first", first.into()), ("second", second.into())],
+                ));
+            }
+        }
+        let limit = optional_i64(args, "limit")?;
+        if limit.is_some_and(|value| value < 0) {
+            return Err(tr_args("mcp-argument-invalid", &[("name", "limit".into())]));
+        }
+        if limit == Some(0) {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            open: optional_bool(args, "open")?.unwrap_or(false),
+            completed: optional_bool(args, "completed")?.unwrap_or(false),
+            state: optional_string(args, "state")?.map(|value| value.to_ascii_lowercase()),
+            contains: optional_string(args, "contains")?.map(|value| value.to_lowercase()),
+            newest: optional_bool(args, "newest")?.unwrap_or(false),
+            oldest: optional_bool(args, "oldest")?.unwrap_or(false),
+            offset: optional_i64(args, "offset")?
+                .map(|value| value.max(0) as usize)
+                .filter(|value| *value > 0),
+            limit: limit.map(|value| value as usize).filter(|value| *value > 0),
+        }))
+    }
+
+    fn matches(&self, item: &ListItem, attributes: &ItemAttributeFilter) -> bool {
+        if !attributes.matches(item) {
+            return false;
+        }
+        let is_done = item.is_done.unwrap_or(false);
+        if self.open && is_done || self.completed && !is_done {
+            return false;
+        }
+        if let Some(state) = self.state.as_deref() {
+            let item_state = item
+                .progress
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if item_state != state {
+                return false;
+            }
+        }
+        self.contains
+            .as_deref()
+            .is_none_or(|query| item.contains_text_or_notes(query))
+    }
+}
+
+fn argument_is_set(args: &Map<String, Value>, name: &str) -> bool {
+    args.get(name).is_some_and(|value| !value.is_null())
+}
+
 async fn list_items(api: &ApiClient, args: &Map<String, Value>) -> Result<Value, String> {
     let list_id = required_i64(args, "list_id")?;
-    let open = optional_bool(args, "open")?.unwrap_or(false);
-    let completed = optional_bool(args, "completed")?.unwrap_or(false);
-    for (first, second) in [
-        ("open", "completed"),
-        ("newest", "oldest"),
-        ("untagged", "tag"),
-        ("top_level", "parent_item_id"),
-    ] {
-        let first_set = args.get(first).is_some_and(|value| !value.is_null());
-        let second_set = args.get(second).is_some_and(|value| !value.is_null());
-        if first_set && second_set {
-            return Err(tr_args(
-                "mcp-argument-conflict",
-                &[("first", first.into()), ("second", second.into())],
-            ));
-        }
-    }
-    let state = optional_string(args, "state")?.map(|value| value.to_ascii_lowercase());
-    let contains = optional_string(args, "contains")?.map(|value| value.to_lowercase());
-    let newest = optional_bool(args, "newest")?.unwrap_or(false);
-    let oldest = optional_bool(args, "oldest")?.unwrap_or(false);
-    let offset = optional_i64(args, "offset")?
-        .map(|value| value.max(0) as usize)
-        .filter(|value| *value > 0);
-    let limit = optional_i64(args, "limit")?;
-    if limit.is_some_and(|value| value < 0) {
-        return Err(tr_args("mcp-argument-invalid", &[("name", "limit".into())]));
-    }
-    if limit == Some(0) {
+    let Some(query) = ItemListQuery::parse(args)? else {
         return Ok(json!([]));
-    }
-    let limit = limit.map(|value| value as usize).filter(|value| *value > 0);
+    };
     let attribute_filter = item_attribute_filter(api, list_id, args).await?;
     let items: Vec<ListItem> = api.get(&format!("/lists/{list_id}/items")).await?;
-
     let mut filtered: Vec<ListItem> = items
         .into_iter()
-        .filter(|item| {
-            if !attribute_filter.matches(item) {
-                return false;
-            }
-            let is_done = item.is_done.unwrap_or(false);
-            if open && is_done {
-                return false;
-            }
-            if completed && !is_done {
-                return false;
-            }
-            if let Some(state_value) = state.as_deref() {
-                let item_state = item
-                    .progress
-                    .as_deref()
-                    .unwrap_or("")
-                    .trim()
-                    .to_ascii_lowercase();
-                if item_state != state_value {
-                    return false;
-                }
-            }
-            if let Some(query) = contains.as_deref() {
-                if !item.contains_text_or_notes(query) {
-                    return false;
-                }
-            }
-            true
-        })
+        .filter(|item| query.matches(item, &attribute_filter))
         .collect();
 
-    if newest {
+    if query.newest {
         filtered.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-    } else if oldest {
+    } else if query.oldest {
         filtered.sort_by(|a, b| a.created_at.cmp(&b.created_at));
     }
 
-    crate::cli::page_items(&mut filtered, offset, limit);
+    crate::cli::page_items(&mut filtered, query.offset, query.limit);
 
     serde_json::to_value(filtered).map_err(|e| e.to_string())
 }
@@ -4765,7 +4792,7 @@ mod tests {
             },
         )
         .await;
-        assert_eq!(results[0]["isError"], true);
+        assert_eq!(results[0]["isError"].as_bool(), Some(true));
         assert!(results[0]["content"][0]["text"]
             .as_str()
             .is_some_and(|text| text.contains("unexpected")));
@@ -4774,7 +4801,10 @@ mod tests {
             results[2]["structuredContent"]["data"]["action"],
             "item_deleted"
         );
-        assert_eq!(results[3]["structuredContent"]["data"]["ok"], true);
+        assert_eq!(
+            results[3]["structuredContent"]["data"]["ok"].as_bool(),
+            Some(true)
+        );
         let requests = requests.await.expect("server should finish");
         assert_eq!(requests.len(), 2);
         assert!(requests[0].starts_with("POST /api/lists/7/undo "));
@@ -4854,7 +4884,7 @@ mod tests {
             ] {
                 assert!(annotations[key].is_boolean(), "{name} lacks {key}");
             }
-            assert_eq!(annotations["openWorldHint"], true, "{name}");
+            assert_eq!(annotations["openWorldHint"].as_bool(), Some(true), "{name}");
             if name.starts_with("list_")
                 || name.starts_with("get_")
                 || matches!(
@@ -4866,10 +4896,14 @@ mod tests {
                         | "calendar_sources"
                 )
             {
-                assert_eq!(annotations["readOnlyHint"], true, "{name}");
-                assert_eq!(annotations["idempotentHint"], true, "{name}");
+                assert_eq!(annotations["readOnlyHint"].as_bool(), Some(true), "{name}");
+                assert_eq!(
+                    annotations["idempotentHint"].as_bool(),
+                    Some(true),
+                    "{name}"
+                );
             } else {
-                assert_eq!(annotations["readOnlyHint"], false, "{name}");
+                assert_eq!(annotations["readOnlyHint"].as_bool(), Some(false), "{name}");
             }
             if name.starts_with("delete_")
                 || matches!(
@@ -4877,9 +4911,17 @@ mod tests {
                     "remove_member" | "undo_list" | "redo_list" | "toggle_item_done"
                 )
             {
-                assert_eq!(annotations["destructiveHint"], true, "{name}");
+                assert_eq!(
+                    annotations["destructiveHint"].as_bool(),
+                    Some(true),
+                    "{name}"
+                );
             } else {
-                assert_eq!(annotations["destructiveHint"], false, "{name}");
+                assert_eq!(
+                    annotations["destructiveHint"].as_bool(),
+                    Some(false),
+                    "{name}"
+                );
             }
         }
         for (name, expected) in [

@@ -64,6 +64,7 @@ const MAX_ICON_PIXELS: u32 = 4096;
 const DEFAULT_LIST_ICON: &str = "tag";
 const ARCHIVED_LIST_ICON: &str = "archive";
 const KRAMLI_DEVICE_LABEL_ENV: &str = "KRAMLI_DEVICE_LABEL";
+const KRAMLI_LIST_ID_ENV: &str = "KRAMLI_LIST_ID";
 const KRAMLI_AUTO_HANDOFF_ENV: &str = "KRAMLI_AUTO_HANDOFF";
 const KRAMLI_TUI_IMAGE_PROTOCOL_ENV: &str = "KRAMLI_TUI_IMAGE_PROTOCOL";
 const KRAMLI_TUI_IMAGES_ENV: &str = "KRAMLI_TUI_IMAGES";
@@ -575,35 +576,67 @@ enum EditorField {
 
 impl EditorField {
     fn label(self) -> String {
+        tr(self.translation_key())
+    }
+
+    fn translation_key(self) -> &'static str {
+        match workspace::editor_group(self) {
+            EditorSection::Content => self.content_translation_key(),
+            EditorSection::Schedule => self.schedule_translation_key(),
+            EditorSection::Organization => self.organization_translation_key(),
+            EditorSection::Health => self.health_translation_key(),
+        }
+    }
+
+    fn content_translation_key(self) -> &'static str {
         match self {
-            Self::Text => tr("label-text"),
-            Self::RepeatType => tr("label-repeat"),
-            Self::RepeatDays => tr("tui-repeat-days"),
-            Self::RepeatIntervalValue => tr("tui-repeat-interval-value"),
-            Self::RepeatIntervalUnit => tr("tui-repeat-interval-unit"),
-            Self::RepeatCron => tr("tui-repeat-cron"),
-            Self::RepeatStartDate => tr("tui-repeat-start-date"),
-            Self::RepeatEndDate => tr("tui-repeat-end-date"),
-            Self::DueDate => tr("label-due"),
-            Self::DueTime => tr("label-due-time"),
-            Self::PlannedDate => tr("label-planned"),
-            Self::PlannedTime => tr("label-planned-time"),
-            Self::Reminder => tr("label-reminder"),
-            Self::ReminderTime => tr("label-reminder-time"),
-            Self::ReminderOffsets => tr("label-reminder-offsets"),
-            Self::ReminderDaysBefore => tr("tui-label-reminder-days-before"),
-            Self::TravelTimeMinutes => tr("label-travel-time"),
-            Self::Priority => tr("tui-label-priority"),
-            Self::Tags => tr("label-tags"),
-            Self::Progress => tr("label-state"),
-            Self::Parent => tr("tui-label-parent"),
-            Self::Assignees => tr("label-assigned"),
-            Self::Color => tr("label-color"),
-            Self::Habit => tr("label-habit"),
-            Self::HealthMetric => tr("label-health-metric"),
-            Self::HealthThreshold => tr("label-health-threshold"),
-            Self::HealthWorkoutType => tr("label-health-workout-type"),
-            Self::Notes => tr("label-notes"),
+            Self::Text => "label-text",
+            Self::Tags => "label-tags",
+            Self::Notes => "label-notes",
+            _ => unreachable!("content field has a content label"),
+        }
+    }
+
+    fn schedule_translation_key(self) -> &'static str {
+        match self {
+            Self::RepeatType => "label-repeat",
+            Self::RepeatDays => "tui-repeat-days",
+            Self::RepeatIntervalValue => "tui-repeat-interval-value",
+            Self::RepeatIntervalUnit => "tui-repeat-interval-unit",
+            Self::RepeatCron => "tui-repeat-cron",
+            Self::RepeatStartDate => "tui-repeat-start-date",
+            Self::RepeatEndDate => "tui-repeat-end-date",
+            Self::DueDate => "label-due",
+            Self::DueTime => "label-due-time",
+            Self::PlannedDate => "label-planned",
+            Self::PlannedTime => "label-planned-time",
+            Self::Reminder => "label-reminder",
+            Self::ReminderTime => "label-reminder-time",
+            Self::ReminderOffsets => "label-reminder-offsets",
+            Self::ReminderDaysBefore => "tui-label-reminder-days-before",
+            Self::TravelTimeMinutes => "label-travel-time",
+            _ => unreachable!("schedule field has a schedule label"),
+        }
+    }
+
+    fn organization_translation_key(self) -> &'static str {
+        match self {
+            Self::Priority => "tui-label-priority",
+            Self::Progress => "label-state",
+            Self::Parent => "tui-label-parent",
+            Self::Assignees => "label-assigned",
+            Self::Color => "label-color",
+            _ => unreachable!("organization field has an organization label"),
+        }
+    }
+
+    fn health_translation_key(self) -> &'static str {
+        match self {
+            Self::Habit => "label-habit",
+            Self::HealthMetric => "label-health-metric",
+            Self::HealthThreshold => "label-health-threshold",
+            Self::HealthWorkoutType => "label-health-workout-type",
+            _ => unreachable!("health field has a health label"),
         }
     }
 }
@@ -698,34 +731,34 @@ impl EditorState {
         Self {
             mode,
             item_id,
-            text: String::new(),
-            repeat_type: String::new(),
-            repeat_days: String::new(),
-            repeat_interval_value: String::new(),
-            repeat_interval_unit: String::new(),
-            repeat_cron: String::new(),
-            repeat_start_date: String::new(),
-            repeat_end_date: String::new(),
-            due_date: String::new(),
-            due_time: String::new(),
-            planned_date: String::new(),
-            planned_time: String::new(),
-            reminder: String::new(),
-            reminder_time: String::new(),
-            reminder_offsets: String::new(),
-            reminder_days_before: String::new(),
-            travel_time_minutes: String::new(),
-            priority: String::new(),
-            tags: String::new(),
-            progress: String::new(),
-            parent: String::new(),
-            assignees: String::new(),
-            color: String::new(),
-            habit: String::new(),
-            health_metric: String::new(),
-            health_threshold: String::new(),
-            health_workout_type: String::new(),
-            notes: String::new(),
+            text: String::default(),
+            repeat_type: String::default(),
+            repeat_days: String::default(),
+            repeat_interval_value: String::default(),
+            repeat_interval_unit: String::default(),
+            repeat_cron: String::default(),
+            repeat_start_date: String::default(),
+            repeat_end_date: String::default(),
+            due_date: String::default(),
+            due_time: String::default(),
+            planned_date: String::default(),
+            planned_time: String::default(),
+            reminder: String::default(),
+            reminder_time: String::default(),
+            reminder_offsets: String::default(),
+            reminder_days_before: String::default(),
+            travel_time_minutes: String::default(),
+            priority: String::default(),
+            tags: String::default(),
+            progress: String::default(),
+            parent: String::default(),
+            assignees: String::default(),
+            color: String::default(),
+            habit: String::default(),
+            health_metric: String::default(),
+            health_threshold: String::default(),
+            health_workout_type: String::default(),
+            notes: String::default(),
             active_field: EditorField::Text,
             cursor: 0,
             scroll: 0,
@@ -1352,97 +1385,107 @@ async fn handle_runtime_event<B: Backend>(
     event: Event,
 ) -> Result<bool, String> {
     match event {
-        Event::Key(key) => {
-            if key.kind != KeyEventKind::Press {
-                return Ok(false);
-            }
-            if is_global_quit_key(key) && app.note_editor.is_none() {
-                app.request_quit();
-                return Ok(true);
-            }
-            let result = if app.handle_confirmation_key(key) {
-                Ok(())
-            } else if app.requires_beta_consent() {
-                app.handle_beta_consent_key(key);
-                Ok(())
-            } else if app.requires_legal_consent() {
-                app.handle_legal_consent_key(key);
-                Ok(())
-            } else if app.list_settings.is_some() {
-                app.handle_list_settings_key(key);
-                Ok(())
-            } else if app.note_editor.is_some() {
-                app.handle_note_editor_key(key);
-                Ok(())
-            } else if app.editor.is_some() {
-                app.handle_grouped_editor_key(key).await
-            } else {
-                app.handle_key(key).await
-            };
-            if let Err(error) = result {
-                app.status = Some(error);
-            }
-            Ok(true)
-        }
-        Event::Mouse(mouse) => {
-            let size = terminal.size().map_err(|e| e.to_string())?;
-            let area = Rect::new(0, 0, size.width, size.height);
-            let result = if app.confirmation.is_some() {
-                app.handle_editor_mouse(mouse, area).await
-            } else if app.requires_beta_consent() {
-                app.handle_beta_consent_mouse(mouse, area);
-                Ok(())
-            } else if app.requires_legal_consent() {
-                app.handle_legal_consent_mouse(mouse, area);
-                Ok(())
-            } else if app.list_settings.is_some() {
-                list_settings::handle_list_settings_mouse(app, mouse, area);
-                Ok(())
-            } else if app.note_editor.is_some() {
-                app.handle_note_editor_mouse(mouse, area);
-                Ok(())
-            } else if app.editor.is_some() {
-                app.handle_editor_mouse(mouse, area).await
-            } else {
-                app.handle_mouse(mouse, area).await
-            };
-            if let Err(error) = result {
-                app.status = Some(error);
-            }
-            Ok(true)
-        }
+        Event::Key(key) => handle_runtime_key_event(app, key).await,
+        Event::Mouse(mouse) => handle_runtime_mouse_event(terminal, app, mouse).await,
         Event::Resize(_, _) => Ok(true),
-        Event::Paste(value) => {
-            if app.confirmation.is_some() {
-                return Ok(false);
-            }
-            if let Some(editor) = app.note_editor.as_mut() {
-                editor.paste(&value);
-                return Ok(true);
-            }
-            let submits_quick_capture = app
-                .editor
-                .as_ref()
-                .is_some_and(|editor| editor.mode == EditorMode::QuickAdd)
-                && value.contains(['\r', '\n']);
-            if let Some(editor) = app.editor.as_mut() {
-                if editor.mode == EditorMode::Palette {
-                    if let Some(palette) = editor.palette.as_mut() {
-                        palette.input.insert(&value.replace(['\r', '\n'], " "));
-                        palette.selected = 0;
-                    }
-                } else {
-                    interaction::paste_into_editor(editor, &value);
-                }
-                if submits_quick_capture {
-                    app.start_save_editor()?;
-                }
-                return Ok(true);
-            }
-            Ok(false)
-        }
+        Event::Paste(value) => handle_runtime_paste(app, &value),
         Event::FocusGained | Event::FocusLost => Ok(false),
     }
+}
+
+async fn handle_runtime_key_event(app: &mut App, key: KeyEvent) -> Result<bool, String> {
+    if key.kind != KeyEventKind::Press {
+        return Ok(false);
+    }
+    if is_global_quit_key(key) && app.note_editor.is_none() {
+        app.request_quit();
+        return Ok(true);
+    }
+    let result = if app.handle_confirmation_key(key) {
+        Ok(())
+    } else if app.requires_beta_consent() {
+        app.handle_beta_consent_key(key);
+        Ok(())
+    } else if app.requires_legal_consent() {
+        app.handle_legal_consent_key(key);
+        Ok(())
+    } else if app.list_settings.is_some() {
+        app.handle_list_settings_key(key);
+        Ok(())
+    } else if app.note_editor.is_some() {
+        app.handle_note_editor_key(key);
+        Ok(())
+    } else if app.editor.is_some() {
+        app.handle_grouped_editor_key(key).await
+    } else {
+        app.handle_key(key).await
+    };
+    if let Err(error) = result {
+        app.status = Some(error);
+    }
+    Ok(true)
+}
+
+async fn handle_runtime_mouse_event<B: Backend>(
+    terminal: &mut Terminal<B>,
+    app: &mut App,
+    mouse: MouseEvent,
+) -> Result<bool, String> {
+    let size = terminal.size().map_err(|e| e.to_string())?;
+    let area = Rect::new(0, 0, size.width, size.height);
+    let result = if app.confirmation.is_some() {
+        app.handle_editor_mouse(mouse, area).await
+    } else if app.requires_beta_consent() {
+        app.handle_beta_consent_mouse(mouse, area);
+        Ok(())
+    } else if app.requires_legal_consent() {
+        app.handle_legal_consent_mouse(mouse, area);
+        Ok(())
+    } else if app.list_settings.is_some() {
+        list_settings::handle_list_settings_mouse(app, mouse, area);
+        Ok(())
+    } else if app.note_editor.is_some() {
+        app.handle_note_editor_mouse(mouse, area);
+        Ok(())
+    } else if app.editor.is_some() {
+        app.handle_editor_mouse(mouse, area).await
+    } else {
+        app.handle_mouse(mouse, area).await
+    };
+    if let Err(error) = result {
+        app.status = Some(error);
+    }
+    Ok(true)
+}
+
+fn handle_runtime_paste(app: &mut App, value: &str) -> Result<bool, String> {
+    if app.confirmation.is_some() {
+        return Ok(false);
+    }
+    if let Some(editor) = app.note_editor.as_mut() {
+        editor.paste(value);
+        return Ok(true);
+    }
+    let submits_quick_capture = app
+        .editor
+        .as_ref()
+        .is_some_and(|editor| editor.mode == EditorMode::QuickAdd)
+        && value.contains(['\r', '\n']);
+    if let Some(editor) = app.editor.as_mut() {
+        if editor.mode == EditorMode::Palette {
+            if let Some(palette) = editor.palette.as_mut() {
+                palette.input.insert(&value.replace(['\r', '\n'], " "));
+                palette.selected = 0;
+            }
+        } else {
+            interaction::paste_into_editor(editor, value);
+        }
+        if submits_quick_capture {
+            app.start_save_editor()?;
+        }
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 async fn run_event_loop<B: Backend>(
@@ -1525,7 +1568,7 @@ impl App {
             detail_scroll: 0,
             invite_confirmation: None,
             accepting_invite: false,
-            pending_open_list_id: std::env::var("KRAMLI_LIST_ID")
+            pending_open_list_id: std::env::var(KRAMLI_LIST_ID_ENV)
                 .ok()
                 .and_then(|value| value.trim().parse::<i64>().ok()),
             pending_open_item_id: None,
@@ -1912,14 +1955,10 @@ impl App {
         if cache.lists.is_empty() && cache.all_list_items().is_empty() {
             return;
         }
-        self.profile_name = cache.profile_name.clone();
-        self.lists = cache.lists.clone();
+        self.profile_name = cache.profile_name;
+        self.items_cache = cache.items_by_list.into_iter().collect();
+        self.lists = cache.lists;
         sort_lists_for_tui(&mut self.lists);
-        self.items_cache = cache
-            .all_list_items()
-            .iter()
-            .map(|(id, items)| (*id, items.clone()))
-            .collect();
         if let Some(target_list_id) = self.pending_open_list_id {
             if let Some(index) = self.lists.iter().position(|list| list.id == target_list_id) {
                 self.selected_list = index;
@@ -2000,32 +2039,7 @@ impl App {
                 payload,
                 event_type,
                 ..
-            } => {
-                if event_type == "list:deleted" {
-                    if let Some(list_id) = list_id {
-                        self.lists.retain(|list| list.id != list_id);
-                        self.items_cache.remove(&list_id);
-                    }
-                } else if let Some(list_id) = list_id {
-                    if let Some(existing) = self.lists.iter_mut().find(|list| list.id == list_id) {
-                        if let Some(updated) = list {
-                            merge_list_json(existing, &updated);
-                        } else {
-                            merge_list_json(existing, &payload);
-                        }
-                        self.content_mode = ViewMode::from_api(existing.view_mode.as_deref());
-                        if self.mode != ViewMode::Lists {
-                            self.mode = self.content_mode;
-                        }
-                    } else if let Some(updated) =
-                        list.and_then(|value| serde_json::from_value::<ShoppingList>(value).ok())
-                    {
-                        self.lists.push(updated);
-                    }
-                    sort_lists_for_tui(&mut self.lists);
-                }
-                self.schedule_live_reconciliation();
-            }
+            } => self.apply_live_list(list_id, list, &event_type, &payload),
             LiveEvent::NoteChanged {
                 list_id: Some(list_id),
                 note_content,
@@ -2033,86 +2047,150 @@ impl App {
                 note_version,
                 payload,
                 ..
-            } => {
-                let incoming =
-                    note_version.or_else(|| payload.get("note_version").and_then(Value::as_i64));
-                let cached_version = self
-                    .note_detail_cache
-                    .get(&list_id)
-                    .and_then(|cached| cached.get("note_version"))
-                    .and_then(Value::as_i64);
-                if incoming
-                    .is_some_and(|version| cached_version.is_some_and(|cached| version <= cached))
-                {
-                    self.schedule_live_reconciliation();
-                    self.subscribe_to_selected_list();
-                    return;
-                }
-                let complete_delta = note_delta.is_some();
-                if let Some(existing) = self.note_detail_cache.get_mut(&list_id) {
-                    if let Some(object) = existing.as_object_mut() {
-                        if complete_delta {
-                            if let Some(content) = note_content {
-                                object.insert("note_content".to_string(), content);
-                            }
-                            if let Some(delta) = note_delta {
-                                object.insert("note_delta".to_string(), delta);
-                            }
-                            if let Some(version) = incoming {
-                                object.insert("note_version".to_string(), Value::from(version));
-                            }
-                        }
-                    }
-                }
-                if !complete_delta {
-                    self.reload_note_detail_background(list_id);
-                    self.schedule_live_reconciliation();
-                    self.subscribe_to_selected_list();
-                    return;
-                }
-                if let Some(snapshot) = self.note_detail_cache.get(&list_id).cloned() {
-                    if let Some(editor) = self
-                        .note_editor
-                        .as_mut()
-                        .filter(|editor| editor.list_id == list_id)
-                    {
-                        if incoming.is_some_and(|version| version <= editor.document.base_version) {
-                            self.schedule_live_reconciliation();
-                            self.subscribe_to_selected_list();
-                            return;
-                        }
-                        if editor.saving {
-                            // The in-flight request's base is authoritative. A
-                            // 409 response or the next save reconciles this
-                            // newer server snapshot without double-rebasing.
-                            self.schedule_live_reconciliation();
-                            self.subscribe_to_selected_list();
-                            return;
-                        }
-                        if !editor.document.is_dirty() {
-                            match NoteDocument::from_payload(&snapshot) {
-                                Ok(document) => {
-                                    editor.document = document;
-                                    editor.refresh_from_document();
-                                }
-                                Err(error) => editor.status = Some(error),
-                            }
-                        } else {
-                            match editor.document.rebase_remote(&snapshot) {
-                                Ok(outcome) => {
-                                    editor.acknowledgement_failed = false;
-                                    editor.apply_merge_outcome(outcome, snapshot);
-                                }
-                                Err(error) => editor.status = Some(error),
-                            }
-                        }
-                    }
-                }
-                self.schedule_live_reconciliation();
-            }
+            } => self.apply_live_note(list_id, note_content, note_delta, note_version, &payload),
             LiveEvent::Other { .. } | LiveEvent::NoteChanged { list_id: None, .. } => {}
         }
         self.subscribe_to_selected_list();
+    }
+
+    fn apply_live_list(
+        &mut self,
+        list_id: Option<i64>,
+        list: Option<Value>,
+        event_type: &str,
+        payload: &Value,
+    ) {
+        if event_type == "list:deleted" {
+            if let Some(list_id) = list_id {
+                self.lists.retain(|list| list.id != list_id);
+                self.items_cache.remove(&list_id);
+            }
+        } else if let Some(list_id) = list_id {
+            self.merge_live_list(list_id, list, payload);
+            sort_lists_for_tui(&mut self.lists);
+        }
+        self.schedule_live_reconciliation();
+    }
+
+    fn merge_live_list(&mut self, list_id: i64, list: Option<Value>, payload: &Value) {
+        if let Some(existing) = self.lists.iter_mut().find(|list| list.id == list_id) {
+            merge_list_json(existing, list.as_ref().unwrap_or(payload));
+            self.content_mode = ViewMode::from_api(existing.view_mode.as_deref());
+            if self.mode != ViewMode::Lists {
+                self.mode = self.content_mode;
+            }
+        } else if let Some(updated) =
+            list.and_then(|value| serde_json::from_value::<ShoppingList>(value).ok())
+        {
+            self.lists.push(updated);
+        }
+    }
+
+    fn apply_live_note(
+        &mut self,
+        list_id: i64,
+        note_content: Option<Value>,
+        note_delta: Option<Value>,
+        note_version: Option<i64>,
+        payload: &Value,
+    ) {
+        let incoming = note_version.or_else(|| payload.get("note_version").and_then(Value::as_i64));
+        let cached_version = self
+            .note_detail_cache
+            .get(&list_id)
+            .and_then(|cached| cached.get("note_version"))
+            .and_then(Value::as_i64);
+        if incoming.is_some_and(|version| cached_version.is_some_and(|cached| version <= cached)) {
+            self.schedule_live_reconciliation();
+            self.subscribe_to_selected_list();
+            return;
+        }
+        let complete_delta = note_delta.is_some();
+        if complete_delta {
+            self.update_live_note_cache(list_id, note_content, note_delta, incoming);
+        } else {
+            self.reload_note_detail_background(list_id);
+            self.schedule_live_reconciliation();
+            self.subscribe_to_selected_list();
+            return;
+        }
+        if let Some(snapshot) = self.note_detail_cache.get(&list_id).cloned() {
+            if self.apply_live_note_snapshot(list_id, incoming, snapshot) {
+                return;
+            }
+        }
+        self.schedule_live_reconciliation();
+    }
+
+    fn update_live_note_cache(
+        &mut self,
+        list_id: i64,
+        note_content: Option<Value>,
+        note_delta: Option<Value>,
+        incoming: Option<i64>,
+    ) {
+        let Some(object) = self
+            .note_detail_cache
+            .get_mut(&list_id)
+            .and_then(Value::as_object_mut)
+        else {
+            return;
+        };
+        if let Some(content) = note_content {
+            object.insert("note_content".to_string(), content);
+        }
+        if let Some(delta) = note_delta {
+            object.insert("note_delta".to_string(), delta);
+        }
+        if let Some(version) = incoming {
+            object.insert("note_version".to_string(), Value::from(version));
+        }
+    }
+
+    /// Returns whether reconciliation and subscription were already completed.
+    fn apply_live_note_snapshot(
+        &mut self,
+        list_id: i64,
+        incoming: Option<i64>,
+        snapshot: Value,
+    ) -> bool {
+        let stale_or_saving = self.note_editor.as_ref().is_some_and(|editor| {
+            editor.list_id == list_id
+                && (editor.saving
+                    || incoming.is_some_and(|version| version <= editor.document.base_version))
+        });
+        if stale_or_saving {
+            // The in-flight request's base is authoritative. A 409 response or
+            // the next save reconciles a newer snapshot without double-rebasing.
+            self.schedule_live_reconciliation();
+            self.subscribe_to_selected_list();
+            return true;
+        }
+        let Some(editor) = self
+            .note_editor
+            .as_mut()
+            .filter(|editor| editor.list_id == list_id)
+        else {
+            return false;
+        };
+        if !editor.document.is_dirty() {
+            match NoteDocument::from_payload(&snapshot) {
+                Ok(document) => {
+                    editor.document = document;
+                    editor.refresh_from_document();
+                }
+                Err(error) => editor.status = Some(error),
+            }
+        } else {
+            match editor.document.rebase_remote(&snapshot) {
+                Ok(outcome) => {
+                    editor.acknowledgement_failed = false;
+                    editor.apply_merge_outcome(outcome, snapshot);
+                }
+                Err(error) => editor.status = Some(error),
+            }
+        }
+        false
     }
 
     fn apply_live_items(
@@ -2183,8 +2261,8 @@ impl App {
             .count() as i64;
         if self.selected_list_id() == Some(list_id) {
             let selected = self.selected_item().map(|item| item.id);
-            if let Some(cached) = self.items_cache.get(&list_id) {
-                self.items = cached.clone();
+            if let Some(cached) = self.items_cache.get(&list_id).cloned() {
+                self.items = cached;
             }
             self.apply_item_selection(selected);
         }
@@ -5944,8 +6022,25 @@ fn push_calendar_month_agenda_entries(
 }
 
 fn editor_field_value(editor: &EditorState, field: EditorField) -> &String {
+    match workspace::editor_group(field) {
+        EditorSection::Content => editor_content_field_value(editor, field),
+        EditorSection::Schedule => editor_schedule_field_value(editor, field),
+        EditorSection::Organization => editor_organization_field_value(editor, field),
+        EditorSection::Health => editor_health_field_value(editor, field),
+    }
+}
+
+fn editor_content_field_value(editor: &EditorState, field: EditorField) -> &String {
     match field {
         EditorField::Text => &editor.text,
+        EditorField::Tags => &editor.tags,
+        EditorField::Notes => &editor.notes,
+        _ => unreachable!("content field has a content value"),
+    }
+}
+
+fn editor_schedule_field_value(editor: &EditorState, field: EditorField) -> &String {
+    match field {
         EditorField::RepeatType => &editor.repeat_type,
         EditorField::RepeatDays => &editor.repeat_days,
         EditorField::RepeatIntervalValue => &editor.repeat_interval_value,
@@ -5962,23 +6057,51 @@ fn editor_field_value(editor: &EditorState, field: EditorField) -> &String {
         EditorField::ReminderOffsets => &editor.reminder_offsets,
         EditorField::ReminderDaysBefore => &editor.reminder_days_before,
         EditorField::TravelTimeMinutes => &editor.travel_time_minutes,
+        _ => unreachable!("schedule field has a schedule value"),
+    }
+}
+
+fn editor_organization_field_value(editor: &EditorState, field: EditorField) -> &String {
+    match field {
         EditorField::Priority => &editor.priority,
-        EditorField::Tags => &editor.tags,
         EditorField::Progress => &editor.progress,
         EditorField::Parent => &editor.parent,
         EditorField::Assignees => &editor.assignees,
         EditorField::Color => &editor.color,
+        _ => unreachable!("organization field has an organization value"),
+    }
+}
+
+fn editor_health_field_value(editor: &EditorState, field: EditorField) -> &String {
+    match field {
         EditorField::Habit => &editor.habit,
         EditorField::HealthMetric => &editor.health_metric,
         EditorField::HealthThreshold => &editor.health_threshold,
         EditorField::HealthWorkoutType => &editor.health_workout_type,
-        EditorField::Notes => &editor.notes,
+        _ => unreachable!("health field has a health value"),
     }
 }
 
 fn active_editor_value_mut(editor: &mut EditorState) -> &mut String {
+    match workspace::editor_group(editor.active_field) {
+        EditorSection::Content => editor_content_field_value_mut(editor),
+        EditorSection::Schedule => editor_schedule_field_value_mut(editor),
+        EditorSection::Organization => editor_organization_field_value_mut(editor),
+        EditorSection::Health => editor_health_field_value_mut(editor),
+    }
+}
+
+fn editor_content_field_value_mut(editor: &mut EditorState) -> &mut String {
     match editor.active_field {
         EditorField::Text => &mut editor.text,
+        EditorField::Tags => &mut editor.tags,
+        EditorField::Notes => &mut editor.notes,
+        _ => unreachable!("content field has a mutable content value"),
+    }
+}
+
+fn editor_schedule_field_value_mut(editor: &mut EditorState) -> &mut String {
+    match editor.active_field {
         EditorField::RepeatType => &mut editor.repeat_type,
         EditorField::RepeatDays => &mut editor.repeat_days,
         EditorField::RepeatIntervalValue => &mut editor.repeat_interval_value,
@@ -5995,17 +6118,28 @@ fn active_editor_value_mut(editor: &mut EditorState) -> &mut String {
         EditorField::ReminderOffsets => &mut editor.reminder_offsets,
         EditorField::ReminderDaysBefore => &mut editor.reminder_days_before,
         EditorField::TravelTimeMinutes => &mut editor.travel_time_minutes,
+        _ => unreachable!("schedule field has a mutable schedule value"),
+    }
+}
+
+fn editor_organization_field_value_mut(editor: &mut EditorState) -> &mut String {
+    match editor.active_field {
         EditorField::Priority => &mut editor.priority,
-        EditorField::Tags => &mut editor.tags,
         EditorField::Progress => &mut editor.progress,
         EditorField::Parent => &mut editor.parent,
         EditorField::Assignees => &mut editor.assignees,
         EditorField::Color => &mut editor.color,
+        _ => unreachable!("organization field has a mutable organization value"),
+    }
+}
+
+fn editor_health_field_value_mut(editor: &mut EditorState) -> &mut String {
+    match editor.active_field {
         EditorField::Habit => &mut editor.habit,
         EditorField::HealthMetric => &mut editor.health_metric,
         EditorField::HealthThreshold => &mut editor.health_threshold,
         EditorField::HealthWorkoutType => &mut editor.health_workout_type,
-        EditorField::Notes => &mut editor.notes,
+        _ => unreachable!("health field has a mutable health value"),
     }
 }
 
@@ -10297,7 +10431,7 @@ mod tests {
         assert_eq!(requests[1].1["view_mode"], "calendar");
         assert_eq!(requests[2].0, "GET /api/lists HTTP/1.1");
         assert_eq!(requests[3].0, "POST /api/lists/7/archive HTTP/1.1");
-        assert_eq!(requests[3].1["archived"], true);
+        assert!(requests[3].1["archived"].as_bool().unwrap_or(false));
         assert_eq!(requests[3].1["archive_mode"], "until_activity");
         assert_eq!(requests[4].0, "GET /api/lists HTTP/1.1");
     }
@@ -14000,9 +14134,10 @@ mod tests {
             ) {
                 app.send_auto_handoff_now_background(list_id, list_name);
             }
-            let Some(LoadMessage::AutoHandoffSent) = app.rx.recv().await else {
-                panic!("handoff request should complete");
-            };
+            assert!(matches!(
+                app.rx.recv().await,
+                Some(LoadMessage::AutoHandoffSent)
+            ));
 
             let handoff_requests = requests.await.expect("test server should finish");
             assert_eq!(
@@ -18886,7 +19021,7 @@ mod tests {
         editor.repeat_interval_value = "2".to_string();
         editor.repeat_interval_unit = "week".to_string();
         let body = build_item_editor_body(&editor, "Task", "", "Open", "Open").unwrap();
-        assert_eq!(body["is_habit"], true);
+        assert!(body["is_habit"].as_bool().unwrap_or(false));
         assert_eq!(body["repeat_interval_value"], 2);
         assert_eq!(body["repeat_interval_unit"], "week");
     }

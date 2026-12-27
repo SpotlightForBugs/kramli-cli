@@ -204,10 +204,10 @@ impl NoteEditorState {
             toolbar_focus: false,
             toolbar_selection: 0,
             link_editing: false,
-            link_buffer: String::new(),
+            link_buffer: String::default(),
             link_cursor: 0,
-            clipboard: String::new(),
-            system_clipboard: Box::new(SystemClipboard::default()),
+            clipboard: String::default(),
+            system_clipboard: Box::<SystemClipboard>::default(),
             mouse_selecting: false,
             toolbar_icons: crate::icon_images::IconImageRenderer::default(),
         }
@@ -217,7 +217,7 @@ impl NoteEditorState {
         self.document
             .quill_lines()
             .iter()
-            .fold(String::new(), |mut text, line| {
+            .fold(String::default(), |mut text, line| {
                 for run in &line.runs {
                     text.push_str(&run.text);
                 }
@@ -336,8 +336,8 @@ impl NoteEditorState {
     pub(crate) fn copy_selection(&mut self, cut: bool) -> String {
         let text = self.selected_text();
         if !text.is_empty() {
-            self.clipboard = text.clone();
             self.system_clipboard.write(&text);
+            self.clipboard = text.clone();
             if cut {
                 self.replace_selection("");
             }
@@ -621,7 +621,7 @@ impl NoteEditorState {
                         None,
                         None,
                         None,
-                        Some(String::new()),
+                        Some(String::default()),
                         None,
                     )
                 } else {
@@ -826,7 +826,7 @@ impl NoteEditorState {
                     self.toolbar_selection = self
                         .toolbar_selection
                         .checked_sub(1)
-                        .unwrap_or(TOOLBAR_BUTTONS.len() - 1);
+                        .unwrap_or_else(|| TOOLBAR_BUTTONS.len() - 1);
                     return NoteEditorAction::None;
                 }
                 KeyCode::Tab => {
@@ -1417,7 +1417,7 @@ struct MermaidRange {
 
 fn mermaid_ranges(lines: &[QuillLine]) -> Vec<MermaidRange> {
     let mut ranges = Vec::new();
-    let mut source = String::new();
+    let mut source = String::default();
     let mut source_row = 0;
     let mut first_mermaid_row = None;
     for (row, line) in lines.iter().enumerate() {

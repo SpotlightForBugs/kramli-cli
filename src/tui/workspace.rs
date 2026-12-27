@@ -64,10 +64,10 @@ impl App {
                         .map(format_iso_date)
                         .unwrap_or_default()
                 } else {
-                    String::new()
+                    String::default()
                 },
-                String::new(),
-                String::new(),
+                String::default(),
+                String::default(),
             )
         } else {
             let Some(values) = self.validate_editor_schedule_and_progress(&editor) else {
@@ -221,7 +221,7 @@ impl App {
     }
 
     pub(crate) async fn handle_grouped_editor_key(&mut self, key: KeyEvent) -> Result<(), String> {
-        if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('s')) {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('s') {
             return self.start_save_editor();
         }
         if key.code == KeyCode::Esc {
@@ -232,35 +232,10 @@ impl App {
             return Ok(());
         };
         if mode == EditorMode::Palette {
-            let result = self
-                .editor
-                .as_mut()
-                .and_then(|editor| editor.palette.as_mut())
-                .map(|palette| palette.handle_key(key, &self.key_bindings));
-            match result {
-                Some(PaletteKey::Close) => self.editor = None,
-                Some(PaletteKey::Run(action)) => {
-                    self.editor = None;
-                    if let Some(action) = action {
-                        self.trigger_footer_action(action).await?;
-                    }
-                }
-                _ => {}
-            }
-            return Ok(());
-        }
-        if matches!(
-            mode,
-            EditorMode::QuickAdd | EditorMode::Filter | EditorMode::FolderName
-        ) && key.code == KeyCode::Enter
-        {
-            return self.start_save_editor();
+            return self.handle_palette_editor_key(key).await;
         }
         let active_field = self.editor.as_ref().map(|editor| editor.active_field);
-        if matches!(mode, EditorMode::Create | EditorMode::Edit)
-            && active_field == Some(EditorField::Text)
-            && key.code == KeyCode::Enter
-        {
+        if should_submit_editor_key(mode, active_field, key) {
             return self.start_save_editor();
         }
         if matches!(mode, EditorMode::Create | EditorMode::Edit)
@@ -289,26 +264,31 @@ impl App {
         } else {
             Vec::new()
         };
-        let handled = self.editor.as_mut().is_some_and(|editor| {
-            if matches!(mode, EditorMode::Note | EditorMode::Comment) && key.code == KeyCode::Enter
-            {
-                return paste_into_editor(editor, "\n");
-            }
-            if (key.modifiers.contains(KeyModifiers::ALT)
-                || key.modifiers.contains(KeyModifiers::CONTROL))
-                && matches!(key.code, KeyCode::Up | KeyCode::Down)
-            {
-                return interaction::apply_suggestion(
-                    editor,
-                    if key.code == KeyCode::Up { -1 } else { 1 },
-                    &choices,
-                    &tags,
-                );
-            }
-            handle_grouped_editor_key(editor, key, &choices)
-        });
+        let handled = self
+            .editor
+            .as_mut()
+            .is_some_and(|editor| apply_grouped_editor_input(editor, mode, key, &choices, &tags));
         if !handled {
             self.editor_status = Some(tr("tui-input-invalid"));
+        }
+        Ok(())
+    }
+
+    async fn handle_palette_editor_key(&mut self, key: KeyEvent) -> Result<(), String> {
+        let result = self
+            .editor
+            .as_mut()
+            .and_then(|editor| editor.palette.as_mut())
+            .map(|palette| palette.handle_key(key, &self.key_bindings));
+        match result {
+            Some(PaletteKey::Close) => self.editor = None,
+            Some(PaletteKey::Run(action)) => {
+                self.editor = None;
+                if let Some(action) = action {
+                    self.trigger_footer_action(action).await?;
+                }
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -439,6 +419,46 @@ impl App {
     }
 }
 
+fn should_submit_editor_key(
+    mode: EditorMode,
+    active_field: Option<EditorField>,
+    key: KeyEvent,
+) -> bool {
+    if key.code != KeyCode::Enter {
+        return false;
+    }
+    if matches!(
+        mode,
+        EditorMode::QuickAdd | EditorMode::Filter | EditorMode::FolderName
+    ) {
+        return true;
+    }
+    matches!(mode, EditorMode::Create | EditorMode::Edit) && active_field == Some(EditorField::Text)
+}
+
+fn apply_grouped_editor_input(
+    editor: &mut EditorState,
+    mode: EditorMode,
+    key: KeyEvent,
+    choices: &[String],
+    tags: &[String],
+) -> bool {
+    if matches!(mode, EditorMode::Note | EditorMode::Comment) && key.code == KeyCode::Enter {
+        return paste_into_editor(editor, "\n");
+    }
+    if (key.modifiers.contains(KeyModifiers::ALT) || key.modifiers.contains(KeyModifiers::CONTROL))
+        && matches!(key.code, KeyCode::Up | KeyCode::Down)
+    {
+        return interaction::apply_suggestion(
+            editor,
+            if key.code == KeyCode::Up { -1 } else { 1 },
+            choices,
+            tags,
+        );
+    }
+    handle_grouped_editor_key(editor, key, choices)
+}
+
 pub(crate) fn draw_workspace_editor(frame: &mut Frame<'_>, app: &mut App) {
     let Some(mode) = app.editor.as_ref().map(|editor| editor.mode) else {
         return;
@@ -503,7 +523,7 @@ pub(crate) fn draw_workspace_editor(frame: &mut Frame<'_>, app: &mut App) {
         if app.saving_editor {
             tr("tui-saving")
         } else {
-            String::new()
+            String::default()
         }
     });
     frame.render_widget(
@@ -931,7 +951,7 @@ fn draw_grouped_fields(frame: &mut Frame<'_>, area: Rect, editor: &mut EditorSta
                 let expanded = editor.expanded_sections.contains(section);
                 let marker = if expanded { "▾" } else { "▸" };
                 let summary = if expanded {
-                    String::new()
+                    String::default()
                 } else {
                     format!(" · {}", section_summary(editor, *section))
                 };

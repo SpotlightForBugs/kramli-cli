@@ -48,7 +48,7 @@ impl ListSettingsState {
         Self {
             list_id: None,
             mode: ListDialogMode::CreateList,
-            name: String::new(),
+            name: String::default(),
             folder_id: None,
             view_mode: ViewMode::List,
             archived: false,

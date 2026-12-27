@@ -214,7 +214,7 @@ impl TemporaryCacheFile {
                 .ok_or_else(|| io::Error::other("temporary TUI cache is already closed"))?;
             file.write_all(data)?;
             file.sync_all()?;
-            drop(self.file.take());
+            self.file = None;
             fs::rename(&self.path, destination)?;
             Ok(())
         })();
@@ -230,7 +230,7 @@ impl TemporaryCacheFile {
 
 impl Drop for TemporaryCacheFile {
     fn drop(&mut self) {
-        drop(self.file.take());
+        self.file = None;
         if self.path.exists() {
             let _ = fs::remove_file(&self.path);
         }

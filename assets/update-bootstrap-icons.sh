@@ -84,9 +84,18 @@ if (!values.every(value => Number.isInteger(value) && value >= 0xf000 && value <
 
 replacement="$work_dir/bootstrap-icons"
 mkdir -p "$replacement/font"
-cp "$package/LICENSE" "$package/package.json" "$replacement/"
+cp "$package/LICENSE" "$replacement/"
 cp -R "$package/icons" "$replacement/"
 cp "$package/font/bootstrap-icons.json" "$replacement/font/"
+node -e '
+const fs = require("node:fs");
+const manifest = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+const minimal = {};
+for (const key of ["name", "version", "description", "author", "license", "homepage", "repository", "bugs", "funding", "keywords", "style", "sass", "types", "files"]) {
+  if (Object.hasOwn(manifest, key)) minimal[key] = manifest[key];
+}
+fs.writeFileSync(process.argv[2], `${JSON.stringify(minimal, null, 2)}\n`);
+' "$package/package.json" "$replacement/package.json"
 cp "$package/font/fonts/bootstrap-icons.woff" "$package/font/fonts/bootstrap-icons.woff2" "$replacement/font/"
 rm -rf "$destination"
 mv "$replacement" "$destination"

@@ -349,7 +349,7 @@ pub(crate) fn render_with_executable(
     let (input_tx, input_rx) = mpsc::channel();
     let input = std::thread::spawn(move || {
         let result = stdin.write_all(&source_bytes);
-        drop(stdin);
+        // Closing stdin here signals the end of the Mermaid source.
         let _ = input_tx.send(result);
     });
     let stdout = read_bounded(
@@ -400,14 +400,14 @@ pub(crate) fn render_with_executable(
         return Err("could not send Mermaid source".to_string());
     }
     let _ = input.join();
-    let (output, stderr_output) = match (stdout.join(), stderr.join()) {
-        (Ok(Ok(output)), Ok(Ok(error_output))) => (output, error_output),
-        _ => {
+    let (output, stderr_output) =
+        if let (Ok(Ok(output)), Ok(Ok(error_output))) = (stdout.join(), stderr.join()) {
+            (output, error_output)
+        } else {
             terminate_process_tree(&mut child);
             let _ = child.wait();
             return Err("could not read Mermaid output".to_string());
-        }
-    };
+        };
     if output.len() > MAX_SVG_BYTES || stderr_output.len() > 64 * 1024 {
         return Err("Mermaid output is too large".to_string());
     }
@@ -467,9 +467,7 @@ fn render_with_mermaid_cli(source: &str) -> Result<Vec<u8>, String> {
 }
 
 fn mermaid_executable() -> PathBuf {
-    std::env::var_os(COMMAND_ENV)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("mmdc"))
+    std::env::var_os(COMMAND_ENV).map_or_else(|| PathBuf::from("mmdc"), PathBuf::from)
 }
 
 fn mermaid_config_arguments() -> Result<Vec<String>, String> {

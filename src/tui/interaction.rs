@@ -225,104 +225,150 @@ pub(crate) fn handle_grouped_editor_key(
     key: KeyEvent,
     choices: &[String],
 ) -> bool {
-    if (key.modifiers.contains(KeyModifiers::ALT) || key.modifiers.contains(KeyModifiers::CONTROL))
-        && matches!(key.code, KeyCode::Up | KeyCode::Down)
-    {
-        return apply_suggestion(
+    if let Some(handled) = handle_suggestion_shortcut(editor, key, choices) {
+        return handled;
+    }
+    if expand_active_editor_section(editor, key) || handle_editor_movement_key(editor, key) {
+        return true;
+    }
+    if let Some(()) = handle_editor_choice_key(editor, key, choices) {
+        return true;
+    }
+    if key.code == KeyCode::Enter {
+        if editor.active_field_allows_newline() {
+            return insert_into_editor(editor, "\n");
+        }
+        if matches!(editor.mode, EditorMode::Create | EditorMode::Edit)
+            && editor.active_field == EditorField::Text
+        {
+            return false;
+        }
+    }
+    if select_editor_boundary(editor, key) {
+        return true;
+    }
+    if is_editor_text_key(key.code) {
+        return apply_editor_text_key(editor, key, choices);
+    }
+    false
+}
+
+fn handle_suggestion_shortcut(
+    editor: &mut EditorState,
+    key: KeyEvent,
+    choices: &[String],
+) -> Option<bool> {
+    ((key.modifiers.contains(KeyModifiers::ALT) || key.modifiers.contains(KeyModifiers::CONTROL))
+        && matches!(key.code, KeyCode::Up | KeyCode::Down))
+    .then(|| {
+        apply_suggestion(
             editor,
             if key.code == KeyCode::Up { -1 } else { 1 },
             choices,
             &[],
-        );
+        )
+    })
+}
+
+fn expand_active_editor_section(editor: &mut EditorState, key: KeyEvent) -> bool {
+    let section = super::workspace::editor_group(editor.active_field);
+    if key.code != KeyCode::Enter
+        || !matches!(editor.mode, EditorMode::Create | EditorMode::Edit)
+        || editor.expanded_sections.contains(&section)
+    {
+        return false;
     }
+    editor.expanded_sections.insert(section);
+    editor.scroll = 0;
+    true
+}
+
+fn handle_editor_movement_key(editor: &mut EditorState, key: KeyEvent) -> bool {
+    let (delta, steps) = match key.code {
+        KeyCode::Up | KeyCode::BackTab => (-1, 1),
+        KeyCode::Down | KeyCode::Tab => (1, 1),
+        KeyCode::PageUp => (-1, 5),
+        KeyCode::PageDown => (1, 5),
+        _ => return false,
+    };
+    for _ in 0..steps {
+        move_field(editor, delta);
+    }
+    true
+}
+
+fn handle_editor_choice_key(
+    editor: &mut EditorState,
+    key: KeyEvent,
+    choices: &[String],
+) -> Option<()> {
     match key.code {
-        KeyCode::Enter
-            if matches!(editor.mode, EditorMode::Create | EditorMode::Edit)
-                && !editor
-                    .expanded_sections
-                    .contains(&super::workspace::editor_group(editor.active_field)) =>
-        {
-            let section = super::workspace::editor_group(editor.active_field);
-            editor.expanded_sections.insert(section);
-            editor.scroll = 0;
-        }
-        KeyCode::Up => move_field(editor, -1),
-        KeyCode::Down | KeyCode::Tab => move_field(editor, 1),
-        KeyCode::BackTab => move_field(editor, -1),
-        KeyCode::PageUp => {
-            for _ in 0..5 {
-                move_field(editor, -1);
-            }
-        }
-        KeyCode::PageDown => {
-            for _ in 0..5 {
-                move_field(editor, 1);
-            }
-        }
-        KeyCode::Left | KeyCode::Right if editor.active_field_is_choice() => {
-            cycle_choice(
-                editor,
-                choices,
-                if key.code == KeyCode::Left { -1 } else { 1 },
-            );
-        }
+        KeyCode::Left | KeyCode::Right if editor.active_field_is_choice() => cycle_choice(
+            editor,
+            choices,
+            if key.code == KeyCode::Left { -1 } else { 1 },
+        ),
         KeyCode::Char(' ') if editor.active_field_is_bool() => toggle_bool(editor),
-        KeyCode::Enter if editor.active_field_is_choice() && choices.is_empty() => {
-            if matches!(
-                editor.active_field,
-                EditorField::RepeatType | EditorField::RepeatIntervalUnit
-            ) {
+        KeyCode::Enter if editor.active_field_is_choice() => {
+            if choices.is_empty()
+                && matches!(
+                    editor.active_field,
+                    EditorField::RepeatType | EditorField::RepeatIntervalUnit
+                )
+            {
                 let values = if editor.active_field == EditorField::RepeatType {
                     super::workspace::repeat_type_choices()
                 } else {
                     super::workspace::repeat_unit_choices()
                 };
                 cycle_choice(editor, &values, 1);
+            } else if !choices.is_empty() {
+                cycle_choice(editor, choices, 1);
             }
         }
-        KeyCode::Enter if editor.active_field_is_choice() => cycle_choice(editor, choices, 1),
-        KeyCode::Enter if editor.active_field_allows_newline() => {
-            return insert_into_editor(editor, "\n");
-        }
-        KeyCode::Enter
-            if matches!(editor.mode, EditorMode::Create | EditorMode::Edit)
-                && editor.active_field == EditorField::Text =>
-        {
-            return false;
-        }
-        KeyCode::Home if key.modifiers.contains(KeyModifiers::CONTROL) => {
-            if let Some(field) = editor_fields(editor.mode).first() {
-                editor.active_field = *field;
-                editor.cursor = active_editor_value(editor).len();
-            }
-        }
-        KeyCode::End if key.modifiers.contains(KeyModifiers::CONTROL) => {
-            if let Some(field) = editor_fields(editor.mode).last() {
-                editor.active_field = *field;
-                editor.cursor = active_editor_value(editor).len();
-            }
-        }
-        KeyCode::Left
-        | KeyCode::Right
-        | KeyCode::Home
-        | KeyCode::End
-        | KeyCode::Backspace
-        | KeyCode::Delete
-        | KeyCode::Char(_) => {
-            let mut buffer = TextBuffer::new(active_editor_value(editor).clone());
-            buffer.cursor = editor.cursor.min(buffer.value.len());
-            if !buffer.apply_key(key) {
-                return false;
-            }
-            if editor_input_allowed(editor, &buffer.value, choices) {
-                editor.cursor = buffer.cursor;
-                *active_editor_value_mut(editor) = buffer.value;
-            } else {
-                return false;
-            }
-        }
-        _ => return false,
+        _ => return None,
     }
+    Some(())
+}
+
+fn select_editor_boundary(editor: &mut EditorState, key: KeyEvent) -> bool {
+    if !key.modifiers.contains(KeyModifiers::CONTROL) {
+        return false;
+    }
+    let fields = editor_fields(editor.mode);
+    let field = match key.code {
+        KeyCode::Home => fields.first(),
+        KeyCode::End => fields.last(),
+        _ => return false,
+    };
+    if let Some(field) = field {
+        editor.active_field = *field;
+        editor.cursor = active_editor_value(editor).len();
+    }
+    true
+}
+
+fn is_editor_text_key(code: KeyCode) -> bool {
+    matches!(
+        code,
+        KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Home
+            | KeyCode::End
+            | KeyCode::Backspace
+            | KeyCode::Delete
+            | KeyCode::Char(_)
+    )
+}
+
+fn apply_editor_text_key(editor: &mut EditorState, key: KeyEvent, choices: &[String]) -> bool {
+    let mut buffer = TextBuffer::new(active_editor_value(editor).clone());
+    buffer.cursor = editor.cursor.min(buffer.value.len());
+    if !buffer.apply_key(key) || !editor_input_allowed(editor, &buffer.value, choices) {
+        return false;
+    }
+    editor.cursor = buffer.cursor;
+    *active_editor_value_mut(editor) = buffer.value;
     true
 }
 
@@ -452,9 +498,9 @@ fn cycle_choice(editor: &mut EditorState, choices: &[String], delta: isize) {
     let index = choices
         .iter()
         .position(|choice| choice.eq_ignore_ascii_case(current))
-        .unwrap_or(if delta < 0 { 0 } else { choices.len() - 1 });
+        .unwrap_or_else(|| if delta < 0 { 0 } else { choices.len() - 1 });
     let next = (index as isize + delta).rem_euclid(choices.len() as isize) as usize;
-    *active_editor_value_mut(editor) = choices[next].clone();
+    active_editor_value_mut(editor).clone_from(&choices[next]);
     editor.cursor = active_editor_value(editor).len();
 }
 
@@ -509,11 +555,11 @@ pub(crate) struct WrappedRow {
 
 pub(crate) fn wrap_display_lines(value: &str, width: usize) -> Vec<String> {
     if width == 0 {
-        return vec![String::new()];
+        return vec![String::default()];
     }
     let mut lines = Vec::new();
     for logical_line in value.split('\n') {
-        let mut line = String::new();
+        let mut line = String::default();
         let mut column = 0;
         for grapheme in logical_line.graphemes(true) {
             let grapheme_width = UnicodeWidthStr::width(grapheme);
@@ -530,7 +576,7 @@ pub(crate) fn wrap_display_lines(value: &str, width: usize) -> Vec<String> {
 }
 
 pub(crate) fn fit_display_cell(value: &str, width: usize) -> String {
-    let mut result = String::new();
+    let mut result = String::default();
     let mut used = 0;
     for grapheme in value.graphemes(true) {
         let grapheme_width = UnicodeWidthStr::width(grapheme);
