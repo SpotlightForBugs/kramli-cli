@@ -243,6 +243,42 @@ mod tests {
     }
 
     #[kramli_test_macros::test]
+    fn image_renderer_clears_stale_images_and_handles_worker_shutdown() {
+        let area = Rect::new(0, 0, 4, 1);
+        let image = DynamicImage::new_rgba8(2, 2);
+        let mut renderer = IconImageRenderer::default();
+        let protocol = Picker::halfblocks().new_resize_protocol(image.clone());
+        renderer.images.insert("icon".into(), protocol);
+        renderer.encoded_areas.insert("icon".into(), area);
+        let (_sender, receiver) = mpsc::channel();
+        renderer.results = receiver;
+        renderer.pending.insert("icon".into(), area);
+        _sender
+            .send(Result {
+                key: "icon".into(),
+                area,
+                result: Err("encoding failed".into()),
+            })
+            .unwrap();
+        renderer.refresh();
+        assert!(renderer.images.is_empty());
+        assert!(renderer.encoded_areas.is_empty());
+        assert!(renderer.pending.is_empty());
+
+        renderer.pending.clear();
+        renderer.refresh();
+        drop(_sender);
+        renderer.refresh();
+        let (_request_sender, request_receiver) = mpsc::channel();
+        renderer.requests = _request_sender;
+        drop(request_receiver);
+        assert!(renderer
+            .image("unavailable", image, &Picker::halfblocks(), area)
+            .is_none());
+        assert!(!renderer.pending.contains_key("unavailable"));
+    }
+
+    #[kramli_test_macros::test]
     fn bundled_svg_is_encoded_for_the_toolbar_area() {
         let picker = Picker::halfblocks();
         let image = crate::bundled_icons::svg_image("type-bold", "#ffffff")

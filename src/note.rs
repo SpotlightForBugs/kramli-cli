@@ -5220,7 +5220,7 @@ mod tests {
     fn blank_visible_line_replacement_preserves_its_newline_style() {
         let newline_attributes = Map::from_iter([("block".to_string(), json!("quote"))]);
         let line = QuillVisibleLine {
-            text: String::new(),
+            text: String::default(),
             ops: vec![DeltaOp::text("\n", newline_attributes.clone())],
             opaque: false,
             opaque_index: None,

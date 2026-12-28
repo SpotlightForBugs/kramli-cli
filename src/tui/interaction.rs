@@ -994,6 +994,10 @@ mod tests {
         editor.mode = EditorMode::Create;
         move_field(&mut editor, -1);
         assert_eq!(editor.active_field, EditorField::Text);
+        move_field(&mut editor, 1);
+        assert_eq!(editor.active_field, EditorField::DueDate);
+        move_field(&mut editor, -1);
+        assert_eq!(editor.active_field, EditorField::Text);
         assert!(handle_suggestion_shortcut(
             &mut editor,
             KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL),

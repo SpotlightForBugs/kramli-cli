@@ -608,6 +608,29 @@ mod tests {
         }
     }
 
+    #[kramli_test_macros::test]
+    fn folder_navigation_is_bounded_and_clears_missing_selection() {
+        let mut app = test_app();
+        app.lists = vec![test_list()];
+        app.folders_loaded = true;
+        app.folders = vec![serde_json::from_value(json!({"id": 4, "name": "Home"})).unwrap()];
+        app.open_list_settings();
+        app.handle_list_settings_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::empty()));
+        assert_eq!(app.list_settings.as_ref().unwrap().folder_id, None);
+        app.handle_list_settings_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::empty()));
+        app.handle_list_settings_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::empty()));
+        assert_eq!(app.list_settings.as_ref().unwrap().folder_id, None);
+        app.handle_list_settings_key(KeyEvent::new(KeyCode::Right, KeyModifiers::ALT));
+        app.handle_list_settings_key(KeyEvent::new(KeyCode::Right, KeyModifiers::ALT));
+        app.handle_list_settings_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::empty()));
+        assert_eq!(app.list_settings.as_ref().unwrap().folder_id, None);
+        app.handle_list_settings_key(KeyEvent::new(KeyCode::Right, KeyModifiers::ALT));
+        assert_eq!(
+            app.list_settings.as_ref().and_then(|state| state.folder_id),
+            Some(4)
+        );
+    }
+
     #[kramli_test_macros::tokio_test]
     async fn list_settings_controls_update_name_folder_view_and_archive() {
         let mut app = test_app();
@@ -678,7 +701,10 @@ mod tests {
         );
         app.handle_list_settings_key(KeyEvent::new(KeyCode::Right, KeyModifiers::ALT));
         app.handle_list_settings_key(KeyEvent::new(KeyCode::Left, KeyModifiers::ALT));
-        app.handle_list_settings_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::empty()));
+        if !app.pending_operations.is_empty() {
+            app.settle_operation(app.next_operation_id).await.unwrap();
+        }
+        app.list_settings.as_mut().unwrap().folder_id = Some(4);
         app.handle_list_settings_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::empty()));
         assert!(matches!(
             app.confirmation,
@@ -693,6 +719,7 @@ mod tests {
         let editor = app.editor.clone().unwrap();
         app.save_folder_name(&editor);
         app.settle_operation(app.next_operation_id).await.unwrap();
+        app.editor = Some(EditorState::blank(EditorMode::FolderName, Some(4)));
         app.editor.as_mut().unwrap().text = " ".into();
         let editor = app.editor.clone().unwrap();
         app.save_folder_name(&editor);

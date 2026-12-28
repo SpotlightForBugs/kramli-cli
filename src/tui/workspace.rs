@@ -1881,6 +1881,17 @@ mod tests {
             .unwrap();
         assert!(app.editor.is_none());
         assert!(!app.should_quit);
+
+        app.open_palette();
+        app.handle_palette_editor_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()))
+            .await
+            .unwrap();
+        assert!(app.editor.is_none());
+        app.confirmation = Some(ConfirmationKind::DiscardEditor);
+        assert!(app
+            .handle_workspace_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::empty()))
+            .unwrap());
+        assert_eq!(app.confirmation, Some(ConfirmationKind::DiscardEditor));
     }
 
     #[kramli_test_macros::test]

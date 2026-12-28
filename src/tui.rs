@@ -1478,7 +1478,9 @@ fn handle_runtime_paste(app: &mut App, value: &str) -> Result<bool, String> {
             interaction::paste_into_editor(editor, value);
         }
         if submits_quick_capture {
-            app.start_save_editor()?;
+            if let Err(error) = app.start_save_editor() {
+                app.status = Some(error);
+            }
         }
         return Ok(true);
     }
@@ -3167,7 +3169,13 @@ impl App {
                     return;
                 }
                 let pos = self.selected_visible_position(&visible);
-                let next_pos = shifted_index(pos, delta, visible.len());
+                let next_pos = if visible.contains(&self.selected_item) {
+                    shifted_index(pos, delta, visible.len())
+                } else if delta < 0 {
+                    visible.len() - 1
+                } else {
+                    0
+                };
                 self.selected_item = visible[next_pos];
                 self.item_scroll = scroll_to_visible(self.item_scroll, next_pos, 12);
                 if self.mode == ViewMode::List {
@@ -4059,12 +4067,19 @@ impl App {
         if visible.is_empty() {
             return false;
         }
-        let pos = self.selected_visible_position(&visible);
-        let next_pos = wrapped_index(pos, delta, visible.len());
-        if next_pos == pos {
+        let next_pos = if let Some(pos) = visible.iter().position(|idx| *idx == self.selected_item)
+        {
+            wrapped_index(pos, delta, visible.len())
+        } else if delta < 0 {
+            visible.len() - 1
+        } else {
+            0
+        };
+        let next_item = visible[next_pos];
+        if next_item == self.selected_item {
             return false;
         }
-        self.selected_item = visible[next_pos];
+        self.selected_item = next_item;
         true
     }
 
@@ -20267,6 +20282,466 @@ mod existing_tests {
             .unwrap();
         assert_eq!(app.editor.as_ref().unwrap().habit, tr("label-off"));
         assert_eq!(editor_bool_label(None), "");
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn runtime_editor_validation_errors_stay_in_status_and_preserve_input() {
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        let mut app = test_app();
+        app.beta_consent_pending = false;
+        app.lists = vec![test_list()];
+        app.items = vec![sample_item(1, "Original")];
+        app.open_editor().unwrap();
+        app.editor.as_mut().unwrap().parent = "not-a-number".into();
+
+        assert!(handle_runtime_event(
+            &mut terminal,
+            &mut app,
+            Event::Key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)),
+        )
+        .await
+        .expect("validation failures are shown, not returned as runtime failures"));
+        assert_eq!(app.status, Some(tr("tui-input-invalid")));
+        assert_eq!(app.editor.as_ref().unwrap().text, "Original");
+        assert_eq!(app.editor.as_ref().unwrap().parent, "not-a-number");
+        assert!(app.pending_operations.is_empty());
+
+        app.open_quick_add().unwrap();
+        app.editor.as_mut().unwrap().text = "Valid".into();
+        app.editor.as_mut().unwrap().parent = "invalid".into();
+        assert!(
+            handle_runtime_event(&mut terminal, &mut app, Event::Paste("Valid\r".into()),)
+                .await
+                .expect("quick-add paste failures are shown in status")
+        );
+        assert_eq!(app.status, Some(tr("tui-input-invalid")));
+        assert_eq!(app.editor.as_ref().unwrap().text, "Valid Valid");
+        assert!(app.pending_operations.is_empty());
+
+        assert!(
+            handle_runtime_event(&mut terminal, &mut app, Event::Paste("ignored".into()),)
+                .await
+                .expect("paste is handled without a runtime failure")
+        );
+        app.editor = None;
+        assert!(!handle_runtime_paste(&mut app, "ignored").unwrap());
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn runtime_mouse_reports_server_errors_without_losing_selected_item() {
+        let (api, requests) = api_with_responses(vec!["not-json".to_string()]).await;
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+        let mut app = App::new(api);
+        app.last_terminal_width = 120;
+        app.beta_consent_pending = false;
+        app.lists = vec![test_list()];
+        app.lists[0].view_mode = Some("calendar".into());
+        app.mode = ViewMode::Calendar;
+        app.content_mode = ViewMode::Calendar;
+        app.focus = FocusPane::Items;
+        app.items = vec![sample_item(7, "Keep selected")];
+        app.items[0].due_date = Some("2026-07-10".into());
+        app.items_cache.insert(1, app.items.clone());
+        app.selected_item = 0;
+        app.calendar_drag_item = Some(0);
+        app.calendar_drag_source_date = Some(SimpleDate {
+            year: 2026,
+            month: 7,
+            day: 10,
+        });
+        app.calendar_drag_target_date = Some(SimpleDate {
+            year: 2026,
+            month: 7,
+            day: 11,
+        });
+        app.calendar_drag_started = true;
+        let layout = ui_layout(Rect::new(0, 0, 120, 40), shows_list_mode_tabs(&app));
+        let content = selected_detail_layout(layout.content)[0];
+        let calendar = app.calendar_layout(content);
+        let target = calendar
+            .date_hits
+            .iter()
+            .find(|hit| hit.date.day == 11 && hit.date.month == 7)
+            .expect("calendar should expose the drag target");
+
+        assert!(handle_runtime_event(
+            &mut terminal,
+            &mut app,
+            Event::Mouse(mouse(
+                MouseEventKind::Up(MouseButton::Left),
+                target.rect.x,
+                target.rect.y,
+            )),
+        )
+        .await
+        .expect("a rejected move is reported to the user"));
+        assert!(
+            app.status.as_deref().is_some_and(|status| {
+                status.contains("response") || status.contains("JSON") || status.contains("json")
+            }),
+            "unexpected status: {:?}",
+            app.status
+        );
+        assert_eq!(app.items[0].text, "Keep selected");
+        assert_eq!(app.items[0].due_date.as_deref(), Some("2026-07-10"));
+        assert_eq!(requests.await.unwrap(), vec!["PUT /api/items/7 HTTP/1.1"]);
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn event_loop_propagates_polling_reading_and_drawing_failures() {
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        let mut app = test_app();
+        app.beta_consent_pending = false;
+        let error = run_event_loop_with_io(
+            &mut terminal,
+            &mut app,
+            |_| Err("poll failed".to_string()),
+            || panic!("read must not run after a poll failure"),
+        )
+        .await
+        .expect_err("poll errors must terminate the event loop");
+        assert_eq!(error, "poll failed");
+
+        let error = run_event_loop_with_io(
+            &mut terminal,
+            &mut app,
+            |_| Ok(true),
+            || Err("read failed".to_string()),
+        )
+        .await
+        .expect_err("read errors must terminate the event loop");
+        assert_eq!(error, "read failed");
+
+        let error = run_event_loop_with_io(
+            &mut fail_on_draw_terminal(1),
+            &mut app,
+            |_| panic!("poll must not run after an initial draw failure"),
+            || panic!("read must not run after an initial draw failure"),
+        )
+        .await
+        .expect_err("draw errors must terminate the event loop");
+        assert_eq!(error, "draw failed");
+    }
+
+    #[kramli_test_macros::test]
+    fn live_item_updates_reconcile_order_selection_counts_and_unlisted_ids() {
+        let mut app = test_app();
+        app.beta_consent_pending = false;
+        app.lists = vec![test_list()];
+        app.items = vec![sample_item(1, "One"), sample_item(2, "Two")];
+        app.items_cache.insert(1, app.items.clone());
+        app.selected_item = 1;
+
+        app.apply_live_event(
+            crate::live_sync::parse_socket_io_event(
+                r#"["items:reordered",{"list_id":1,"order":[2,1]}]"#,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            app.items.iter().map(|item| item.id).collect::<Vec<_>>(),
+            vec![2, 1]
+        );
+        assert_eq!(
+            app.selected_item, 0,
+            "selection follows the same item after reordering"
+        );
+
+        app.apply_live_event(
+            crate::live_sync::parse_socket_io_event(
+                r#"["item:progress",{"list_id":1,"item_id":2,"progress":"Doing"}]"#,
+            )
+            .unwrap(),
+        );
+        assert_eq!(app.items[0].progress.as_deref(), Some("Doing"));
+        assert_eq!(app.lists[0].item_count, Some(2));
+
+        app.apply_live_event(
+            crate::live_sync::parse_socket_io_event(
+                r#"["items:checked_all",{"list_id":1,"item_ids":[2],"progress":"Done"}]"#,
+            )
+            .unwrap(),
+        );
+        assert_eq!(app.items[0].is_done, Some(true));
+        assert_eq!(app.items[0].progress.as_deref(), Some("Done"));
+        assert_eq!(app.lists[0].done_count, Some(1));
+
+        app.apply_live_event(
+            crate::live_sync::parse_socket_io_event(
+                r#"["items:cleared",{"list_id":1,"item_ids":[2]}]"#,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            app.items.iter().map(|item| item.id).collect::<Vec<_>>(),
+            vec![1]
+        );
+        assert_eq!(app.selected_item, 0);
+        assert_eq!(
+            app.items_cache[&1]
+                .iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
+    }
+
+    #[kramli_test_macros::test]
+    fn live_list_deletion_clears_cached_items_and_reconciles_remaining_lists() {
+        let mut app = test_app();
+        app.beta_consent_pending = false;
+        app.lists = vec![
+            test_shopping_list(2, "Delete me", None, None, None, false),
+            test_list(),
+        ];
+        app.items_cache.insert(2, vec![sample_item(20, "Deleted")]);
+
+        app.apply_live_event(
+            crate::live_sync::parse_socket_io_event(r#"["list:deleted",{"list_id":2}]"#).unwrap(),
+        );
+
+        assert_eq!(
+            app.lists.iter().map(|list| list.id).collect::<Vec<_>>(),
+            vec![1]
+        );
+        assert!(!app.items_cache.contains_key(&2));
+        assert_eq!(app.selected_list_id(), Some(1));
+        assert!(app.live_refresh_after.is_some());
+    }
+
+    #[kramli_test_macros::test]
+    fn malformed_live_note_snapshots_keep_local_text_and_report_errors() {
+        let mut app = test_app();
+        app.beta_consent_pending = false;
+        let mut note = test_list();
+        note.list_type = Some("note".into());
+        app.lists = vec![note];
+        app.note_detail_cache.insert(1, json!({
+            "id": 1, "list_type": "note", "note_delta": "[{\"insert\":\"Local\\n\"}]", "note_version": 4
+        }));
+        app.open_editor().unwrap();
+
+        app.apply_live_event(
+            crate::live_sync::parse_socket_io_event(
+                r#"["list:updated",{"list_id":1,"note_delta":{},"note_version":5}]"#,
+            )
+            .unwrap(),
+        );
+
+        assert_eq!(app.note_detail_cache[&1]["note_version"], 5);
+        assert_eq!(
+            app.note_editor.as_ref().unwrap().document.to_markdown(),
+            "Local"
+        );
+        assert!(app.note_editor.as_ref().unwrap().status.is_some());
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn live_subscription_and_note_reconciliation_follow_selected_list() {
+        let (api, requests) = api_with_responses(vec![
+            json!([{"id": 1, "list_id": 1, "text": "Refreshed"}]).to_string(),
+            json!({"id": 1, "list_type": "note", "note_delta": "[{\"insert\":\"Remote\\n\"}]", "note_version": 2}).to_string(),
+        ]).await;
+        let mut app = App::new(api);
+        app.beta_consent_pending = false;
+        app.lists = vec![test_list()];
+        let (client, mut events) = crate::live_sync::LiveSyncClient::spawn(
+            "https://kramli.test",
+            "kramli_test",
+            Vec::new(),
+        )
+        .unwrap();
+        app.live_sync = Some(client);
+
+        app.subscribe_to_selected_list();
+        assert_eq!(app.live_subscription, Some(1));
+        app.apply_live_event(
+            crate::live_sync::parse_socket_io_event(r#"["future:event",{"list_id":99}]"#).unwrap(),
+        );
+        assert_eq!(
+            events.try_recv().ok().and_then(|event| match event {
+                crate::live_sync::LiveEvent::Disconnected { reason } => Some(reason),
+                _ => None,
+            }),
+            None,
+            "an unrelated live event must not invent a transport failure"
+        );
+
+        app.live_refresh_after = Some(Instant::now() - Duration::from_millis(1));
+        app.flush_live_refreshes();
+        let Some(LoadMessage::Items { result, .. }) = app.rx.recv().await else {
+            panic!("item refresh should be requested after reconciliation");
+        };
+        assert_eq!(result.unwrap()[0].text, "Refreshed");
+
+        app.lists[0].list_type = Some("note".into());
+        app.live_refresh_after = Some(Instant::now() - Duration::from_millis(1));
+        app.flush_live_refreshes();
+        let Some(LoadMessage::NoteDetail { result, .. }) = app.rx.recv().await else {
+            panic!("note refresh should be requested after reconciliation");
+        };
+        assert_eq!(result.unwrap()["note_version"], 2);
+        assert_eq!(requests.await.unwrap().len(), 2);
+        app.live_sync.take().unwrap().shutdown().await;
+    }
+
+    #[kramli_test_macros::test]
+    fn note_and_selection_guards_keep_navigation_safe_without_content() {
+        let mut app = test_app();
+        app.beta_consent_pending = false;
+        app.detail_scroll = 2;
+        app.scroll_note_detail(-1);
+        assert_eq!(app.detail_scroll, 1);
+        app.scroll_note_detail(1);
+        assert_eq!(app.detail_scroll, 2);
+        app.scroll_note_detail(0);
+        assert_eq!(app.detail_scroll, 2);
+
+        app.open_note_editor().unwrap();
+        assert!(app.note_editor.is_none());
+        assert!(!app.move_visible_list_selection(1));
+        app.detail_scroll = 0;
+        app.scroll_active(1);
+        assert_eq!(app.detail_scroll, 0);
+
+        assert_eq!(
+            navigation_action_for_key(KeyCode::Char('L')),
+            NavigationAction::SwitchMode(ViewMode::Lists)
+        );
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn inline_image_errors_are_visible_and_clear_pending_state() {
+        let mut app = test_app();
+        app.beta_consent_pending = false;
+        app.lists = vec![test_list()];
+        app.items = vec![sample_item(1, "No attachment")];
+        app.set_inline_images_enabled(true);
+
+        app.refresh_selected_image_background();
+        assert!(app.pending_detail_image.is_none());
+        assert!(app.detail_image_note.is_none());
+        app.open_selected_image_background().unwrap();
+        assert_eq!(app.status, Some(format!("{} —", tr("label-image"))));
+
+        app.items[0].image_url = Some("http://127.0.0.1:9/blocked.png".into());
+        app.pending_detail_image = Some("previous.png".into());
+        app.refresh_selected_image_background();
+        assert_eq!(
+            app.pending_detail_image.as_deref(),
+            Some("http://127.0.0.1:9/blocked.png")
+        );
+        app.items[0].image_url = None;
+        app.items[0].notes = Some("![receipt](data:image/png;base64,AAAA)".into());
+        app.refresh_selected_image_background();
+        assert!(app.pending_detail_image.is_none());
+        assert!(app.detail_image_note.is_none());
+
+        app.items.clear();
+        app.pending_detail_image = Some("orphaned.png".into());
+        app.refresh_selected_image_background();
+        assert!(app.pending_detail_image.is_none());
+        assert!(!app.has_pending_images());
+        app.refresh_image_workers();
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn navigation_covers_filtered_items_notes_and_calendar_fallbacks() {
+        let mut app = test_app();
+        app.beta_consent_pending = false;
+        app.lists = vec![test_list()];
+        app.items = vec![sample_item(1, "Milk"), sample_item(2, "Bread")];
+        app.item_filter = "bread".into();
+        app.focus = FocusPane::Items;
+        app.detail_scroll = 4;
+        assert!(app
+            .move_selected_item_by_key(KeyEvent::new(KeyCode::Down, KeyModifiers::empty()), -1)
+            .await
+            .unwrap());
+        assert_eq!(app.selected_item, 1);
+        assert!(!app
+            .move_selected_item_by_key(KeyEvent::new(KeyCode::Down, KeyModifiers::empty()), 1)
+            .await
+            .unwrap());
+        assert_eq!(
+            app.selected_item, 1,
+            "a single visible match wraps to itself"
+        );
+
+        app.items.clear();
+        assert!(!app.select_visible_edge_item(false));
+        assert!(!app
+            .move_selected_item_by_key(KeyEvent::new(KeyCode::Down, KeyModifiers::empty()), 1)
+            .await
+            .unwrap());
+
+        app.lists[0].list_type = Some("note".into());
+        app.detail_scroll = 1;
+        app.scroll_active(-1);
+        assert_eq!(app.detail_scroll, 0);
+        app.scroll_active(1);
+        assert_eq!(app.detail_scroll, 1);
+
+        app.lists[0].list_type = Some("tasks".into());
+        app.mode = ViewMode::Calendar;
+        app.focus = FocusPane::Items;
+        let selected_date = app.calendar_selected_date.unwrap_or_else(today_utc);
+        app.move_horizontal_or_focus(1, FocusPane::Lists);
+        assert_eq!(
+            app.calendar_selected_date,
+            Some(shifted_date(selected_date, 1))
+        );
+        app.move_horizontal_or_focus(-1, FocusPane::Lists);
+        assert_eq!(app.calendar_selected_date, Some(selected_date));
+        assert_eq!(app.focus, FocusPane::Items);
+
+        assert!(!app.move_selected_item_calendar_hours(1).await.unwrap());
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn rendering_reports_image_metadata_and_empty_states() {
+        let mut app = test_app();
+        app.beta_consent_pending = false;
+        app.lists = vec![test_shopping_list(1, "Groceries", None, None, None, false)];
+        app.lists[0].item_count = Some(3);
+        app.lists[0].done_count = Some(2);
+        let mut item = sample_item(1, "Photo");
+        item.attachments = Some(vec![Attachment {
+            id: 1,
+            filename: Some("receipt.png".into()),
+            original_filename: None,
+            mime_type: Some("image/png".into()),
+            file_size: None,
+            url: Some("/receipt.png".into()),
+            position: None,
+            sensitive: None,
+            context: None,
+            alt_text: None,
+        }]);
+        app.items = vec![item];
+        app.mode = ViewMode::List;
+        app.focus = FocusPane::Items;
+
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(140, 40)).unwrap();
+        terminal.draw(|frame| draw_ui(frame, &mut app)).unwrap();
+        let rendered = terminal_text(&terminal);
+        assert!(rendered.contains("1/3"));
+        assert!(rendered.contains("Photo"));
+        assert!(rendered.contains(&tr("tui-image-state-available")));
+
+        app.items.clear();
+        terminal.draw(|frame| draw_ui(frame, &mut app)).unwrap();
+        assert!(terminal_text(&terminal).contains(&tr("output-no-items")));
+
+        app.mode = ViewMode::Lists;
+        app.focus = FocusPane::Lists;
+        let mut narrow = Terminal::new(ratatui::backend::TestBackend::new(70, 24)).unwrap();
+        app.content_mode = ViewMode::Kanban;
+        narrow.draw(|frame| draw_ui(frame, &mut app)).unwrap();
+        assert_eq!(app.mode, ViewMode::Lists);
+        let mut wide = Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+        wide.draw(|frame| draw_ui(frame, &mut app)).unwrap();
+        assert_eq!(app.mode, ViewMode::Kanban);
     }
 
     #[kramli_test_macros::test]

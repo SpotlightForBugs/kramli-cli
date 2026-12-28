@@ -1285,6 +1285,49 @@ mod tests {
         assert!(app.status_is_error);
 
         let mut app = test_app();
+        app.note_detail_cache.clear();
+        let mut editor = NoteEditorState::new(1, document.clone());
+        let instance_id = editor.instance_id;
+        editor.pending_operation_id = Some(7);
+        editor.saving = true;
+        editor.close_after_save = true;
+        editor.revision = 2;
+        app.note_editor = Some(editor);
+        app.note_editor
+            .as_mut()
+            .unwrap()
+            .document
+            .apply_markdown_edit("Local")
+            .unwrap();
+        app.note_detail_cache.insert(
+            1,
+            serde_json::json!({
+                "id": 1, "list_type": "note", "note_version": 5,
+                "note_delta": "[{\"insert\":\"Newer\\n\"}]"
+            }),
+        );
+        let id = pending(&mut app, None);
+        app.apply_operation_result(
+            id,
+            OperationResult::NoteSaved {
+                list_id: 1,
+                editor_instance_id: instance_id,
+                operation_id: 7,
+                submitted_revision: 2,
+                document,
+                result: Ok(serde_json::json!({
+                    "id": 1, "list_type": "note", "note_version": 4,
+                    "note_delta": "[{\"insert\":\"Older\\n\"}]"
+                })),
+            },
+        );
+        assert!(
+            app.note_editor.is_some(),
+            "a locally edited conflict must not close the editor"
+        );
+        assert!(app.note_detail_cache.contains_key(&1));
+
+        let mut app = test_app();
         let editor = EditorState::blank(EditorMode::Note, Some(1));
         app.save_note_editor(&editor);
         assert_eq!(
@@ -1349,6 +1392,107 @@ mod tests {
             },
         );
         assert!(app.status_is_error);
+    }
+
+    #[kramli_test_macros::test]
+    fn saved_items_and_deletions_reconcile_the_selected_list_cache() {
+        let mut app = test_app();
+        app.lists = vec![test_list()];
+        app.selected_list = 2;
+        app.items_cache.remove(&1);
+        app.apply_item_saved(
+            EditorMode::Create,
+            sample_item(2, "saved elsewhere"),
+            PendingOperation {
+                editor: None,
+                list_id: Some(1),
+                before_items: None,
+            },
+        );
+        assert_eq!(app.items_cache[&1][0].text, "saved elsewhere");
+
+        app.items = vec![sample_item(1, "delete")];
+        app.selected_list = 0;
+        app.apply_item_deleted(1, false);
+        assert!(app.items.is_empty());
+        assert!(app.items_cache[&1].is_empty());
+
+        let mut app = test_app();
+        app.block_task_mutations = true;
+        app.lists = vec![test_list()];
+        app.items = vec![sample_item(1, "unchanged")];
+        app.start_toggle_done();
+        app.request_delete_item();
+        assert!(app.pending_operations.is_empty());
+        assert!(app.confirmation.is_none());
+        assert!(!app.items[0].is_done.unwrap_or(false));
+    }
+
+    #[kramli_test_macros::test]
+    fn malformed_conflict_payload_preserves_local_edits_and_clears_pending_save() {
+        let mut app = test_app();
+        let document = note_document();
+        let mut editor = NoteEditorState::new(1, document);
+        editor.pending_operation_id = Some(2);
+        editor.saving = true;
+        let instance_id = editor.instance_id;
+        app.note_editor = Some(editor);
+        app.note_editor
+            .as_mut()
+            .unwrap()
+            .handle_key(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::empty()));
+        let local_delta = app
+            .note_editor
+            .as_ref()
+            .unwrap()
+            .document
+            .to_delta_json()
+            .unwrap();
+
+        app.apply_note_save_conflict(
+            1,
+            instance_id,
+            2,
+            json!({"note_version": 3, "note_delta": "not valid delta"}),
+            "conflict",
+        );
+        let editor = app.note_editor.as_ref().unwrap();
+        assert!(!editor.saving);
+        assert_eq!(editor.pending_operation_id, None);
+        assert_eq!(editor.document.to_delta_json().unwrap(), local_delta);
+        assert_eq!(
+            editor.status.as_deref(),
+            Some(tr("cli-note-metadata-required").as_str())
+        );
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn save_guards_do_not_start_invalid_or_blocked_note_operations() {
+        let mut app = test_app();
+        app.save_rich_note_editor();
+        app.save_note_editor(&EditorState::blank(EditorMode::Note, None));
+        app.save_comment_editor(&EditorState::blank(EditorMode::Comment, None), "unused");
+        assert!(app.pending_operations.is_empty());
+
+        app.note_editor = Some(NoteEditorState::new(1, note_document()));
+        app.note_editor.as_mut().unwrap().saving = true;
+        app.save_rich_note_editor_with_close(true);
+        assert!(app.note_editor.as_ref().unwrap().save_again);
+        assert!(app.note_editor.as_ref().unwrap().close_after_save);
+        assert!(app.pending_operations.is_empty());
+        app.note_editor.as_mut().unwrap().saving = false;
+        app.note_editor.as_mut().unwrap().acknowledgement_failed = true;
+        app.save_rich_note_editor();
+        app.note_editor.as_mut().unwrap().acknowledgement_failed = false;
+        app.note_editor.as_mut().unwrap().conflicts = vec![crate::note::ConflictHunk {
+            start_line: 0,
+            end_line: 1,
+            base: String::default(),
+            local: String::default(),
+            server: String::default(),
+        }];
+        app.save_rich_note_editor();
+        assert!(app.pending_operations.is_empty());
     }
 
     #[kramli_test_macros::tokio_test]

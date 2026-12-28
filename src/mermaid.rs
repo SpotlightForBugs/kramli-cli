@@ -982,6 +982,20 @@ mod tests {
 
     #[kramli_test_macros::test]
     #[cfg(unix)]
+    fn executable_timeout_kills_the_render_process_and_reports_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let script =
+            std::env::temp_dir().join(format!("kramli-mermaid-timeout-{}", std::process::id()));
+        std::fs::write(&script, "#!/bin/sh\ncat >/dev/null\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let error = render_with_executable(&script, "flowchart LR\nA-->B").unwrap_err();
+        assert_eq!(error, "Mermaid rendering timed out");
+        let _ = std::fs::remove_file(script);
+    }
+
+    #[kramli_test_macros::test]
+    #[cfg(unix)]
     fn executable_returns_only_the_svg_payload() {
         let script =
             std::env::temp_dir().join(format!("kramli-mermaid-test-{}", std::process::id()));

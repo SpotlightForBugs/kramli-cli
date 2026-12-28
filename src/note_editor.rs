@@ -3221,9 +3221,8 @@ mod tests {
             "{\"insert\":{\"future\":\"opaque\"}},{\"insert\":\"\\n\",\"attributes\":{\"block\":\"code\"}}]"
         )).unwrap();
         let lines = editor.document.quill_lines();
-        assert!(mermaid_ranges(&lines)
-            .iter()
-            .all(|range| range.start_row >= 1));
+        assert!(mermaid_ranges(&lines).is_empty());
+        assert_eq!(source_row_for_visual_row(&lines, 3), 3);
         assert_eq!(
             source_row_for_visual_row(&lines, usize::MAX),
             lines.len() - 1
