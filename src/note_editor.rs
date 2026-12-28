@@ -1943,7 +1943,7 @@ mod tests {
             server: "server".into(),
         }];
         editor.mode = NoteEditorMode::Conflict;
-        editor.conflicts = conflicts.clone();
+        editor.conflicts = conflicts;
         editor.conflict_choice = ConflictChoice::Server;
         editor.server_payload = Some(serde_json::json!({
             "list_type": "tasks",
@@ -1956,7 +1956,13 @@ mod tests {
 
         let mut editor = plain_editor("local");
         editor.mode = NoteEditorMode::Conflict;
-        editor.conflicts = conflicts;
+        editor.conflicts = vec![ConflictHunk {
+            start_line: 0,
+            end_line: 1,
+            base: "base".into(),
+            local: "local".into(),
+            server: "server".into(),
+        }];
         editor.conflict_choice = ConflictChoice::Server;
         editor.server_payload = Some(serde_json::json!({
             "list_type": "note",

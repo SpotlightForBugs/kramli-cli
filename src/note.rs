@@ -5000,7 +5000,7 @@ mod tests {
             .unwrap();
         let attributes = doc.collapsed_insertion_attributes().unwrap();
         for key in ["b", "i", "u", "s", "c"] {
-            assert_eq!(attributes[key], true, "{key}");
+            assert_eq!(attributes[key], json!(true), "{key}");
         }
         assert_eq!(attributes["a"], "https://example.com");
         assert!(!attributes.contains_key("link"));
@@ -5024,7 +5024,7 @@ mod tests {
         let ops = parse_delta(&doc.to_delta_json().unwrap()).unwrap();
         assert_eq!(ops.len(), 2);
         assert_eq!(ops[0].insert, "boXld");
-        assert_eq!(ops[0].attributes["b"], true);
+        assert_eq!(ops[0].attributes["b"], json!(true));
         assert_eq!(ops[0].attributes["a"], "https://example.com");
         assert_eq!(ops[1].insert, "\n");
         assert!(ops[1].attributes.is_empty());
@@ -5076,9 +5076,9 @@ mod tests {
         let mut merged = vec![QuillChar::text('a', Map::new())];
         merge_matching_inline_attributes(&base, &local, &remote, &mut merged).unwrap();
         assert_eq!(merged.len(), 1);
-        assert_eq!(merged[0].attributes["b"], true);
-        assert_eq!(merged[0].attributes["i"], true);
-        assert_eq!(merged[0].attributes["u"], true);
+        assert_eq!(merged[0].attributes["b"], json!(true));
+        assert_eq!(merged[0].attributes["i"], json!(true));
+        assert_eq!(merged[0].attributes["u"], json!(true));
 
         let mut mismatched_target = vec![QuillChar::text('a', Map::new())];
         let mismatched_remote = vec![QuillChar::text('x', base_attributes.clone())];
@@ -5131,7 +5131,7 @@ mod tests {
         let (ops, conflict) =
             merge_quill_attributes(&base, Some(&local), &remote, &merged_text).unwrap();
         assert!(!conflict);
-        assert_eq!(ops[0].attributes["b"], true);
+        assert_eq!(ops[0].attributes["b"], json!(true));
         assert_eq!(
             ops[1].insert,
             json!({"image":"remote","future":{"keep":true}})
@@ -5191,7 +5191,7 @@ mod tests {
         let remote = vec![DeltaOp::text("one\n", Map::new())];
         let (ops, conflict) = merge_quill_newline_only(&base, &local, &remote, &fallback).unwrap();
         assert!(!conflict);
-        assert_eq!(ops[0].attributes["b"], true);
+        assert_eq!(ops[0].attributes["b"], json!(true));
         assert_eq!(quill_plain_text(&ops), "one");
         assert!(ops.last().unwrap().as_text().unwrap().ends_with('\n'));
     }
@@ -5212,7 +5212,7 @@ mod tests {
         let ops = parse_delta(&doc.to_delta_json().unwrap()).unwrap();
         assert_eq!(ops.len(), 1);
         assert_eq!(ops[0].insert, "ONE");
-        assert_eq!(ops[0].attributes["b"], true);
+        assert_eq!(ops[0].attributes["b"], json!(true));
         assert_eq!(doc.base_version, 7);
     }
 

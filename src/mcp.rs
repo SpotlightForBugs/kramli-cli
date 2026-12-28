@@ -4072,30 +4072,45 @@ mod tests {
             .expect_err("unknown names must not fall through silently");
         assert!(unknown.contains("definitely_not_a_tool"), "{unknown}");
 
-        let arguments = json!({"id": 5, "comment_id": 2, "unexpected": true});
-        let error = handle_tool_call(&json!({
-            "name": "delete_item_comment",
-            "arguments": arguments
-        }))
-        .await
-        .expect("argument errors are tool results");
-        assert_eq!(error["isError"].as_bool(), Some(true));
-        assert!(error["content"][0]["text"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("unexpected"));
+        let (api, requests) = api_with_responses(Vec::new()).await;
+        let base_url = api.base_url_for_tests().to_string();
+        with_env_vars_async(
+            &[
+                ("KRAMLI_URL", base_url.as_str()),
+                ("KRAMLI_API_KEY", "kramli_test"),
+            ],
+            || async {
+                let arguments = json!({"id": 5, "comment_id": 2, "unexpected": true});
+                let error = handle_tool_call(&json!({
+                    "name": "delete_item_comment",
+                    "arguments": arguments
+                }))
+                .await
+                .expect("argument errors are tool results");
+                assert_eq!(error["isError"].as_bool(), Some(true));
+                assert!(error["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("unexpected"));
 
-        let error = handle_tool_call(&json!({
-            "name": "activity",
-            "arguments": {"list_id": 7, "limit": 0}
-        }))
-        .await
-        .expect("activity argument errors are tool results");
-        assert_eq!(error["isError"].as_bool(), Some(true));
-        assert!(error["content"][0]["text"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("limit"));
+                let error = handle_tool_call(&json!({
+                    "name": "activity",
+                    "arguments": {"list_id": 7, "limit": 0}
+                }))
+                .await
+                .expect("activity argument errors are tool results");
+                assert_eq!(error["isError"].as_bool(), Some(true));
+                assert!(error["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("limit"));
+            },
+        )
+        .await;
+        assert!(requests
+            .await
+            .expect("empty server should finish")
+            .is_empty());
     }
 
     #[kramli_test_macros::tokio_test]
