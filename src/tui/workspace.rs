@@ -1598,6 +1598,22 @@ mod tests {
     }
 
     #[kramli_test_macros::test]
+    fn health_goal_fields_serialize_and_clear_edit_values() {
+        let mut editor = EditorState::blank(EditorMode::Edit, Some(1));
+        editor.health_metric = "steps".into();
+        editor.health_threshold = "8000".into();
+        let mut body = Map::new();
+        insert_editor_health_fields(&editor, &mut body).unwrap();
+        assert_eq!(body["health_goal"]["metric"], "steps");
+        assert_eq!(body["health_goal"]["threshold"], 8000.0);
+
+        editor.health_metric.clear();
+        editor.health_threshold.clear();
+        insert_editor_health_fields(&editor, &mut body).unwrap();
+        assert_eq!(body["health_goal"], Value::Null);
+    }
+
+    #[kramli_test_macros::test]
     fn editor_rendering_and_palette_hit_testing_cover_modes() {
         let mut app = App::new(ApiClient::for_tests("http://127.0.0.1:9"));
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();

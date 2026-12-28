@@ -942,6 +942,27 @@ mod tests {
         assert!(app.pending_operations.is_empty());
     }
 
+    #[kramli_test_macros::tokio_test]
+    async fn item_toggle_updates_selected_items_and_their_cache() {
+        let mut app = test_app();
+        app.lists = vec![test_list()];
+        let mut item = sample_item(1, "done");
+        item.is_done = Some(true);
+        app.items = vec![item];
+        let id = pending(&mut app, None);
+        app.apply_operation_result(
+            id,
+            OperationResult::ItemToggled {
+                item_id: 1,
+                result: Ok(sample_item(1, "done")),
+            },
+        );
+        assert_eq!(app.items[0].text, "done");
+        assert_eq!(app.items_cache[&1][0].text, "done");
+        assert!(app.live_refresh_after.is_some());
+        assert!(app.cache_dirty);
+    }
+
     #[kramli_test_macros::test]
     fn operation_errors_restore_pending_state_and_prior_items() {
         let mut app = test_app();

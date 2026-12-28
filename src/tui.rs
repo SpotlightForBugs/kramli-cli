@@ -16058,6 +16058,37 @@ mod existing_tests {
     }
 
     #[kramli_test_macros::test]
+    fn platform_modifier_labels_respect_text_style_and_locale_fallbacks() {
+        crate::test_env::with_env_vars(&[("KRAMLI_TUI_KEY_STYLE", "text")], || {
+            if cfg!(target_os = "macos") {
+                assert_eq!(platform_control_label(), "Ctrl+");
+                assert_eq!(platform_alt_label(), "Opt+");
+            } else {
+                assert_eq!(platform_control_label(), platform_control_text_label());
+                assert_eq!(platform_alt_label(), "Alt+");
+            }
+        });
+        crate::test_env::with_env_vars(&[("KRAMLI_TUI_KEY_STYLE", "symbols")], || {
+            if cfg!(target_os = "macos") {
+                assert_eq!(platform_control_label(), "⌃");
+                assert_eq!(platform_alt_label(), "⌥");
+            }
+        });
+        crate::test_env::with_env_vars(
+            &[("KRAMLI_LANG", "de_DE.UTF-8"), ("LC_ALL", "de_DE.UTF-8")],
+            || {
+                if cfg!(not(target_os = "macos")) {
+                    assert_eq!(platform_control_text_label(), "Strg+");
+                }
+                assert!(is_german_locale());
+            },
+        );
+        crate::test_env::with_env_vars(&[("KRAMLI_LANG", "en_US.UTF-8")], || {
+            assert!(!is_german_locale());
+        });
+    }
+
+    #[kramli_test_macros::test]
     fn editor_value_helpers_cover_all_fields() {
         let mut editor = EditorState {
             mode: EditorMode::Edit,
