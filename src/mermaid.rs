@@ -338,9 +338,7 @@ pub(crate) fn render_with_executable(
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    eprintln!("mermaid render: spawning");
     let mut child = command.spawn().map_err(|error| error.to_string())?;
-    eprintln!("mermaid render: spawned {}", child.id());
     let mut stdin = child
         .stdin
         .take()
@@ -382,17 +380,11 @@ pub(crate) fn render_with_executable(
             }
         }
         if Instant::now() >= deadline {
-            eprintln!("mermaid render: timeout, terminating");
             terminate_process_tree(&mut child);
-            eprintln!("mermaid render: terminated, waiting");
             let _ = child.wait();
-            eprintln!("mermaid render: child waited");
             let _ = input.join();
-            eprintln!("mermaid render: input joined");
             let _ = stdout.join();
-            eprintln!("mermaid render: stdout joined");
             let _ = stderr.join();
-            eprintln!("mermaid render: stderr joined");
             return Err("Mermaid rendering timed out".to_string());
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -448,22 +440,12 @@ fn read_bounded(
 fn terminate_process_tree(child: &mut std::process::Child) {
     #[cfg(unix)]
     {
-        // The child leads a new process group, so this also stops Chromium.
-        let _ = Command::new("kill")
-            .args(["-KILL", &format!("-{}", child.id())])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    #[cfg(windows)]
-    {
-        let _ = Command::new("taskkill")
-            .args(["/PID", &child.id().to_string(), "/T", "/F"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        extern "C" {
+            fn kill(pid: i32, signal: i32) -> i32;
+        }
+        // The child leads a new process group. Signal it without spawning a
+        // helper process, which could itself delay timeout cleanup.
+        unsafe { kill(-(child.id() as i32), 9) };
     }
     let _ = child.kill();
 }
@@ -997,9 +979,7 @@ mod tests {
             std::env::temp_dir().join(format!("kramli-mermaid-timeout-{}", std::process::id()));
         std::fs::write(&script, "#!/bin/sh\ncat >/dev/null\nsleep 30\n").unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-        eprintln!("mermaid timeout test: render start");
         let error = render_with_executable(&script, "flowchart LR\nA-->B").unwrap_err();
-        eprintln!("mermaid timeout test: render returned {error}");
         assert_eq!(error, "Mermaid rendering timed out");
         let _ = std::fs::remove_file(script);
     }
