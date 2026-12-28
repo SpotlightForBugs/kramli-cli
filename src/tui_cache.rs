@@ -399,6 +399,17 @@ mod tests {
     }
 
     #[kramli_test_macros::tokio_test]
+    async fn temporary_file_creation_reports_permission_errors() {
+        let directory = TestDirectory::new("create-error");
+        let destination = directory.0.join("missing-parent").join(CACHE_FILE_NAME);
+        let error = match TemporaryCacheFile::create(&destination) {
+            Ok(_) => panic!("missing parent should not create a cache file"),
+            Err(error) => error,
+        };
+        assert!(error.contains("could not create temporary TUI cache"));
+    }
+
+    #[kramli_test_macros::tokio_test]
     async fn save_returns_directory_errors_without_panicking() {
         let directory = TestDirectory::new("save-error");
         let blocked_parent = directory.0.join("not-a-directory");

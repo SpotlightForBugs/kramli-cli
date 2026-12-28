@@ -1921,6 +1921,19 @@ mod tests {
             .handle_workspace_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::empty()))
             .unwrap());
         assert_eq!(app.confirmation, Some(ConfirmationKind::DiscardEditor));
+
+        app.editor = Some(EditorState::blank(EditorMode::Palette, None));
+        app.request_editor_close();
+        assert!(app.editor.is_none());
+        app.should_quit = false;
+        app.request_quit();
+        assert!(app.should_quit);
+        app.should_quit = false;
+        app.editor = Some(EditorState::blank(EditorMode::Edit, Some(1)).finish());
+        app.editor.as_mut().unwrap().text = "unsaved".into();
+        app.request_quit();
+        assert_eq!(app.confirmation, Some(ConfirmationKind::Quit));
+        assert!(!app.should_quit);
     }
 
     #[kramli_test_macros::test]
