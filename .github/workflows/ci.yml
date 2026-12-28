@@ -65,8 +65,10 @@ jobs:
       - name: Run tests with coverage
         run: |
           mkdir -p target/coverage
-          set -o pipefail
-          cargo llvm-cov --locked --workspace --all-features --lcov --output-path target/coverage/lcov.info -- --test-threads=1 --nocapture 2>&1 | tee target/coverage/test-output.log
+          timeout --signal=TERM --kill-after=10s 15m cargo llvm-cov --locked --workspace --all-features --lcov --output-path target/coverage/lcov.info -- --test-threads=1 --nocapture > target/coverage/test-output.log 2>&1
+          status=$?
+          cat target/coverage/test-output.log
+          exit "$status"
       - name: Keep the coverage report for the upload job
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
