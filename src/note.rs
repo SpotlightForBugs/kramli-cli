@@ -360,47 +360,9 @@ impl NoteDocument {
             || link.is_some()
             || block.is_some();
         if start == end && replacement.is_empty() && formatting_requested && block.is_none() {
-            let chars = flatten_quill_chars(&source);
-            if start > chars.len()
-                || link
-                    .as_deref()
-                    .is_some_and(|url| !url.is_empty() && !safe_link(url))
-            {
-                return Err(tr("cli-note-formatting-unsafe"));
-            }
-            if quill_line_ranges(&chars)
-                .into_iter()
-                .filter(|(line_start, line_end)| {
-                    range_touches_line(start, end, *line_start, *line_end)
-                })
-                .any(|(line_start, line_end)| quill_line_is_opaque(&chars, line_start, line_end))
-            {
-                return Err(tr("note-embed-edit-blocked"));
-            }
-            let mut attributes = chars
-                .get(start)
-                .or_else(|| start.checked_sub(1).and_then(|index| chars.get(index)))
-                .filter(|character| character.ch != '\n' && character.embed.is_none())
-                .map(|character| character.attributes.clone())
-                .unwrap_or_default();
-            let style = InlineStyle {
-                bold: bold.unwrap_or_else(|| truthy_attribute(&attributes, "b")),
-                italic: italic.unwrap_or_else(|| truthy_attribute(&attributes, "i")),
-                underline: underline.unwrap_or_else(|| truthy_attribute(&attributes, "u")),
-                strike: strike.unwrap_or_else(|| truthy_attribute(&attributes, "s")),
-                code: code.unwrap_or_else(|| truthy_attribute(&attributes, "c")),
-                link: match link {
-                    Some(url) if url.is_empty() => None,
-                    Some(url) => Some(url),
-                    None => InlineStyle::from_attributes(&attributes).link,
-                },
-            };
-            attributes.retain(|key, _| {
-                !matches!(key.as_str(), "b" | "i" | "u" | "s" | "c" | "a" | "link")
-            });
-            style.apply_to(&mut attributes);
-            self.insertion_attributes = Some(attributes);
-            return Ok(());
+            return self.select_insertion_attributes(
+                &source, start, bold, italic, underline, strike, code, link,
+            );
         }
         let character_count = flatten_quill_chars(&source).len();
         if start > end || end > character_count {
@@ -429,6 +391,60 @@ impl NoteDocument {
         if start != end {
             self.insertion_attributes = None;
         }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn select_insertion_attributes(
+        &mut self,
+        source: &[DeltaOp],
+        start: usize,
+        bold: Option<bool>,
+        italic: Option<bool>,
+        underline: Option<bool>,
+        strike: Option<bool>,
+        code: Option<bool>,
+        link: Option<String>,
+    ) -> Result<(), String> {
+        let chars = flatten_quill_chars(source);
+        if start > chars.len()
+            || link
+                .as_deref()
+                .is_some_and(|url| !url.is_empty() && !safe_link(url))
+        {
+            return Err(tr("cli-note-formatting-unsafe"));
+        }
+        if quill_line_ranges(&chars)
+            .into_iter()
+            .filter(|(line_start, line_end)| {
+                range_touches_line(start, start, *line_start, *line_end)
+            })
+            .any(|(line_start, line_end)| quill_line_is_opaque(&chars, line_start, line_end))
+        {
+            return Err(tr("note-embed-edit-blocked"));
+        }
+        let mut attributes = chars
+            .get(start)
+            .or_else(|| start.checked_sub(1).and_then(|index| chars.get(index)))
+            .filter(|character| character.ch != '\n' && character.embed.is_none())
+            .map(|character| character.attributes.clone())
+            .unwrap_or_default();
+        let style = InlineStyle {
+            bold: bold.unwrap_or_else(|| truthy_attribute(&attributes, "b")),
+            italic: italic.unwrap_or_else(|| truthy_attribute(&attributes, "i")),
+            underline: underline.unwrap_or_else(|| truthy_attribute(&attributes, "u")),
+            strike: strike.unwrap_or_else(|| truthy_attribute(&attributes, "s")),
+            code: code.unwrap_or_else(|| truthy_attribute(&attributes, "c")),
+            link: match link {
+                Some(url) if url.is_empty() => None,
+                Some(url) => Some(url),
+                None => InlineStyle::from_attributes(&attributes).link,
+            },
+        };
+        attributes
+            .retain(|key, _| !matches!(key.as_str(), "b" | "i" | "u" | "s" | "c" | "a" | "link"));
+        style.apply_to(&mut attributes);
+        self.insertion_attributes = Some(attributes);
         Ok(())
     }
 
@@ -654,22 +670,7 @@ fn merge_quill_attributes(
     let base_chars = flatten_quill_chars(base);
     let local_chars = flatten_quill_chars(local);
     let remote_chars = flatten_quill_chars(remote);
-    if base_chars.len() == local_chars.len()
-        && base_chars.len() == remote_chars.len()
-        && base_chars_match_visible_text(&base_chars, &remote_chars)
-        && quill_plain_text(base) == quill_plain_text(remote)
-        && base_chars
-            .iter()
-            .zip(remote_chars.iter())
-            .all(|(base, remote)| base.ch == remote.ch && base.embed == remote.embed)
-        && base_chars.iter().all(|character| character.embed.is_none())
-        && local_chars
-            .iter()
-            .all(|character| character.embed.is_none())
-        && remote_chars
-            .iter()
-            .all(|character| character.embed.is_none())
-    {
+    if can_merge_aligned_attributes(&base_chars, &local_chars, &remote_chars) {
         let mut output = Vec::with_capacity(base_chars.len());
         for (base, (local, remote)) in base_chars
             .iter()
@@ -730,12 +731,95 @@ fn merge_quill_attributes(
     Ok((rebuild_quill_ops(&output), false))
 }
 
+fn can_merge_aligned_attributes(
+    base: &[QuillChar],
+    local: &[QuillChar],
+    remote: &[QuillChar],
+) -> bool {
+    base.len() == local.len()
+        && base.len() == remote.len()
+        && base_chars_match_visible_text(base, remote)
+        && base
+            .iter()
+            .chain(local.iter())
+            .chain(remote.iter())
+            .all(|character| character.embed.is_none())
+}
+
 fn base_chars_match_visible_text(base: &[QuillChar], edited: &[QuillChar]) -> bool {
     base.len() == edited.len()
         && base
             .iter()
             .zip(edited)
             .all(|(base, edited)| base.ch == edited.ch && base.embed == edited.embed)
+}
+
+fn merge_differing_quill_text(
+    base: &[DeltaOp],
+    local: &[DeltaOp],
+    remote: &[DeltaOp],
+    merged_text: &[DeltaOp],
+    base_has_newline: bool,
+    remote_has_newline: bool,
+) -> Result<(Vec<DeltaOp>, bool), String> {
+    let base_chars = flatten_quill_chars(base);
+    let remote_chars = flatten_quill_chars(remote);
+    let mut merged_chars = flatten_quill_chars(merged_text);
+    if quill_plain_text(base) == quill_plain_text(remote)
+        && base_chars.iter().all(|ch| ch.embed.is_none())
+        && remote_chars.iter().all(|ch| ch.embed.is_none())
+        && merged_chars.iter().all(|ch| ch.embed.is_none())
+    {
+        merge_matching_inline_attributes(
+            &base_chars,
+            &flatten_quill_chars(local),
+            &remote_chars,
+            &mut merged_chars,
+        )?;
+    }
+    let formatting_changed = remote_chars.len() == base_chars.len()
+        && remote_chars.iter().zip(&base_chars).any(|(remote, base)| {
+            remote.attributes != base.attributes || remote.embed != base.embed
+        })
+        && (remote_chars.len() != merged_chars.len()
+            || remote_chars
+                .iter()
+                .zip(&merged_chars)
+                .any(|(remote, merged)| {
+                    remote.attributes != merged.attributes || remote.embed != merged.embed
+                }));
+    if remote_has_newline && !base_has_newline && merged_chars.last().is_none_or(|ch| ch.ch != '\n')
+    {
+        merged_chars.push(QuillChar::text('\n', Map::new()));
+    }
+    Ok((rebuild_quill_ops(&merged_chars), formatting_changed))
+}
+
+fn merge_matching_inline_attributes(
+    base: &[QuillChar],
+    local: &[QuillChar],
+    remote: &[QuillChar],
+    merged: &mut [QuillChar],
+) -> Result<(), String> {
+    let base_text = base.iter().filter(|ch| ch.ch != '\n');
+    let remote_text = remote.iter().filter(|ch| ch.ch != '\n');
+    let local_text = local.iter().filter(|ch| ch.ch != '\n');
+    let mut merged_text = merged.iter_mut().filter(|ch| ch.ch != '\n');
+    for ((base, remote), local) in base_text.zip(remote_text).zip(local_text) {
+        let Some(merged) = merged_text.next() else {
+            break;
+        };
+        if base.ch != remote.ch {
+            return Err(tr("cli-note-formatting-unsafe"));
+        }
+        let Some(attributes) =
+            merge_attributes(&base.attributes, &local.attributes, &remote.attributes)
+        else {
+            return Err(tr("cli-note-formatting-unsafe"));
+        };
+        merged.attributes = attributes;
+    }
+    Ok(())
 }
 
 fn merge_quill_newline_only(
@@ -762,57 +846,14 @@ fn merge_quill_newline_only(
     let local_chars = flatten_quill_chars(local);
     let remote_chars = flatten_quill_chars(remote);
     if quill_plain_text(local) != quill_plain_text(remote) {
-        let mut merged_chars = flatten_quill_chars(merged_text);
-        if quill_plain_text(base) == quill_plain_text(remote)
-            && base_chars.iter().all(|ch| ch.embed.is_none())
-            && remote_chars.iter().all(|ch| ch.embed.is_none())
-            && merged_chars.iter().all(|ch| ch.embed.is_none())
-        {
-            let base_text = base_chars.iter().filter(|ch| ch.ch != '\n');
-            let remote_text = remote_chars.iter().filter(|ch| ch.ch != '\n');
-            let local_text = local_chars.iter().filter(|ch| ch.ch != '\n');
-            let mut merged_text_chars = merged_chars.iter_mut().filter(|ch| ch.ch != '\n');
-            for ((base, remote), local) in base_text.zip(remote_text).zip(local_text) {
-                let Some(merged) = merged_text_chars.next() else {
-                    break;
-                };
-                if base.ch != remote.ch {
-                    return Ok((merged_text.to_vec(), true));
-                }
-                let Some(attributes) =
-                    merge_attributes(&base.attributes, &local.attributes, &remote.attributes)
-                else {
-                    return Ok((merged_text.to_vec(), true));
-                };
-                merged.attributes = attributes;
-            }
-        }
-        let formatting_changed = remote_chars.len() == base_chars.len()
-            && remote_chars.iter().zip(&base_chars).any(|(remote, base)| {
-                remote.attributes != base.attributes || remote.embed != base.embed
-            })
-            && (remote_chars.len() != merged_chars.len()
-                || remote_chars
-                    .iter()
-                    .zip(&merged_chars)
-                    .any(|(remote, merged)| {
-                        remote.attributes != merged.attributes || remote.embed != merged.embed
-                    }));
-        let merged_text = if remote_has_newline
-            && !base_has_newline
-            && !merged_text
-                .iter()
-                .filter_map(DeltaOp::as_text)
-                .next_back()
-                .is_some_and(|text| text.ends_with('\n'))
-        {
-            let mut chars = merged_chars;
-            chars.push(QuillChar::text('\n', Map::new()));
-            rebuild_quill_ops(&chars)
-        } else {
-            merged_text.to_vec()
-        };
-        return Ok((merged_text, formatting_changed));
+        return merge_differing_quill_text(
+            base,
+            local,
+            remote,
+            merged_text,
+            base_has_newline,
+            remote_has_newline,
+        );
     }
     if local_has_newline != base_has_newline
         && remote_has_newline != base_has_newline
@@ -2850,7 +2891,7 @@ pub(crate) fn validate_plain_note(payload: &Value) -> Result<PlainNote, String> 
         .ok_or_else(|| tr("cli-note-metadata-required"))?;
     let expected = note_content(payload).ok_or_else(|| tr("cli-note-metadata-required"))?;
     let operations = parse_delta(delta)?;
-    let mut delta_text = String::new();
+    let mut delta_text = String::default();
     for operation in operations {
         if !operation.attributes.is_empty() {
             return Err(tr("cli-note-formatting-unsafe"));
@@ -3949,7 +3990,7 @@ mod tests {
         assert_eq!(doc.to_delta_json().unwrap(), "[{\"insert\":\"edited\\n\"}]");
         let mut protected = document(json!([{"insert":{"image":"kept"}},{"insert":"\n"}]));
         let base = protected.base_delta_json();
-        protected.markdown = String::new();
+        protected.markdown.clear();
         assert_eq!(protected.quill_ops_json(), base);
     }
 
@@ -3964,7 +4005,7 @@ mod tests {
         let attributes = doc.collapsed_insertion_attributes().unwrap();
         assert_eq!(attributes["a"], "https://example.com");
         for key in ["b", "i", "u", "s", "c"] {
-            assert_eq!(attributes[key], true, "{key}");
+            assert!(attributes[key].as_bool().unwrap_or_default(), "{key}");
         }
         doc.apply_quill_edit(
             0,
@@ -3975,7 +4016,7 @@ mod tests {
             None,
             None,
             None,
-            Some(String::new()),
+            Some(String::default()),
             None,
         )
         .unwrap();

@@ -844,7 +844,7 @@ mod tests {
             &mut app,
             Some(EditorState::blank(EditorMode::QuickAdd, None)),
         );
-        app.editor = app.pending_operations[&id].editor.clone();
+        app.editor.clone_from(&app.pending_operations[&id].editor);
         let updated = sample_item(1, "after");
         app.apply_operation_result(
             id,
@@ -887,7 +887,7 @@ mod tests {
             &mut app,
             Some(EditorState::blank(EditorMode::Comment, Some(1))),
         );
-        app.editor = app.pending_operations[&id].editor.clone();
+        app.editor.clone_from(&app.pending_operations[&id].editor);
         let comment: ItemComment =
             serde_json::from_value(serde_json::json!({"id": 3, "text": "Looks good"})).unwrap();
         app.apply_operation_result(

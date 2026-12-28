@@ -199,7 +199,7 @@ async fn live_list_and_item_updates_reconcile_local_state_without_debug_ui() {
         reason: "local test".into(),
     });
     app.apply_live_event(LiveEvent::Connected { list_ids: vec![1] });
-    app.live_refresh_after = Some(Instant::now() - Duration::from_secs(1));
+    app.live_refresh_after = Some(Instant::now().checked_sub(Duration::from_secs(1)).unwrap());
     app.flush_live_refreshes();
     app.live_subscription = None;
     app.subscribe_to_selected_list();

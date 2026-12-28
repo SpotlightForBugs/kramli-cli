@@ -504,46 +504,17 @@ impl NoteEditorState {
         let (start, end) = self.selection();
         let lines = self.document.quill_lines();
         if start == end {
-            if button == ToolbarButton::Link {
-                if let Some(attributes) = self.document.collapsed_insertion_attributes() {
-                    if attributes.contains_key("a") || attributes.contains_key("link") {
-                        return true;
-                    }
+            if let Some(attributes) = self.document.collapsed_insertion_attributes() {
+                if inline_attribute_active(attributes, button) {
+                    return true;
                 }
-            } else if let Some(attributes) = self.document.collapsed_insertion_attributes() {
-                return match button {
-                    ToolbarButton::Bold => {
-                        attributes.get("b") == Some(&serde_json::Value::Bool(true))
-                    }
-                    ToolbarButton::Italic => {
-                        attributes.get("i") == Some(&serde_json::Value::Bool(true))
-                    }
-                    ToolbarButton::Underline => {
-                        attributes.get("u") == Some(&serde_json::Value::Bool(true))
-                    }
-                    ToolbarButton::Link => {
-                        attributes.contains_key("a") || attributes.contains_key("link")
-                    }
-                    _ => false,
-                };
             }
             if let Some(target) = block_for_button(button) {
                 return lines
                     .get(self.line_position().0)
                     .is_some_and(|line| line.block == target);
             }
-            return lines.iter().any(|line| {
-                line.runs.iter().any(|run| {
-                    (run.start..=run.end).contains(&start)
-                        && match button {
-                            ToolbarButton::Bold => run.bold,
-                            ToolbarButton::Italic => run.italic,
-                            ToolbarButton::Underline => run.underline,
-                            ToolbarButton::Link => run.link.is_some(),
-                            _ => false,
-                        }
-                })
-            });
+            return inline_format_at_position(&lines, start, button);
         }
         if let Some(target) = block_for_button(button) {
             return lines
@@ -551,17 +522,9 @@ impl NoteEditorState {
                 .any(|line| line.start < end && line.end >= start && line.block == target);
         }
         lines.iter().any(|line| {
-            line.runs.iter().any(|run| {
-                run.start < end
-                    && run.end > start
-                    && match button {
-                        ToolbarButton::Bold => run.bold,
-                        ToolbarButton::Italic => run.italic,
-                        ToolbarButton::Underline => run.underline,
-                        ToolbarButton::Link => run.link.is_some(),
-                        _ => false,
-                    }
-            })
+            line.runs
+                .iter()
+                .any(|run| run.start < end && run.end > start && inline_run_active(run, button))
         })
     }
 
@@ -1174,6 +1137,37 @@ impl NoteEditorState {
         let image = crate::bundled_icons::svg_image(button.icon(), color)?;
         self.toolbar_icons.image(&key, image, picker, area)
     }
+}
+
+fn inline_attribute_active(
+    attributes: &serde_json::Map<String, serde_json::Value>,
+    button: ToolbarButton,
+) -> bool {
+    match button {
+        ToolbarButton::Bold => attributes.get("b") == Some(&serde_json::Value::Bool(true)),
+        ToolbarButton::Italic => attributes.get("i") == Some(&serde_json::Value::Bool(true)),
+        ToolbarButton::Underline => attributes.get("u") == Some(&serde_json::Value::Bool(true)),
+        ToolbarButton::Link => attributes.contains_key("a") || attributes.contains_key("link"),
+        _ => false,
+    }
+}
+
+fn inline_run_active(run: &QuillRun, button: ToolbarButton) -> bool {
+    match button {
+        ToolbarButton::Bold => run.bold,
+        ToolbarButton::Italic => run.italic,
+        ToolbarButton::Underline => run.underline,
+        ToolbarButton::Link => run.link.is_some(),
+        _ => false,
+    }
+}
+
+fn inline_format_at_position(lines: &[QuillLine], position: usize, button: ToolbarButton) -> bool {
+    lines.iter().any(|line| {
+        line.runs
+            .iter()
+            .any(|run| (run.start..=run.end).contains(&position) && inline_run_active(run, button))
+    })
 }
 
 fn block_for_button(button: ToolbarButton) -> Option<QuillBlockStyle> {
