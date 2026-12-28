@@ -1518,6 +1518,7 @@ mod tests {
 
     #[kramli_test_macros::tokio_test]
     async fn clean_acknowledgement_queues_the_latest_revision_without_closing() {
+        // A queued save keeps its own operation identity until the clean close.
         let (mut app, requests) = crate::tui::tests::app_with_json_responses(vec![
             json!({"id": 1, "list_type": "note", "note_version": 2, "note_delta": "[{\"insert\":\"Base\\n\"}]"}),
             json!({"id": 1, "list_type": "note", "note_version": 3, "note_delta": "[{\"insert\":\"Base!\\n\"}]"}),
