@@ -20567,7 +20567,7 @@ mod existing_tests {
             "an unrelated live event must not invent a transport failure"
         );
 
-        app.live_refresh_after = Some(Instant::now() - Duration::from_millis(1));
+        app.live_refresh_after = Instant::now().checked_sub(Duration::from_millis(1));
         app.flush_live_refreshes();
         let Some(LoadMessage::Items { result, .. }) = app.rx.recv().await else {
             panic!("item refresh should be requested after reconciliation");
@@ -20575,7 +20575,7 @@ mod existing_tests {
         assert_eq!(result.unwrap()[0].text, "Refreshed");
 
         app.lists[0].list_type = Some("note".into());
-        app.live_refresh_after = Some(Instant::now() - Duration::from_millis(1));
+        app.live_refresh_after = Instant::now().checked_sub(Duration::from_millis(1));
         app.flush_live_refreshes();
         let Some(LoadMessage::NoteDetail { result, .. }) = app.rx.recv().await else {
             panic!("note refresh should be requested after reconciliation");
