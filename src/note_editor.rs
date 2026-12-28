@@ -905,6 +905,8 @@ impl NoteEditorState {
                 self.cursor = end.min(text.chars().count());
             } else if self.cursor > 0 {
                 self.anchor = Some(previous_grapheme_boundary(&text, self.cursor));
+            } else {
+                return;
             }
         }
         self.replace_selection("");
@@ -968,6 +970,7 @@ impl NoteEditorState {
                 if !self.link_buffer.trim().is_empty() {
                     let url = self.link_buffer.trim().to_string();
                     let (start, end) = self.selection();
+                    let old_snapshot = self.snapshot();
                     let replacement = self
                         .text()
                         .chars()
@@ -987,6 +990,8 @@ impl NoteEditorState {
                         None,
                     ) {
                         Ok(()) => {
+                            self.history.push_back(old_snapshot);
+                            self.redo.clear();
                             self.revision = self.revision.wrapping_add(1);
                             self.close_after_save = false;
                             self.status = None;
@@ -1834,6 +1839,229 @@ mod tests {
         assert!(underline.modifier.contains(Modifier::UNDERLINED));
     }
 
+    fn completed_mermaid_editor() -> NoteEditorState {
+        let mut editor = plain_editor("");
+        editor.document.replace_quill_ops_json(concat!(
+            "[{\"insert\":\"flowchart LR\"},{\"insert\":\"\\n\",\"attributes\":{\"block\":\"code\"}},",
+            "{\"insert\":\"A-->B\"},{\"insert\":\"\\n\",\"attributes\":{\"block\":\"code\"}}]"
+        )).unwrap();
+        editor
+    }
+
+    #[kramli_test_macros::test]
+    fn no_op_undo_and_redo_do_not_change_editor_state() {
+        let mut editor = plain_editor("stable");
+        let delta = editor.document.to_delta_json().unwrap();
+        editor.cursor = 2;
+        editor.anchor = Some(4);
+        let revision = editor.revision;
+        control(&mut editor, 'z');
+        control(&mut editor, 'y');
+        assert_eq!(editor.document.to_delta_json().unwrap(), delta);
+        assert_eq!((editor.cursor, editor.selection()), (2, (2, 4)));
+        assert_eq!(editor.revision, revision);
+        assert!(editor.redo.is_empty());
+    }
+
+    #[kramli_test_macros::test]
+    fn down_moves_across_mermaid_source_and_image_rows() {
+        let mut editor = plain_editor("start");
+        editor.document.replace_quill_ops_json(concat!(
+            "[{\"insert\":\"start\\nflowchart LR\"},{\"insert\":\"\\n\",\"attributes\":{\"block\":\"code\"}},",
+            "{\"insert\":\"A-->B\"},{\"insert\":\"\\n\",\"attributes\":{\"block\":\"code\"}},",
+            "{\"insert\":\"after\\n\"}]"
+        )).unwrap();
+        let lines = editor.document.quill_lines();
+        let after = lines[3].start;
+        assert_eq!(visual_row_for_source_row(&lines, 0), 0);
+        assert_eq!(visual_row_for_source_row(&lines, 3), 15);
+        assert_eq!(mermaid_ranges(&lines).len(), 1);
+        editor.cursor = 0;
+        editor.handle_key(event(KeyCode::Down));
+        assert_eq!(editor.cursor, lines[1].start);
+        editor.handle_key(event(KeyCode::Down));
+        assert_eq!(editor.cursor, lines[2].start);
+        editor.handle_key(event(KeyCode::Down));
+        assert_eq!(editor.cursor, after);
+        assert_eq!(editor.line_position().0, 3);
+        assert_eq!(editor.visual_cursor().0, 15);
+        let clicked = editor.mouse_position(
+            mouse(MouseEventKind::Down(MouseButton::Left), 2, 18),
+            Rect::new(0, 0, 80, 24),
+        );
+        assert_eq!(clicked, lines[3].start + 1);
+
+        let mut diagram_only = completed_mermaid_editor();
+        let lines = diagram_only.document.quill_lines();
+        assert_eq!(mermaid_ranges(&lines).len(), 1);
+        assert_eq!(source_row_for_visual_row(&lines, 1), 1);
+        assert_eq!(source_row_for_visual_row(&lines, 2), 1);
+        assert_eq!(source_row_for_visual_row(&lines, 12), 1);
+        diagram_only.cursor = 0;
+        diagram_only.move_vertical(true, false);
+        assert_eq!(diagram_only.line_position().0, 1);
+        let mut last_source = completed_mermaid_editor();
+        let last_row = last_source.document.quill_lines().len() - 1;
+        last_source.cursor = last_source.document.quill_lines()[last_row].start;
+        last_source.handle_key(event(KeyCode::Down));
+        assert_eq!(last_source.line_position().0, last_row);
+    }
+
+    #[kramli_test_macros::test]
+    fn collapsed_backspace_at_document_start_records_only_the_real_no_op() {
+        let mut editor = plain_editor("start");
+        let before = editor.document.to_delta_json().unwrap();
+        let revision = editor.revision;
+        editor.handle_key(event(KeyCode::Backspace));
+        assert_eq!(editor.document.to_delta_json().unwrap(), before);
+        assert_eq!(editor.revision, revision);
+        assert!(editor.status.is_none());
+        key(&mut editor, 'x');
+        control(&mut editor, 'z');
+        assert_eq!(editor.document.to_delta_json().unwrap(), before);
+    }
+
+    #[kramli_test_macros::test]
+    fn collapsed_backspace_at_start_does_not_delete_forward() {
+        let mut editor = plain_editor("abc");
+        editor.handle_key(event(KeyCode::Backspace));
+        assert_eq!(editor.text(), "abc\n");
+        assert_eq!(editor.cursor, 0);
+        editor.handle_key(event(KeyCode::Delete));
+        assert_eq!(editor.text(), "bc\n");
+    }
+
+    #[kramli_test_macros::test]
+    fn failed_server_conflict_selection_leaves_the_local_document_untouched() {
+        let mut editor = plain_editor("local");
+        let before = editor.document.to_delta_json().unwrap();
+        let conflicts = vec![ConflictHunk {
+            start_line: 0,
+            end_line: 1,
+            base: "base".into(),
+            local: "local".into(),
+            server: "server".into(),
+        }];
+        editor.mode = NoteEditorMode::Conflict;
+        editor.conflicts = conflicts.clone();
+        editor.conflict_choice = ConflictChoice::Server;
+        editor.server_payload = Some(serde_json::json!({
+            "list_type": "tasks",
+            "note_delta": "[{\"insert\":\"server\\n\"}]"
+        }));
+        editor.handle_key(event(KeyCode::Enter));
+        assert_eq!(editor.document.to_delta_json().unwrap(), before);
+        assert_eq!(editor.mode, NoteEditorMode::Conflict);
+        assert_eq!(editor.conflicts.len(), 1);
+
+        let mut editor = plain_editor("local");
+        editor.mode = NoteEditorMode::Conflict;
+        editor.conflicts = conflicts;
+        editor.conflict_choice = ConflictChoice::Server;
+        editor.server_payload = Some(serde_json::json!({
+            "list_type": "note",
+            "note_content": "server",
+            "note_delta": "not-json",
+            "note_version": 2
+        }));
+        editor.handle_key(event(KeyCode::Enter));
+        assert_eq!(editor.text(), "local\n");
+        assert_eq!(editor.mode, NoteEditorMode::Conflict);
+    }
+
+    #[kramli_test_macros::test]
+    fn committed_link_edit_is_undoable_and_redoable() {
+        let mut editor = plain_editor("website");
+        control(&mut editor, 'a');
+        let base = editor.document.to_delta_json().unwrap();
+        editor.apply_toolbar(ToolbarButton::Link);
+        editor.paste("https://example.com");
+        editor.handle_key(event(KeyCode::Enter));
+        assert!(editor
+            .document
+            .to_delta_json()
+            .unwrap()
+            .contains("example.com"));
+        assert_eq!(editor.text(), "website\n");
+        control(&mut editor, 'z');
+        assert_eq!(editor.document.to_delta_json().unwrap(), base);
+        assert_eq!(editor.selection(), (0, 8));
+        control(&mut editor, 'y');
+        assert!(editor
+            .document
+            .to_delta_json()
+            .unwrap()
+            .contains("example.com"));
+        assert_eq!(editor.text(), "website\n");
+    }
+
+    #[kramli_test_macros::test]
+    fn graphics_protocol_toolbar_draws_inactive_icons_after_worker_completion() {
+        let mut picker = Picker::halfblocks();
+        picker.set_protocol_type(ratatui_image::picker::ProtocolType::Kitty);
+        let mut editor = plain_editor("icon");
+        let area = Rect::new(0, 0, 4, 1);
+        assert!(editor
+            .toolbar_protocol(ToolbarButton::Bold, Some(&picker), area)
+            .is_none());
+        assert_eq!(editor.toolbar_icons.rendered_count(), 1);
+        assert!(editor
+            .toolbar_protocol(ToolbarButton::Bold, Some(&picker), area)
+            .is_some());
+
+        let mut renderer = MermaidRenderer::default();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| {
+                draw_note_editor_with_images(
+                    frame,
+                    &mut editor,
+                    "Notes",
+                    Some((&picker, &mut renderer)),
+                )
+            })
+            .unwrap();
+        assert_eq!(editor.toolbar_icons.rendered_count(), TOOLBAR_BUTTONS.len());
+        terminal
+            .draw(|frame| {
+                draw_note_editor_with_images(
+                    frame,
+                    &mut editor,
+                    "Notes",
+                    Some((&picker, &mut renderer)),
+                )
+            })
+            .unwrap();
+    }
+
+    #[kramli_test_macros::test]
+    fn graphics_protocol_toolbar_uses_active_color_and_rasterizes_icons() {
+        let mut picker = Picker::halfblocks();
+        picker.set_protocol_type(ratatui_image::picker::ProtocolType::Kitty);
+        let mut editor = plain_editor("icon");
+        editor
+            .document
+            .set_insertion_attributes(Some(serde_json::Map::from_iter([(
+                "b".into(),
+                serde_json::Value::Bool(true),
+            )])));
+        let area = Rect::new(0, 0, 4, 1);
+        editor.toolbar_icons = crate::icon_images::IconImageRenderer::default();
+        assert!(editor
+            .toolbar_protocol(ToolbarButton::Bold, Some(&picker), area)
+            .is_none());
+        assert_eq!(editor.toolbar_icons.rendered_count(), 1);
+        assert!(editor
+            .toolbar_protocol(ToolbarButton::Bold, Some(&picker), area)
+            .is_some());
+        editor.toolbar_icons = crate::icon_images::IconImageRenderer::default();
+        assert!(editor
+            .toolbar_protocol(ToolbarButton::Back, Some(&picker), area)
+            .is_none());
+        assert_eq!(editor.toolbar_icons.rendered_count(), 1);
+    }
+
     #[kramli_test_macros::test]
     #[cfg(unix)]
     fn mermaid_halfblocks_render_after_worker_completion() {
@@ -1848,10 +2076,61 @@ mod tests {
         crate::test_env::with_env_vars(&[("KRAMLI_MERMAID_CLI", script.to_str().unwrap())], || {
             let mut editor = plain_editor("");
             editor.document.replace_quill_ops_json("[{\"insert\":\"flowchart LR\"},{\"insert\":\"\\n\",\"attributes\":{\"block\":\"code\"}},{\"insert\":\"A-->B\"},{\"insert\":\"\\n\",\"attributes\":{\"block\":\"code\"}}]").unwrap();
-            let picker = Picker::halfblocks();
+            let mut picker = Picker::halfblocks();
+            picker.set_protocol_type(ratatui_image::picker::ProtocolType::Kitty);
             let mut renderer = MermaidRenderer::default();
             let backend = ratatui::backend::TestBackend::new(80, 24);
             let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            terminal
+                .draw(|frame| {
+                    draw_note_editor_with_images(
+                        frame,
+                        &mut editor,
+                        "Notes",
+                        Some((&picker, &mut renderer)),
+                    )
+                })
+                .unwrap();
+            renderer.wait_for_completion();
+            assert!(renderer.needs_redraw());
+            assert!(!renderer.failed("flowchart LR\nA-->B\n"));
+            terminal
+                .draw(|frame| {
+                    draw_note_editor_with_images(
+                        frame,
+                        &mut editor,
+                        "Notes",
+                        Some((&picker, &mut renderer)),
+                    )
+                })
+                .unwrap();
+            let content = text(&terminal);
+            assert!(content.contains("Mermaid preview"), "{content}");
+            assert_eq!(
+                picker.protocol_type(),
+                ratatui_image::picker::ProtocolType::Kitty
+            );
+            assert_eq!(editor.toolbar_icons.rendered_count(), TOOLBAR_BUTTONS.len());
+        });
+        let _ = std::fs::remove_file(script);
+    }
+
+    #[kramli_test_macros::test]
+    #[cfg(unix)]
+    fn mermaid_halfblocks_render_real_image_after_worker_completion() {
+        let script =
+            std::env::temp_dir().join(format!("kramli-editor-halfblocks-{}", std::process::id()));
+        std::fs::write(&script, "#!/bin/sh\ncat >/dev/null\nprintf '<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"80\" height=\"32\"><rect width=\"80\" height=\"32\" fill=\"#121c27\"/><path d=\"M8 16H72M64 8L72 16L64 24\" stroke=\"#7ec8ff\" stroke-width=\"4\" fill=\"none\"/><circle cx=\"8\" cy=\"16\" r=\"6\" fill=\"#7ec8ff\"/></svg>'\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        crate::test_env::with_env_vars(&[("KRAMLI_MERMAID_CLI", script.to_str().unwrap())], || {
+            let mut editor = completed_mermaid_editor();
+            let picker = Picker::halfblocks();
+            let mut renderer = MermaidRenderer::default();
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
             terminal
                 .draw(|frame| {
                     draw_note_editor_with_images(

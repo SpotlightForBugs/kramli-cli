@@ -885,6 +885,85 @@ mod tests {
     }
 
     #[kramli_test_macros::test]
+    fn renderer_returns_cached_image_and_reencodes_when_area_changes() {
+        let picker = Picker::halfblocks();
+        let area = Rect::new(0, 0, 4, 1);
+        let mut renderer = MermaidRenderer::default();
+        queue_result(&mut renderer, "diagram", area, Ok(completed_protocol()));
+        renderer.refresh();
+        assert!(renderer.image("diagram", &picker, area).is_some());
+        assert!(renderer.image("diagram", &picker, area).is_some());
+        assert!(renderer
+            .image("diagram", &picker, Rect::new(0, 0, 5, 2))
+            .is_none());
+        assert!(renderer.pending.contains_key("diagram"));
+        assert!(renderer.image("diagram", &picker, area).is_none());
+    }
+
+    #[kramli_test_macros::test]
+    fn renderer_drops_request_when_worker_channel_is_closed() {
+        let mut renderer = MermaidRenderer::default();
+        let (_sender, receiver) = mpsc::channel::<MermaidRequest>();
+        renderer.requests = _sender;
+        drop(receiver);
+        assert!(renderer
+            .image("diagram", &Picker::halfblocks(), Rect::new(0, 0, 4, 1))
+            .is_none());
+        assert!(renderer.failed("diagram"));
+    }
+
+    #[kramli_test_macros::test]
+    fn renderer_does_not_schedule_new_work_at_cache_capacity_with_pending_request() {
+        let picker = Picker::halfblocks();
+        let area = Rect::new(0, 0, 4, 1);
+        let mut renderer = MermaidRenderer::default();
+        for index in 0..MAX_CACHED_IMAGES {
+            let source = format!("cached-{index}");
+            renderer.recent.push_back(source.clone());
+            if index == 0 {
+                renderer.pending.insert(source, area);
+            }
+        }
+        renderer.pending.insert("cached-0".into(), area);
+        assert!(renderer.image("new", &picker, area).is_none());
+        assert!(!renderer.pending.contains_key("new"));
+    }
+
+    #[kramli_test_macros::test]
+    fn renderer_reuses_cached_image_when_area_is_unchanged() {
+        let picker = Picker::halfblocks();
+        let area = Rect::new(0, 0, 4, 1);
+        let mut renderer = MermaidRenderer::default();
+        queue_result(&mut renderer, "cached", area, Ok(completed_protocol()));
+        renderer.refresh();
+        assert!(renderer.image("cached", &picker, area).is_some());
+        assert!(renderer.pending.is_empty());
+    }
+
+    #[kramli_test_macros::test]
+    fn mermaid_cli_reports_local_configuration_and_browser_paths() {
+        let root =
+            std::env::temp_dir().join(format!("kramli-mermaid-discovery-{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("discovery fixture");
+        let chrome = root.join("chrome");
+        std::fs::write(&chrome, b"local browser placeholder").expect("browser fixture");
+
+        crate::test_env::with_env_vars(&[(CHROME_ENV, chrome.to_str().unwrap())], || {
+            assert_eq!(chrome_executable(), Some(chrome.clone()));
+            let args = puppeteer_arguments().expect("puppeteer config");
+            assert!(args[1].contains("puppeteer.json"));
+            assert!(mermaid_config_arguments().unwrap()[1].contains("config.json"));
+        });
+        crate::test_env::with_env_vars(&[("PATH", root.to_str().unwrap())], || {
+            assert_eq!(executable_in_path("chrome"), Some(chrome.clone()));
+        });
+        crate::test_env::with_env_vars(&[("PATH", "")], || {
+            assert!(executable_in_path("missing-browser").is_none());
+        });
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[kramli_test_macros::test]
     fn renderer_caches_failures_instead_of_respawning() {
         let mut renderer = MermaidRenderer::default();
         let source = "flowchart LR\nA-->B";
@@ -901,7 +980,6 @@ mod tests {
             .is_none());
     }
 
-    #[kramli_test_macros::test]
     #[kramli_test_macros::test]
     #[cfg(unix)]
     fn executable_returns_only_the_svg_payload() {

@@ -737,6 +737,9 @@ mod tests {
         assert_eq!(buffer.value(), "üa");
         buffer.clear();
         assert_eq!(buffer.rendered_value(), "▏");
+        buffer.backspace();
+        assert_eq!(buffer.value(), "");
+        assert_eq!(buffer.cursor, 0);
     }
 
     #[kramli_test_macros::test]
@@ -782,6 +785,13 @@ mod tests {
         assert_eq!(palette.selected, 0);
         palette.ensure_visible(0);
         assert!(palette.handle_key(key(KeyCode::Esc), &bindings) == PaletteKey::Close);
+        palette.input = TextBuffer::new("delete");
+        palette.selected = 4;
+        palette.scroll = 3;
+        palette.handle_key(key(KeyCode::Backspace), &bindings);
+        assert_eq!(palette.input.value(), "delet");
+        assert_eq!(palette.selected, 0);
+        assert_eq!(palette.scroll, 0);
         palette.input = TextBuffer::new("no matching action");
         assert!(matches!(
             palette.handle_key(key(KeyCode::Enter), &bindings),
@@ -991,6 +1001,75 @@ mod tests {
         )
         .is_some());
         assert_eq!(cycle_suggestion_value("x", &[], 1), None);
+    }
+
+    #[kramli_test_macros::test]
+    fn grouped_editor_suggestions_and_control_boundaries_report_handled_keys() {
+        let mut editor = EditorState::blank(EditorMode::Create, None);
+        editor.active_field = EditorField::Text;
+        assert_eq!(
+            handle_suggestion_shortcut(
+                &mut editor,
+                KeyEvent::new(KeyCode::Down, KeyModifiers::ALT),
+                &[]
+            ),
+            Some(false)
+        );
+        assert!(!handle_grouped_editor_key(
+            &mut editor,
+            KeyEvent::new(KeyCode::Down, KeyModifiers::ALT),
+            &[]
+        ));
+        assert!(!handle_grouped_editor_key(
+            &mut editor,
+            KeyEvent::new(KeyCode::F(1), KeyModifiers::CONTROL),
+            &[]
+        ));
+
+        editor.notes = "first line".into();
+        editor.cursor = editor.notes.len();
+        editor.active_field = EditorField::Notes;
+        editor.expanded_sections.insert(EditorSection::Content);
+        assert!(handle_grouped_editor_key(
+            &mut editor,
+            key(KeyCode::Enter),
+            &[]
+        ));
+        assert_eq!(editor.notes, "first line\n");
+        assert_eq!(editor.cursor, editor.notes.len());
+
+        editor.active_field = EditorField::Progress;
+        editor.progress = "Open".into();
+        assert!(handle_grouped_editor_key(
+            &mut editor,
+            key(KeyCode::Right),
+            &[]
+        ));
+        assert_eq!(editor.progress, "Open");
+
+        editor.active_field = EditorField::RepeatType;
+        editor.repeat_type = "not-a-repeat-type".into();
+        assert!(!apply_suggestion(&mut editor, -1, &[], &[]));
+        assert_eq!(editor.repeat_type, "not-a-repeat-type");
+    }
+
+    #[kramli_test_macros::test]
+    fn scrolling_keeps_selected_rows_visible_when_they_fit() {
+        let rows = vec![
+            WrappedRow {
+                item_index: 1,
+                first_row: 0,
+                height: 4,
+            },
+            WrappedRow {
+                item_index: 2,
+                first_row: 4,
+                height: 4,
+            },
+        ];
+        assert_eq!(scroll_item_into_view(&rows, 1, 0, 4), 0);
+        assert_eq!(scroll_item_into_view(&rows, 2, 0, 8), 0);
+        assert_eq!(scroll_item_into_view(&rows, 2, 0, 5), 1);
     }
 
     #[kramli_test_macros::test]

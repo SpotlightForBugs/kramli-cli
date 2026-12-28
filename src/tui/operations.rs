@@ -312,8 +312,9 @@ impl App {
         if self.selected_list_id() == list_id {
             upsert_item(&mut self.items, updated.clone());
             self.set_selected_item_by_id(updated_id);
-            self.items_cache
-                .insert(list_id.unwrap_or(0), self.items.clone());
+            if let Some(list_id) = list_id {
+                self.items_cache.insert(list_id, self.items.clone());
+            }
         } else if let Some(list_id) = list_id {
             self.items_cache
                 .entry(list_id)
@@ -1216,6 +1217,95 @@ mod tests {
         let requests = requests.await.expect("note save request should complete");
         assert_eq!(requests.len(), 1);
         assert!(requests[0].starts_with("PUT /api/lists/1"));
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn note_save_reconciliation_handles_stale_versions_and_pending_revisions() {
+        let mut app = test_app();
+        let document = note_document();
+        let mut editor = NoteEditorState::new(1, document.clone());
+        let instance_id = editor.instance_id;
+        editor.pending_operation_id = Some(7);
+        editor.saving = true;
+        editor.revision = 4;
+        app.note_editor = Some(editor);
+        app.note_detail_cache.insert(
+            1,
+            serde_json::json!({
+                "id": 1, "list_type": "note", "note_version": 5,
+                "note_delta": "[{\"insert\":\"Newer\\n\"}]"
+            }),
+        );
+        let id = pending(&mut app, None);
+        app.apply_operation_result(
+            id,
+            OperationResult::NoteSaved {
+                list_id: 1,
+                editor_instance_id: instance_id,
+                operation_id: 7,
+                submitted_revision: 2,
+                document: document.clone(),
+                result: Ok(serde_json::json!({
+                    "id": 1, "list_type": "note", "note_version": 4,
+                    "note_delta": "[{\"insert\":\"Older\\n\"}]"
+                })),
+            },
+        );
+        assert!(app.note_editor.is_some());
+        assert_eq!(app.note_detail_cache[&1]["note_version"], 5);
+        assert!(!app.note_editor.as_ref().unwrap().saving);
+        assert!(app
+            .note_editor
+            .as_ref()
+            .unwrap()
+            .pending_operation_id
+            .is_none());
+
+        let mut app = test_app();
+        let mut editor = NoteEditorState::new(1, document.clone());
+        let instance_id = editor.instance_id;
+        editor.pending_operation_id = Some(9);
+        editor.saving = true;
+        editor.save_again = true;
+        app.note_editor = Some(editor);
+        let id = pending(&mut app, None);
+        app.apply_operation_result(
+            id,
+            OperationResult::NoteSaved {
+                list_id: 1,
+                editor_instance_id: instance_id,
+                operation_id: 9,
+                submitted_revision: 0,
+                document: document.clone(),
+                result: Err(("save failed".into(), None)),
+            },
+        );
+        assert!(app.note_editor.as_ref().unwrap().status.is_some());
+        assert!(!app.note_editor.as_ref().unwrap().save_again);
+        assert!(app.status_is_error);
+
+        let mut app = test_app();
+        let editor = EditorState::blank(EditorMode::Note, Some(1));
+        app.save_note_editor(&editor);
+        assert_eq!(
+            app.editor_status.as_deref(),
+            Some(tr("tui-note-loading").as_str())
+        );
+        app.note_detail_cache.insert(
+            1,
+            serde_json::json!({"id": 1, "list_type": "note", "note_delta": "invalid"}),
+        );
+        app.save_note_editor(&editor);
+        assert!(app.editor_status.is_some());
+        app.note_detail_cache.insert(
+            1,
+            serde_json::json!({
+                "id": 1, "list_type": "note", "note_version": 1,
+                "note_delta": "[{\"insert\":{\"future\":\"opaque\"}}]"
+            }),
+        );
+        app.save_note_editor(&editor);
+        assert!(app.editor_status.is_some());
     }
 
     #[kramli_test_macros::tokio_test]

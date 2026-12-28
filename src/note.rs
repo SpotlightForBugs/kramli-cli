@@ -357,9 +357,12 @@ impl NoteDocument {
             || underline.is_some()
             || strike.is_some()
             || code.is_some()
-            || link.is_some()
-            || block.is_some();
-        if start == end && replacement.is_empty() && formatting_requested && block.is_none() {
+            || link.is_some();
+        if start == end
+            && replacement.is_empty()
+            && block.is_none()
+            && (formatting_requested || self.insertion_attributes.is_some())
+        {
             return self.select_insertion_attributes(
                 &source, start, bold, italic, underline, strike, code, link,
             );
@@ -423,11 +426,17 @@ impl NoteDocument {
         {
             return Err(tr("note-embed-edit-blocked"));
         }
-        let mut attributes = chars
-            .get(start)
-            .or_else(|| start.checked_sub(1).and_then(|index| chars.get(index)))
-            .filter(|character| character.ch != '\n' && character.embed.is_none())
-            .map(|character| character.attributes.clone())
+        let left = start.checked_sub(1).and_then(|index| chars.get(index));
+        let right = chars.get(start);
+        let source_attributes = [right, left]
+            .into_iter()
+            .flatten()
+            .find(|character| character.ch != '\n' && character.embed.is_none())
+            .map(|character| character.attributes.clone());
+        let mut attributes = self
+            .insertion_attributes
+            .clone()
+            .or(source_attributes)
             .unwrap_or_default();
         let style = InlineStyle {
             bold: bold.unwrap_or_else(|| truthy_attribute(&attributes, "b")),
@@ -769,13 +778,15 @@ fn merge_differing_quill_text(
         && base_chars.iter().all(|ch| ch.embed.is_none())
         && remote_chars.iter().all(|ch| ch.embed.is_none())
         && merged_chars.iter().all(|ch| ch.embed.is_none())
-    {
-        merge_matching_inline_attributes(
+        && merge_matching_inline_attributes(
             &base_chars,
             &flatten_quill_chars(local),
             &remote_chars,
             &mut merged_chars,
-        )?;
+        )
+        .is_err()
+    {
+        return Ok((merged_text.to_vec(), true));
     }
     let formatting_changed = remote_chars.len() == base_chars.len()
         && remote_chars.iter().zip(&base_chars).any(|(remote, base)| {
@@ -829,14 +840,17 @@ fn merge_quill_newline_only(
     merged_text: &[DeltaOp],
 ) -> Result<(Vec<DeltaOp>, bool), String> {
     let local_has_newline = local
-        .iter()
-        .any(|op| op.as_text().is_some_and(|text| text.ends_with('\n')));
+        .last()
+        .and_then(DeltaOp::as_text)
+        .is_some_and(|text| text.ends_with('\n'));
     let base_has_newline = base
-        .iter()
-        .any(|op| op.as_text().is_some_and(|text| text.ends_with('\n')));
+        .last()
+        .and_then(DeltaOp::as_text)
+        .is_some_and(|text| text.ends_with('\n'));
     let remote_has_newline = remote
-        .iter()
-        .any(|op| op.as_text().is_some_and(|text| text.ends_with('\n')));
+        .last()
+        .and_then(DeltaOp::as_text)
+        .is_some_and(|text| text.ends_with('\n'));
     let has_newline = if local_has_newline != base_has_newline {
         local_has_newline
     } else {
@@ -1139,9 +1153,8 @@ fn merge_quill_visible_lines(local_ops: &[DeltaOp], merged: &str) -> Result<Vec<
         .map(str::to_string)
         .collect::<Vec<_>>();
     let local_has_terminal_newline = local_ops
-        .iter()
-        .filter_map(DeltaOp::as_text)
-        .next_back()
+        .last()
+        .and_then(DeltaOp::as_text)
         .is_some_and(|text| text.ends_with('\n'));
     let mut ops = Vec::new();
     let mut seen_opaque = vec![0usize; local_lines.iter().filter(|line| line.opaque).count()];
@@ -1195,10 +1208,10 @@ fn merge_quill_visible_lines(local_ops: &[DeltaOp], merged: &str) -> Result<Vec<
     if seen_opaque.iter().any(|count| *count != 1) {
         return Err(tr("note-embed-edit-blocked"));
     }
-    if (local_has_terminal_newline || merged.ends_with('\n'))
-        && !ops
-            .last()
-            .is_some_and(|op| op.as_text().is_some_and(|text| text.ends_with('\n')))
+    if !ops
+        .last()
+        .is_some_and(|op| op.as_text().is_some_and(|text| text.ends_with('\n')))
+        && (local_has_terminal_newline || merged.ends_with('\n'))
     {
         push_op(&mut ops, DeltaOp::text("\n", Map::new()));
     }
@@ -2193,16 +2206,13 @@ fn merge_markdown_lines(
                     .filter(|text| placeholder_index(text) == Some(index))
                     .count();
                 if replacement_matches == 1 {
-                    if let Some(count) = seen_embeds.get_mut(index) {
-                        *count += 1;
-                    }
                     continue;
-                }
-                if let Some(count) = seen_embeds.get_mut(index) {
-                    *count += 1;
                 }
                 if protect {
                     return Err(tr("note-embed-edit-blocked"));
+                }
+                if let Some(count) = seen_embeds.get_mut(index) {
+                    *count += 1;
                 }
             }
         }
@@ -4977,5 +4987,336 @@ mod tests {
             Vec::<String>::new()
         );
         assert!(validate_plain_note(&json!({"list_type":"note","note_delta":"[]"})).is_err());
+    }
+
+    #[kramli_test_macros::test]
+    fn collapsed_cursor_after_newline_inherits_the_right_hand_run_before_typing() {
+        let mut doc = document(json!([
+            {"insert":"\n"},
+            {"insert":"left","attributes":{"b":true,"i":true,"u":true,"s":true,"c":true,"link":"https://example.com"}},
+            {"insert":"\n"}
+        ]));
+        doc.apply_quill_edit(1, 1, "", Some(true), None, None, None, None, None, None)
+            .unwrap();
+        let attributes = doc.collapsed_insertion_attributes().unwrap();
+        for key in ["b", "i", "u", "s", "c"] {
+            assert_eq!(attributes[key], true, "{key}");
+        }
+        assert_eq!(attributes["a"], "https://example.com");
+        assert!(!attributes.contains_key("link"));
+
+        doc.apply_quill_edit(1, 1, "X", None, None, None, None, None, None, None)
+            .unwrap();
+        let run = &doc.quill_lines()[1].runs[0];
+        assert_eq!(run.text, "Xleft");
+        assert!(run.bold && run.italic && run.underline && run.strike && run.code);
+        assert_eq!(run.link.as_deref(), Some("https://example.com"));
+    }
+
+    #[kramli_test_macros::test]
+    fn collapsed_typing_inside_a_styled_run_inherits_its_attributes() {
+        let mut doc = document(json!([
+            {"insert":"bold","attributes":{"b":true,"a":"https://example.com"}},
+            {"insert":"\n"}
+        ]));
+        doc.apply_quill_edit(2, 2, "X", None, None, None, None, None, None, None)
+            .unwrap();
+        let ops = parse_delta(&doc.to_delta_json().unwrap()).unwrap();
+        assert_eq!(ops.len(), 2);
+        assert_eq!(ops[0].insert, "boXld");
+        assert_eq!(ops[0].attributes["b"], true);
+        assert_eq!(ops[0].attributes["a"], "https://example.com");
+        assert_eq!(ops[1].insert, "\n");
+        assert!(ops[1].attributes.is_empty());
+    }
+
+    #[kramli_test_macros::test]
+    fn delta_parsing_retains_embeds_and_unknown_attributes_but_rejects_bad_shapes() {
+        let delta = r#"[{"insert":{"_type":"future","payload":[1,true,null]},"attributes":{"future":{"nested":true}}},{"insert":"tail"}]"#;
+        let doc = NoteDocument::from_delta(delta, 3).unwrap();
+        let expected: Value = serde_json::from_str(delta).unwrap();
+        let actual: Value = serde_json::from_str(&doc.to_delta_json().unwrap()).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(doc.base_version, 3);
+
+        for invalid in [
+            "not-json",
+            "{}",
+            "[null]",
+            "[{}]",
+            r#"[{"insert":"text","attributes":[]}]"#,
+        ] {
+            assert!(NoteDocument::from_delta(invalid, 1).is_err(), "{invalid}");
+        }
+    }
+
+    #[kramli_test_macros::test]
+    fn matching_attribute_merge_handles_short_targets_and_rejects_inconsistent_inputs() {
+        let base_attributes = Map::from_iter([("b".to_string(), json!(true))]);
+        let local_attributes = Map::from_iter([
+            ("b".to_string(), json!(true)),
+            ("i".to_string(), json!(true)),
+        ]);
+        let remote_attributes = Map::from_iter([
+            ("b".to_string(), json!(true)),
+            ("u".to_string(), json!(true)),
+        ]);
+        let base = vec![
+            QuillChar::text('a', base_attributes.clone()),
+            QuillChar::text('b', Map::new()),
+        ];
+        let local = vec![
+            QuillChar::text('a', local_attributes),
+            QuillChar::text('b', Map::new()),
+        ];
+        let remote = vec![
+            QuillChar::text('a', remote_attributes),
+            QuillChar::text('b', Map::new()),
+        ];
+        let mut merged = vec![QuillChar::text('a', Map::new())];
+        merge_matching_inline_attributes(&base, &local, &remote, &mut merged).unwrap();
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].attributes["b"], true);
+        assert_eq!(merged[0].attributes["i"], true);
+        assert_eq!(merged[0].attributes["u"], true);
+
+        let mut mismatched_target = vec![QuillChar::text('a', Map::new())];
+        let mismatched_remote = vec![QuillChar::text('x', base_attributes.clone())];
+        assert!(merge_matching_inline_attributes(
+            &base[..1],
+            &local[..1],
+            &mismatched_remote,
+            &mut mismatched_target,
+        )
+        .is_err());
+        assert!(mismatched_target[0].attributes.is_empty());
+
+        let conflicting_base = vec![QuillChar::text(
+            'a',
+            Map::from_iter([("future".to_string(), json!(1))]),
+        )];
+        let conflicting_local = vec![QuillChar::text(
+            'a',
+            Map::from_iter([("future".to_string(), json!(2))]),
+        )];
+        let conflicting_remote = vec![QuillChar::text(
+            'a',
+            Map::from_iter([("future".to_string(), json!(3))]),
+        )];
+        assert!(merge_matching_inline_attributes(
+            &conflicting_base,
+            &conflicting_local,
+            &conflicting_remote,
+            &mut mismatched_target,
+        )
+        .is_err());
+    }
+
+    #[kramli_test_macros::test]
+    fn remote_embed_replacement_combines_with_a_local_text_only_change() {
+        let embed_ops = |name: &str| {
+            vec![
+                DeltaOp::text("a", Map::new()),
+                DeltaOp::new(json!({"image":name,"future":{"keep":true}}), Map::new()),
+                DeltaOp::text("c\n", Map::new()),
+            ]
+        };
+        let base = embed_ops("base");
+        let mut local = base.clone();
+        local[0]
+            .attributes
+            .insert("b".to_string(), Value::Bool(true));
+        let remote = embed_ops("remote");
+        let merged_text = vec![DeltaOp::text("ac\n", Map::new())];
+        let (ops, conflict) =
+            merge_quill_attributes(&base, Some(&local), &remote, &merged_text).unwrap();
+        assert!(!conflict);
+        assert_eq!(ops[0].attributes["b"], true);
+        assert_eq!(
+            ops[1].insert,
+            json!({"image":"remote","future":{"keep":true}})
+        );
+        assert_eq!(ops[2].insert, "c\n");
+    }
+
+    #[kramli_test_macros::test]
+    fn newline_only_merges_retain_styles_and_report_unknown_attribute_conflicts() {
+        let quote = || Map::from_iter([("block".to_string(), json!("quote"))]);
+        let future = |value| Map::from_iter([("future".to_string(), json!(value))]);
+        let base = vec![
+            DeltaOp::text("one", Map::new()),
+            DeltaOp::text("\n", quote()),
+            DeltaOp::text("two", future(1)),
+            DeltaOp::text("\n", quote()),
+        ];
+        let local = base[..3].to_vec();
+        let remote = vec![
+            DeltaOp::text("one", Map::new()),
+            DeltaOp::text("\n", quote()),
+            DeltaOp::text("two", future(2)),
+            DeltaOp::text("\n", quote()),
+        ];
+        let fallback = vec![DeltaOp::text("fallback\n", Map::new())];
+        let (ops, conflict) = merge_quill_newline_only(&base, &local, &remote, &fallback).unwrap();
+        assert!(!conflict);
+        assert_eq!(quill_plain_text(&ops), "one\ntwo");
+        let chars = flatten_quill_chars(&ops);
+        assert_eq!(chars[3].ch, '\n');
+        assert_eq!(chars[3].attributes["block"], "quote");
+        assert_eq!(chars[4].attributes["future"], 2);
+        assert!(!ops.last().unwrap().as_text().unwrap().ends_with('\n'));
+
+        let conflicting_local = vec![
+            DeltaOp::text("one", Map::new()),
+            DeltaOp::text("\n", quote()),
+            DeltaOp::text("two", future(2)),
+        ];
+        let conflicting_remote = vec![
+            DeltaOp::text("one", Map::new()),
+            DeltaOp::text("\n", quote()),
+            DeltaOp::text("two", future(3)),
+            DeltaOp::text("\n", quote()),
+        ];
+        let (ops, conflict) =
+            merge_quill_newline_only(&base, &conflicting_local, &conflicting_remote, &fallback)
+                .unwrap();
+        assert!(conflict);
+        assert_eq!(ops, fallback);
+
+        let base = vec![DeltaOp::text("one", Map::new())];
+        let local = vec![DeltaOp::text(
+            "one",
+            Map::from_iter([("b".to_string(), json!(true))]),
+        )];
+        let remote = vec![DeltaOp::text("one\n", Map::new())];
+        let (ops, conflict) = merge_quill_newline_only(&base, &local, &remote, &fallback).unwrap();
+        assert!(!conflict);
+        assert_eq!(ops[0].attributes["b"], true);
+        assert_eq!(quill_plain_text(&ops), "one");
+        assert!(ops.last().unwrap().as_text().unwrap().ends_with('\n'));
+    }
+
+    #[kramli_test_macros::test]
+    fn conflicting_format_during_text_rebase_becomes_a_conflict_not_an_error() {
+        let mut doc = document(json!([{"insert":"one"}]));
+        doc.apply_quill_edit(0, 3, "ONE", Some(true), None, None, None, None, None, None)
+            .unwrap();
+        let outcome = doc
+            .rebase_remote(&payload(json!([
+                {"insert":"one","attributes":{"b":false}},
+                {"insert":"\n"}
+            ])))
+            .unwrap();
+        assert_eq!(outcome.conflicts.len(), 1);
+        assert_eq!(outcome.conflicts[0].local, "ONE");
+        let ops = parse_delta(&doc.to_delta_json().unwrap()).unwrap();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].insert, "ONE");
+        assert_eq!(ops[0].attributes["b"], true);
+        assert_eq!(doc.base_version, 7);
+    }
+
+    #[kramli_test_macros::test]
+    fn blank_visible_line_replacement_preserves_its_newline_style() {
+        let newline_attributes = Map::from_iter([("block".to_string(), json!("quote"))]);
+        let line = QuillVisibleLine {
+            text: String::new(),
+            ops: vec![DeltaOp::text("\n", newline_attributes.clone())],
+            opaque: false,
+            opaque_index: None,
+        };
+        let ops = literal_line_ops(&line, "inserted").unwrap();
+        assert_eq!(
+            ops,
+            vec![
+                DeltaOp::text("inserted", Map::new()),
+                DeltaOp::text("\n", newline_attributes),
+            ]
+        );
+    }
+
+    #[kramli_test_macros::test]
+    fn unchanged_visible_merge_does_not_add_a_newline_after_a_trailing_embed() {
+        let local = vec![
+            DeltaOp::text("before\n", Map::new()),
+            DeltaOp::new(
+                json!({"image":"kept.png","future":{"nested":true}}),
+                Map::from_iter([("future".to_string(), json!(1))]),
+            ),
+        ];
+        let ops = merge_quill_visible_lines(&local, "before\n\u{fffc}").unwrap();
+        assert_eq!(ops, local);
+    }
+
+    #[kramli_test_macros::test]
+    fn large_diff_fallback_counts_an_unchanged_opaque_placeholder_once() {
+        let embed = OpaqueEmbed {
+            ops: vec![
+                DeltaOp::new(json!({"image":"kept.png","future":1}), Map::new()),
+                DeltaOp::text("\n", Map::new()),
+            ],
+        };
+        let plain = DocumentLine {
+            markdown: "unchanged".to_string(),
+            ops: Vec::new(),
+            segments: Vec::new(),
+            kind: LineKind::Plain,
+        };
+        let mut lines = vec![plain; MAX_DIFF_LINES + 1];
+        lines[0] = DocumentLine {
+            markdown: format!("{EMBED_PREFIX}0{EMBED_SUFFIX}"),
+            ops: embed.ops.clone(),
+            segments: Vec::new(),
+            kind: LineKind::Opaque(0),
+        };
+        let edited = lines
+            .iter()
+            .map(|line| line.markdown.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let ops = merge_markdown_lines(&lines, &edited, std::slice::from_ref(&embed), true)
+            .expect("an unchanged embed must survive the large-diff fallback");
+        assert_eq!(ops.iter().filter(|op| !op.insert.is_string()).count(), 1);
+        assert_eq!(ops[0].insert, json!({"image":"kept.png","future":1}));
+    }
+
+    #[kramli_test_macros::test]
+    fn empty_emphasis_delimiters_remain_literal_text() {
+        for source in ["****", "____", "~~~~", "left****right"] {
+            let ops = parse_inline(source, &Map::new()).unwrap();
+            let text = ops.iter().filter_map(DeltaOp::as_text).collect::<String>();
+            assert_eq!(text, source);
+            assert!(
+                ops.iter().all(|op| op.attributes.is_empty()),
+                "{source}: {ops:?}"
+            );
+        }
+    }
+
+    #[kramli_test_macros::test]
+    fn duplicate_insertions_are_consumed_once_without_skipping_later_remote_edits() {
+        let base = vec!["a".into(), "b".into(), "c".into(), "d".into()];
+        let local = vec![
+            "a".into(),
+            "shared".into(),
+            "b".into(),
+            "c".into(),
+            "d".into(),
+        ];
+        let remote = vec![
+            "a".into(),
+            "shared".into(),
+            "b".into(),
+            "c".into(),
+            "D".into(),
+        ];
+        let local_changes = changed_diff_ops(line_diff(&base, &local));
+        let remote_changes = changed_diff_ops(line_diff(&base, &remote));
+        assert_eq!(local_changes.len(), 1);
+        assert_eq!(remote_changes.len(), 2);
+        assert_eq!(
+            merge_changed_lines(&base, &local, &remote, &local_changes, &remote_changes, &[],),
+            "a\nshared\nb\nc\nD"
+        );
     }
 }

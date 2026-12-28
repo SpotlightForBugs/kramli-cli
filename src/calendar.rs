@@ -1635,6 +1635,120 @@ mod tests {
     }
 
     #[kramli_test_macros::tokio_test]
+    async fn range_dry_run_accepts_iso_dates_but_execution_resolves_them_without_preview() {
+        let command = CalendarCmd::Range {
+            from: Some("2026-12-26".to_string()),
+            to: Some("2026-12-27".to_string()),
+            start: None,
+            end: None,
+            list_ids: None,
+            include_done: None,
+            include_feeds: None,
+        };
+        let preview = calendar_dry_run(&command).unwrap().unwrap();
+        assert_eq!(preview.len(), 1);
+        assert!(preview[0].path.contains("from=2026-12-26"));
+        assert!(preview[0].path.contains("to=2026-12-27"));
+
+        let (api, requests) = api_with_responses(vec![
+            json!({"start": "2026-12-26", "end": "2026-12-27", "events": []}),
+        ])
+        .await;
+        execute_calendar(&api, command)
+            .await
+            .expect("ISO range should resolve without preview requests");
+        let requests = requests.await.expect("server should finish");
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("GET /api/calendar/range?"));
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn feed_create_trims_optional_fields_and_rejects_blank_url_before_api_calls() {
+        let (api, requests) = api_with_responses(vec![json!({"id": 8})]).await;
+        execute_calendar(
+            &api,
+            CalendarCmd::Feeds {
+                action: CalendarFeedCmd::Create {
+                    url: " https://example.com/feed.ics ".to_string(),
+                    name: Some(" Family ".to_string()),
+                    color: Some(" ".to_string()),
+                },
+            },
+        )
+        .await
+        .expect("feed creation should trim values");
+        let requests = requests.await.expect("server should finish");
+        assert_eq!(
+            request_body(&requests[0]),
+            json!({"url": "https://example.com/feed.ics", "name": "Family"})
+        );
+
+        let offline = ApiClient::for_tests("http://127.0.0.1:9");
+        let Err(error) = execute_calendar(
+            &offline,
+            CalendarCmd::Feeds {
+                action: CalendarFeedCmd::Create {
+                    url: " ".to_string(),
+                    name: None,
+                    color: None,
+                },
+            },
+        )
+        .await
+        else {
+            panic!("blank URL should not contact the API");
+        };
+        assert_eq!(
+            error,
+            tr_args("mcp-required-argument", &[("name", "url".to_string())])
+        );
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn natural_language_due_date_uses_preview_time_and_end_fields() {
+        let (api, requests) = api_with_responses(vec![
+            json!({"results": [{
+                "text": "morgen 14:30",
+                "date": "2026-12-27",
+                "time": "14:30",
+                "end_date": "2026-12-27",
+                "end_time": "15:00"
+            }]}),
+            json!({"ok": true, "id": 72}),
+        ])
+        .await;
+
+        execute_calendar(
+            &api,
+            CalendarCmd::Schedule {
+                item_id: 72,
+                due: Some("morgen 14:30".to_string()),
+                due_date: None,
+                planned: None,
+                planned_date: None,
+                due_time: None,
+                planned_time: None,
+                revision: None,
+            },
+        )
+        .await
+        .expect("due-date preview should supply its complete schedule");
+
+        let requests = requests.await.expect("server should finish");
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].starts_with("PATCH /api/items/72/schedule HTTP/1.1"));
+        assert_eq!(
+            request_body(&requests[1]),
+            json!({
+                "due_date": "2026-12-27",
+                "due_time": "14:30",
+                "end_date": "2026-12-27",
+                "end_time": "15:00"
+            })
+        );
+    }
+
+    #[kramli_test_macros::tokio_test]
     async fn every_mcp_calendar_handler_uses_the_shared_request_contract() {
         let (api, requests) = api_with_responses(vec![
             range_preview()[0].clone(),
@@ -1846,6 +1960,13 @@ mod tests {
             assert!(calendar_dry_run(&command).is_err(), "{command:?}");
         }
         assert_eq!(confirm_calendar_delete(&CalendarCmd::Sources, true), Ok(()));
+        let delete_without_confirmation = CalendarCmd::Feeds {
+            action: CalendarFeedCmd::Delete { id: 9, yes: false },
+        };
+        assert_eq!(
+            confirm_calendar_delete(&delete_without_confirmation, true).unwrap_err(),
+            tr("cli-calendar-delete-feed-confirmation-required")
+        );
         let args = Map::from_iter([
             ("from".into(), json!([])),
             ("to".into(), json!(false)),
@@ -1916,6 +2037,104 @@ mod tests {
                 .expect_err("invalid arguments must be rejected");
             assert!(!error.is_empty(), "{name} should explain the error");
         }
+    }
+
+    #[kramli_test_macros::test]
+    fn dry_run_rejects_blank_required_values_and_invalid_schedule_dates() {
+        let create = CalendarCmd::Feeds {
+            action: CalendarFeedCmd::Create {
+                url: "  \t ".to_string(),
+                name: None,
+                color: None,
+            },
+        };
+        assert_eq!(
+            calendar_dry_run(&create).unwrap_err(),
+            tr_args("mcp-required-argument", &[("name", "url".to_string())])
+        );
+
+        for date in ["2026-02-29", "2026-04-31", "0000-01-01"] {
+            let command = CalendarCmd::Schedule {
+                item_id: 72,
+                due: None,
+                due_date: Some(date.to_string()),
+                planned: None,
+                planned_date: None,
+                due_time: None,
+                planned_time: None,
+                revision: None,
+            };
+            assert_eq!(
+                calendar_dry_run(&command).unwrap_err(),
+                tr_args("calendar-date-invalid", &[("name", "due_date".to_string())])
+            );
+        }
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn mcp_calendar_arguments_reject_wrong_types_and_missing_ids() {
+        let api = ApiClient::for_tests("http://127.0.0.1:9");
+        for (name, arguments) in [
+            ("calendar_range", json!({"from": true, "to": "tomorrow"})),
+            (
+                "calendar_range",
+                json!({"from": "today", "to": "tomorrow", "include_done": 1}),
+            ),
+            ("create_calendar_feed", json!({"url": false})),
+            ("update_calendar_feed", json!({"name": "Work"})),
+            ("update_calendar_feed", json!({"id": []})),
+            (
+                "delete_calendar_feed",
+                json!({"id": null, "confirmed": true}),
+            ),
+            ("update_item_schedule", json!({"due_date": "2026-12-26"})),
+            ("update_item_schedule", json!({"item_id": "bad"})),
+            (
+                "update_item_schedule",
+                json!({"item_id": 72, "due_date": true}),
+            ),
+            (
+                "update_item_schedule",
+                json!({"item_id": 72, "revision": false}),
+            ),
+        ] {
+            let error = dispatch_calendar_tool(&api, name, arguments.as_object().unwrap())
+                .await
+                .expect("calendar tool should be recognized")
+                .expect_err("invalid MCP arguments should fail without a request");
+            assert!(
+                !error.is_empty(),
+                "{name} should explain its argument error"
+            );
+        }
+
+        assert_eq!(
+            optional_mcp_schedule_value(&Map::new(), "due_date").unwrap(),
+            None
+        );
+        assert!(matches!(
+            mcp_schedule_command(&Map::from_iter([
+                ("item_id".to_string(), json!("72")),
+                ("due_date".to_string(), json!(" 2026-12-26 ")),
+            ]))
+            .unwrap(),
+            CalendarCmd::Schedule { item_id: 72, due_date: Some(date), .. } if date == "2026-12-26"
+        ));
+    }
+
+    #[kramli_test_macros::test]
+    fn mcp_schedule_command_constructor_only_converts_arguments() {
+        assert!(matches!(
+            mcp_schedule_command(&Map::from_iter([("item_id".to_string(), json!(72))])).unwrap(),
+            CalendarCmd::Schedule { item_id: 72, .. }
+        ));
+    }
+
+    #[kramli_test_macros::test]
+    fn calendar_output_helpers_handle_missing_ids_and_unknown_display_values() {
+        assert_eq!(display_id(Some(&json!("feed-7"))), "feed-7");
+        assert_eq!(display_id(Some(&Value::Null)), tr("common-unknown"));
+        print_calendar_value(&json!({"id": 72}), CalendarOutput::ScheduleUpdated, true);
     }
 
     #[kramli_test_macros::test]

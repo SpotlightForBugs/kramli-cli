@@ -617,6 +617,19 @@ mod tests {
         app.open_list_settings();
         app.handle_list_settings_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::empty()));
         app.handle_list_settings_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::empty()));
+        assert_eq!(
+            app.list_settings
+                .as_ref()
+                .map(|state| { (state.archived, state.archive_mode.as_str(), state.view_mode) }),
+            Some((true, "until_activity", ViewMode::List))
+        );
+        app.handle_list_settings_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::empty()));
+        assert_eq!(
+            app.list_settings
+                .as_ref()
+                .map(|state| state.archive_mode.as_str()),
+            Some("permanent")
+        );
         app.handle_list_settings_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::empty()));
         app.handle_list_settings_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::empty()));
         assert_eq!(
@@ -638,6 +651,7 @@ mod tests {
         app.open_list_settings();
         assert_eq!(app.status.as_deref(), Some(tr("output-no-lists").as_str()));
         app.handle_list_settings_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()));
+        app.handle_list_settings_key(KeyEvent::new(KeyCode::Char('Z'), KeyModifiers::empty()));
         app.handle_list_settings_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
         assert!(app.pending_operations.is_empty());
     }
@@ -793,6 +807,182 @@ mod tests {
         assert!(requests
             .iter()
             .any(|request| request.starts_with("DELETE /api/folders/4")));
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn list_settings_edits_name_folder_view_and_archive_controls() {
+        let (mut app, requests) = crate::tui::tests::app_with_json_responses(vec![
+            json!([{"id": 4, "name": "Home"}]),
+            json!({"id": 1, "name": "Renamed", "view_mode": "calendar"}),
+            json!({"archived": true, "archive_mode": "until_activity"}),
+            json!([{"id": 1, "name": "Renamed", "view_mode": "calendar"}]),
+        ])
+        .await;
+        app.lists = vec![test_list()];
+        app.folders = vec![serde_json::from_value(json!({"id": 4, "name": "Home"})).unwrap()];
+        app.open_list_settings();
+        app.handle_list_settings_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::empty()));
+        app.handle_list_settings_key(KeyEvent::new(KeyCode::Char('Z'), KeyModifiers::empty()));
+        assert_eq!(app.list_settings.as_ref().unwrap().name, "Z");
+        assert_eq!(app.list_settings.as_ref().unwrap().cursor, 1);
+        app.handle_list_settings_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::empty()));
+        app.handle_list_settings_key(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::empty()));
+        app.handle_list_settings_key(KeyEvent::new(KeyCode::Left, KeyModifiers::empty()));
+        app.handle_list_settings_key(KeyEvent::new(KeyCode::Right, KeyModifiers::empty()));
+        app.handle_list_settings_key(KeyEvent::new(KeyCode::Home, KeyModifiers::empty()));
+        app.handle_list_settings_key(KeyEvent::new(KeyCode::End, KeyModifiers::empty()));
+        app.handle_list_settings_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::empty()));
+        app.handle_list_settings_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::empty()));
+        app.handle_list_settings_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::empty()));
+        app.handle_list_settings_key(KeyEvent::new(KeyCode::Right, KeyModifiers::ALT));
+        app.handle_list_settings_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::empty()));
+        app.handle_list_settings_key(KeyEvent::new(KeyCode::Right, KeyModifiers::ALT));
+        app.handle_list_settings_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::empty()));
+        app.handle_list_settings_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::empty()));
+        assert!(app.confirmation.is_some());
+        app.confirmation = None;
+        app.list_settings.as_mut().unwrap().folder_id = Some(4);
+        app.handle_list_settings_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::empty()));
+        assert!(app.confirmation.is_some());
+        app.confirmation = None;
+        app.handle_list_settings_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::empty()));
+        app.editor.as_mut().unwrap().text = "New folder".into();
+        app.editor.as_mut().unwrap().item_id = None;
+        let editor = app.editor.clone().unwrap();
+        app.save_folder_name(&editor);
+        app.settle_operation(app.next_operation_id).await.unwrap();
+        app.open_list_settings();
+        app.list_settings.as_mut().unwrap().archived = true;
+        app.list_settings.as_mut().unwrap().archive_mode = "until_activity".into();
+        app.handle_list_settings_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        app.settle_operation(app.next_operation_id).await.unwrap();
+        let requests = requests.await.expect("list settings requests");
+        assert!(requests
+            .iter()
+            .any(|request| request.starts_with("POST /api/folders")));
+        assert!(requests
+            .iter()
+            .any(|request| request.starts_with("PUT /api/lists/1")));
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn archive_mode_only_save_sends_put_archive_and_reload_requests() {
+        let (mut app, requests) = crate::tui::tests::app_with_json_responses(vec![
+            json!({"id": 1, "name": "Groceries"}),
+            json!({"archived": false, "archive_mode": "until_activity"}),
+            json!([{"id": 1, "name": "Groceries", "archive_mode": "until_activity"}]),
+        ])
+        .await;
+        app.folders_loaded = true;
+        app.lists = vec![test_list()];
+        app.open_list_settings();
+        app.list_settings.as_mut().unwrap().archive_mode = "until_activity".into();
+
+        app.save_list_settings();
+        assert!(app.list_settings.is_none());
+        app.settle_operation(app.next_operation_id).await.unwrap();
+        assert_eq!(app.lists[0].archived, Some(false));
+        assert_eq!(app.lists[0].archive_mode.as_deref(), Some("until_activity"));
+        assert!(app.pending_operations.is_empty());
+
+        let requests = requests.await.expect("archive requests should complete");
+        assert_eq!(
+            requests,
+            vec![
+                "PUT /api/lists/1 HTTP/1.1",
+                "POST /api/lists/1/archive HTTP/1.1",
+                "GET /api/lists HTTP/1.1",
+            ]
+        );
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn deletion_confirmations_start_the_requested_api_operations() {
+        let (mut app, requests) = crate::tui::tests::app_with_json_responses(vec![
+            json!({"deleted": true}),
+            json!({"deleted": true}),
+        ])
+        .await;
+        app.folders_loaded = true;
+        app.lists = vec![test_list()];
+        app.folders = vec![serde_json::from_value(json!({"id": 4, "name": "Home"})).unwrap()];
+        app.open_list_settings();
+
+        app.handle_list_settings_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::empty()));
+        assert!(matches!(
+            app.confirmation,
+            Some(interaction::ConfirmationKind::DeleteList {
+                list_id: 1,
+                ref name,
+            }) if name == "Groceries"
+        ));
+        assert!(app.handle_confirmation_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty())));
+        assert!(app.confirmation.is_none());
+        app.settle_operation(app.next_operation_id).await.unwrap();
+        assert!(app.lists.is_empty());
+        assert!(app.pending_operations.is_empty());
+
+        app.lists = vec![test_list()];
+        app.open_list_settings();
+        app.list_settings.as_mut().unwrap().folder_id = Some(4);
+        app.handle_list_settings_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::empty()));
+        assert!(matches!(
+            app.confirmation,
+            Some(interaction::ConfirmationKind::DeleteFolder {
+                folder_id: 4,
+                ref name,
+            }) if name == "Home"
+        ));
+        assert!(
+            app.handle_confirmation_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::empty()))
+        );
+        app.settle_operation(app.next_operation_id).await.unwrap();
+        assert!(app.folders.is_empty());
+        assert!(app.lists[0].folder_id.is_none());
+        assert!(app.pending_operations.is_empty());
+
+        let requests = requests.await.expect("delete requests should complete");
+        assert_eq!(
+            requests,
+            vec![
+                "DELETE /api/lists/1 HTTP/1.1",
+                "DELETE /api/folders/4 HTTP/1.1",
+            ]
+        );
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn workspace_mutations_sort_new_folders_and_render_an_unknown_folder_id() {
+        let mut app = test_app();
+        app.folders = vec![serde_json::from_value(json!({"id": 2, "name": "Zulu"})).unwrap()];
+        app.apply_workspace_mutation(WorkspaceMutation::FolderSaved {
+            result: Ok(serde_json::from_value(json!({"id": 4, "name": "Alpha"})).unwrap()),
+        });
+        assert_eq!(
+            app.folders
+                .iter()
+                .map(|folder| folder.id)
+                .collect::<Vec<_>>(),
+            vec![4, 2]
+        );
+        assert!(app.folders_loaded);
+        assert!(app.editor.is_none());
+
+        app.list_settings = Some(ListSettingsState::for_list(&test_list()));
+        app.list_settings.as_mut().unwrap().folder_id = Some(99);
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        terminal
+            .draw(|frame| draw_list_settings(frame, &app))
+            .unwrap();
+        let rendered = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(rendered.contains(&tr("label-folder-id")));
+        assert!(rendered.contains(&format!("{}: -", tr("label-folder-id"))));
     }
 
     #[kramli_test_macros::tokio_test]

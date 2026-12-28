@@ -788,6 +788,25 @@ mod tests {
     }
 
     #[kramli_test_macros::test]
+    fn resource_trace_names_include_calendar_and_reject_non_resources() {
+        let calendar = Commands::Calendar {
+            action: crate::calendar::CalendarCmd::Sources,
+        };
+        assert_eq!(command_trace_name(&calendar), "calendar");
+        assert_eq!(resource_command_trace_name(&calendar), "calendar");
+
+        let panic = std::panic::catch_unwind(|| {
+            resource_command_trace_name(&Commands::Status);
+        });
+        let message = panic
+            .expect_err("session-only commands are not resource commands")
+            .downcast_ref::<&str>()
+            .copied()
+            .unwrap_or_default();
+        assert!(message.contains("top-level commands"), "{message}");
+    }
+
+    #[kramli_test_macros::test]
     fn command_classifiers_cover_all_top_level_variants() {
         for (command, label) in command_samples() {
             assert_eq!(command_trace_name(&command), label);
@@ -4912,6 +4931,224 @@ mod tests {
         assert!(!range[0].path.contains("schedule/preview"));
     }
 
+    #[kramli_test_macros::test]
+    fn dry_run_mutation_classifier_separates_reads_from_writes() {
+        let read_commands = vec![
+            Commands::Folders {
+                action: FolderCmd::List,
+            },
+            Commands::Members {
+                action: MemberCmd::List { list_id: 7 },
+            },
+            Commands::Keys {
+                action: KeyCmd::List,
+            },
+            Commands::Invite {
+                action: InviteCmd::Inspect {
+                    link: "https://kram.li/i/token".to_string(),
+                },
+            },
+            Commands::Security {
+                action: SecurityCmd::Status,
+            },
+            Commands::Calendar {
+                action: crate::calendar::CalendarCmd::Range {
+                    from: Some("2026-12-28".to_string()),
+                    to: Some("2026-12-29".to_string()),
+                    start: None,
+                    end: None,
+                    list_ids: None,
+                    include_done: None,
+                    include_feeds: None,
+                },
+            },
+            Commands::Calendar {
+                action: crate::calendar::CalendarCmd::Sources,
+            },
+            Commands::Calendar {
+                action: crate::calendar::CalendarCmd::Feeds {
+                    action: crate::calendar::CalendarFeedCmd::List,
+                },
+            },
+        ];
+        for command in read_commands {
+            assert!(
+                !command_is_mutating(&command),
+                "{} must remain executable during dry-run",
+                command_trace_name(&command)
+            );
+        }
+
+        let mutating_commands = vec![
+            Commands::Folders {
+                action: FolderCmd::Delete { id: 3 },
+            },
+            Commands::Members {
+                action: MemberCmd::Leave { list_id: 7 },
+            },
+            Commands::Keys {
+                action: KeyCmd::Revoke { key_id: 4 },
+            },
+            Commands::Invite {
+                action: InviteCmd::Accept {
+                    link: "https://kram.li/i/token".to_string(),
+                    confirm: true,
+                },
+            },
+            Commands::Security {
+                action: SecurityCmd::Ack { token: None },
+            },
+            Commands::Calendar {
+                action: crate::calendar::CalendarCmd::Schedule {
+                    item_id: 9,
+                    due: Some("2026-12-28".to_string()),
+                    due_date: None,
+                    planned: None,
+                    planned_date: None,
+                    due_time: None,
+                    planned_time: None,
+                    revision: None,
+                },
+            },
+        ];
+        for command in mutating_commands {
+            assert!(
+                command_is_mutating(&command),
+                "{} must not silently execute during dry-run",
+                command_trace_name(&command)
+            );
+        }
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn comment_delete_dispatch_uses_the_exact_nested_endpoint() {
+        let (base_url, requests) =
+            server_with_base_url(vec![json!({"ok": true}).to_string()]).await;
+        with_env_vars_async(
+            &[
+                ("KRAMLI_URL", base_url.as_str()),
+                (TEST_KRAMLI_API_KEY_ENV, "kramli_test"),
+            ],
+            || async {
+                run_command(
+                    Commands::Items {
+                        action: Box::new(ItemCmd::CommentDelete {
+                            id: 11,
+                            comment_id: 4,
+                        }),
+                    },
+                    true,
+                )
+                .await
+                .expect("comment-delete should pass through command dispatch");
+            },
+        )
+        .await;
+        assert_eq!(
+            requests.await.expect("server should finish"),
+            vec!["DELETE /api/items/11/comments/4 HTTP/1.1"]
+        );
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn calendar_sources_dispatch_uses_the_configured_api() {
+        let (base_url, requests) =
+            server_with_base_url(vec![json!({"sources": []}).to_string()]).await;
+        with_env_vars_async(
+            &[
+                ("KRAMLI_URL", base_url.as_str()),
+                (TEST_KRAMLI_API_KEY_ENV, "kramli_test"),
+            ],
+            || async {
+                run_command(
+                    Commands::Calendar {
+                        action: crate::calendar::CalendarCmd::Sources,
+                    },
+                    true,
+                )
+                .await
+                .expect("calendar should be handled by resource dispatch");
+            },
+        )
+        .await;
+        assert_eq!(
+            requests.await.expect("server should finish"),
+            vec!["GET /api/calendar/sources HTTP/1.1"]
+        );
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn fetch_item_by_id_accepts_legacy_single_item_arrays() {
+        let (api, requests) = api_with_responses(vec![json!([{
+            "id": 5,
+            "list_id": 7,
+            "text": "Legacy item",
+            "is_done": false
+        }])
+        .to_string()])
+        .await;
+        let item = fetch_item_by_id(&api, 5)
+            .await
+            .expect("a one-element legacy array should decode as an item");
+        assert_eq!(item.id, 5);
+        assert_eq!(item.list_id, Some(7));
+        assert_eq!(item.text, "Legacy item");
+        assert_eq!(
+            requests.await.expect("server should finish"),
+            vec!["GET /api/items/5 HTTP/1.1"]
+        );
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn fetch_item_by_id_reports_invalid_object_and_array_payloads() {
+        for payload in [
+            json!({"id": "not-a-number", "text": 5}),
+            json!([{"id": 5, "text": "first"}, {"id": 6, "text": "second"}]),
+        ] {
+            let (api, requests) = api_with_responses(vec![payload.to_string()]).await;
+            let error = fetch_item_by_id(&api, 5)
+                .await
+                .expect_err("only an item object or a one-item array is valid");
+            assert!(error.contains("item"), "{error}");
+            assert_eq!(
+                requests.await.expect("server should finish"),
+                vec!["GET /api/items/5 HTTP/1.1"]
+            );
+        }
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn numeric_search_scans_lists_when_direct_item_lookup_fails() {
+        let (base_url, requests) = server_with_base_url(vec![
+            json!({"lists": [], "items": []}).to_string(),
+            json!({"error": "malformed item", "id": "not-a-number"}).to_string(),
+            json!([{"id": 7, "name": "Groceries"}]).to_string(),
+            json!([{"id": 5, "list_id": 7, "text": "Found", "is_done": false}]).to_string(),
+        ])
+        .await;
+        with_env_vars_async(
+            &[
+                ("KRAMLI_URL", base_url.as_str()),
+                (TEST_KRAMLI_API_KEY_ENV, "kramli_test"),
+            ],
+            || async {
+                run_search("#5", true)
+                    .await
+                    .expect("list scan should recover from a malformed direct response");
+            },
+        )
+        .await;
+        assert_eq!(
+            requests.await.expect("server should finish"),
+            vec![
+                "GET /api/search?q=%235 HTTP/1.1",
+                "GET /api/items/5 HTTP/1.1",
+                "GET /api/lists HTTP/1.1",
+                "GET /api/lists/7/items HTTP/1.1",
+            ]
+        );
+    }
+
     #[kramli_test_macros::tokio_test]
     async fn comment_delete_parses_previews_and_deletes_exact_endpoint() {
         let parsed = Cli::try_parse_from(["kramli", "items", "comment-delete", "11", "4"])
@@ -5515,6 +5752,43 @@ mod tests {
         assert!(requests[1].starts_with("POST /api/items/9/attachments"));
         assert_eq!(requests[2], "GET /api/lists/7 HTTP/1.1");
         assert_eq!(requests[3], "GET /api/lists/7/items HTTP/1.1");
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn run_config_recognizes_file_stored_credentials_without_network() {
+        let root = std::env::temp_dir().join(format!(
+            "kramli-cli-config-file-key-{}-{}",
+            std::process::id(),
+            unix_timestamp_secs()
+        ));
+        std::fs::create_dir_all(&root).expect("config dir should be created");
+        let config_path = root.join("config.json");
+        std::fs::write(
+            root.join("credentials.json"),
+            json!({"v": 1, "url": "https://kramli.de", "key": "kramli_file"}).to_string(),
+        )
+        .expect("credentials fixture should be written");
+        with_env_vars_async(
+            &[
+                (
+                    KRAMLI_CONFIG_PATH_ENV,
+                    config_path.to_str().expect("UTF-8 path"),
+                ),
+                ("KRAMLI_URL", "https://kramli.de"),
+                (TEST_KRAMLI_API_KEY_ENV, ""),
+            ],
+            || async {
+                crate::config::set_test_keychain_api_key(Ok(None));
+                let cfg = Config::load();
+                assert!(cfg.api_key_from_file());
+                assert!(!cfg.api_key_from_env());
+                run_config(false).expect("human config should describe the file key source");
+                run_config(true).expect("JSON config should expose the file key source");
+                crate::config::reset_test_keychain_api_key();
+            },
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[kramli_test_macros::tokio_test]

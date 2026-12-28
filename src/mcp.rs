@@ -2101,8 +2101,8 @@ mod tests {
     }
 
     use super::{
-        content_length, create_item, create_list, delete_item, error_response, handle_message,
-        handle_tool_call, insert_clearable_string, insert_habit_health_fields,
+        content_length, create_item, create_list, delete_item, dispatch_named_tool, error_response,
+        handle_message, handle_tool_call, insert_clearable_string, insert_habit_health_fields,
         insert_optional_string, insert_reminder_fields, list_items, mcp_method_trace_name,
         mcp_tool_trace_name, optional_bool, optional_clearable_string, optional_i64,
         optional_i64_array, optional_preserved_string, optional_string, optional_string_array,
@@ -3970,6 +3970,300 @@ mod tests {
             .unwrap(),
             Some(" keep ".to_string())
         );
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn named_dispatch_routes_calendar_workspace_and_comment_tools() {
+        let object = |value: Value| value.as_object().expect("object").clone();
+        let (api, requests) = api_with_responses(vec![
+            json!({"sources": [{"id": 1}]}).to_string(),
+            json!([{"id": 3, "name": "Home"}]).to_string(),
+            json!({"id": 4, "name": "Nested"}).to_string(),
+            json!({"id": 4, "name": "Renamed"}).to_string(),
+            json!({"ok": true}).to_string(),
+            json!([{"user_id": 9, "role": "editor"}]).to_string(),
+            json!({"ok": true}).to_string(),
+            json!({"ok": true, "role": "reader"}).to_string(),
+            json!({"ok": true}).to_string(),
+            json!({"ok": true, "item": {"id": 5}}).to_string(),
+        ])
+        .await;
+
+        assert_eq!(
+            dispatch_named_tool(&api, "calendar_sources", &Map::new())
+                .await
+                .expect("calendar dispatch")["sources"][0]["id"],
+            1
+        );
+        assert_eq!(
+            dispatch_named_tool(&api, "list_folders", &Map::new())
+                .await
+                .expect("list folders dispatch")[0]["id"],
+            3
+        );
+        dispatch_named_tool(&api, "create_folder", &object(json!({"name": "Nested"})))
+            .await
+            .expect("create folder dispatch");
+        dispatch_named_tool(
+            &api,
+            "update_folder",
+            &object(json!({"id": 4, "name": "Renamed"})),
+        )
+        .await
+        .expect("update folder dispatch");
+        dispatch_named_tool(&api, "delete_folder", &object(json!({"id": 4})))
+            .await
+            .expect("delete folder dispatch");
+        dispatch_named_tool(&api, "list_members", &object(json!({"list_id": 7})))
+            .await
+            .expect("list members dispatch");
+        dispatch_named_tool(
+            &api,
+            "remove_member",
+            &object(json!({"list_id": 7, "user_id": 9})),
+        )
+        .await
+        .expect("remove member dispatch");
+        dispatch_named_tool(
+            &api,
+            "update_member_role",
+            &object(json!({"list_id": 7, "user_id": 9, "role": "viewer"})),
+        )
+        .await
+        .expect("member role dispatch");
+        dispatch_named_tool(&api, "redo_list", &object(json!({"list_id": 7})))
+            .await
+            .expect("redo dispatch");
+        dispatch_named_tool(
+            &api,
+            "delete_item_comment",
+            &object(json!({"id": 5, "comment_id": 2})),
+        )
+        .await
+        .expect("delete comment dispatch");
+
+        let requests = requests.await.expect("server should finish");
+        let routes = requests
+            .iter()
+            .map(|request| request.lines().next().unwrap_or_default())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            routes,
+            vec![
+                "GET /api/calendar/sources HTTP/1.1",
+                "GET /api/folders HTTP/1.1",
+                "POST /api/folders HTTP/1.1",
+                "PUT /api/folders/4 HTTP/1.1",
+                "DELETE /api/folders/4 HTTP/1.1",
+                "GET /api/lists/7/members HTTP/1.1",
+                "DELETE /api/lists/7/members/9 HTTP/1.1",
+                "PATCH /api/lists/7/members/9 HTTP/1.1",
+                "POST /api/lists/7/redo HTTP/1.1",
+                "DELETE /api/items/5/comments/2 HTTP/1.1",
+            ]
+        );
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn named_dispatch_rejects_unknown_tools_and_invalid_arguments_without_http() {
+        let api = ApiClient::for_tests("http://127.0.0.1:9");
+        let unknown = dispatch_named_tool(&api, "definitely_not_a_tool", &Map::new())
+            .await
+            .expect_err("unknown names must not fall through silently");
+        assert!(unknown.contains("definitely_not_a_tool"), "{unknown}");
+
+        let arguments = json!({"id": 5, "comment_id": 2, "unexpected": true});
+        let error = handle_tool_call(&json!({
+            "name": "delete_item_comment",
+            "arguments": arguments
+        }))
+        .await
+        .expect("argument errors are tool results");
+        assert_eq!(error["isError"].as_bool(), Some(true));
+        assert!(error["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("unexpected"));
+
+        let error = handle_tool_call(&json!({
+            "name": "activity",
+            "arguments": {"list_id": 7, "limit": 0}
+        }))
+        .await
+        .expect("activity argument errors are tool results");
+        assert_eq!(error["isError"].as_bool(), Some(true));
+        assert!(error["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("limit"));
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn activity_rejects_non_positive_cursor_before_http() {
+        let api = ApiClient::for_tests("http://127.0.0.1:9");
+        for before in [0, -1] {
+            let args = json!({"list_id": 7, "before": before});
+            let error = super::activity(&api, args.as_object().expect("object"))
+                .await
+                .expect_err("non-positive cursors must fail locally");
+            assert!(error.contains("before"), "{error}");
+        }
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn activity_all_aggregates_cursor_pages_and_returns_envelope() {
+        let (api, requests) = api_with_responses(vec![
+            json!({
+                "data": [{"id": 30, "detail": {"text": "newest"}}],
+                "page_info": {"next_cursor": 29, "truncated": true}
+            })
+            .to_string(),
+            json!({
+                "data": [{"id": 29, "detail": {"text": "older"}}],
+                "page_info": {"next_cursor": null, "truncated": false}
+            })
+            .to_string(),
+        ])
+        .await;
+        let args = json!({
+            "list_id": 7,
+            "limit": 1,
+            "before": 31,
+            "all": true,
+            "envelope": true
+        });
+        let result = super::activity(&api, args.as_object().expect("object"))
+            .await
+            .expect("all activity pages should aggregate");
+        assert_eq!(result["data"].as_array().map(Vec::len), Some(2));
+        assert_eq!(result["data"][0]["id"], 30);
+        assert_eq!(result["data"][1]["id"], 29);
+        assert_eq!(result["page_info"]["limit"], 1);
+        assert_eq!(result["page_info"]["count"], 2);
+        assert!(result["page_info"]["next_cursor"].is_null());
+        assert_eq!(result["page_info"]["truncated"].as_bool(), Some(false));
+
+        let requests = requests.await.expect("server should finish");
+        assert_eq!(requests.len(), 2);
+        let query = |request: &str| {
+            let path = request.split_whitespace().nth(1).expect("request path");
+            let url = reqwest::Url::parse(&format!("http://localhost{path}")).expect("request URL");
+            assert_eq!(url.path(), "/api/lists/7/activity");
+            url.query_pairs()
+                .map(|(key, value)| (key.into_owned(), value.into_owned()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            query(&requests[0]),
+            vec![
+                ("limit".to_string(), "1".to_string()),
+                ("envelope".to_string(), "1".to_string()),
+                ("before".to_string(), "31".to_string()),
+            ]
+        );
+        assert_eq!(
+            query(&requests[1]),
+            vec![
+                ("limit".to_string(), "1".to_string()),
+                ("envelope".to_string(), "1".to_string()),
+                ("before".to_string(), "29".to_string()),
+            ]
+        );
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn activity_single_page_ignores_available_cursor_unless_all_is_set() {
+        let page = json!({
+            "data": [{"id": 30}],
+            "page_info": {"next_cursor": 29, "truncated": true}
+        });
+        let (api, requests) = api_with_responses(vec![page.to_string()]).await;
+        let args = json!({"list_id": 7, "limit": 1});
+        let result = super::activity(&api, args.as_object().expect("object"))
+            .await
+            .expect("single-page activity should succeed");
+        assert_eq!(result, json!([{"id": 30}]));
+        assert_eq!(requests.await.expect("server should finish").len(), 1);
+
+        let (api, requests) = api_with_responses(vec![page.to_string()]).await;
+        let args = json!({"list_id": 7, "limit": 1, "envelope": true});
+        let result = super::activity(&api, args.as_object().expect("object"))
+            .await
+            .expect("enveloped activity should succeed");
+        assert_eq!(result["page_info"]["next_cursor"], 29);
+        assert_eq!(result["page_info"]["truncated"].as_bool(), Some(true));
+        assert_eq!(result["page_info"]["count"], 1);
+        assert_eq!(requests.await.expect("server should finish").len(), 1);
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn activity_all_rejects_non_advancing_cursor() {
+        let (api, requests) = api_with_responses(vec![
+            json!({
+                "data": [{"id": 30}],
+                "page_info": {"next_cursor": 29, "truncated": true}
+            })
+            .to_string(),
+            json!({
+                "data": [{"id": 29}],
+                "page_info": {"next_cursor": 29, "truncated": true}
+            })
+            .to_string(),
+        ])
+        .await;
+        let args = json!({"list_id": 7, "all": true});
+        let error = super::activity(&api, args.as_object().expect("object"))
+            .await
+            .expect_err("a repeated cursor must stop pagination");
+        assert_eq!(error, super::tr("cli-activity-cursor-not-advancing"));
+        assert_eq!(requests.await.expect("server should finish").len(), 2);
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn activity_all_stops_at_one_thousand_pages() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("test server should bind");
+        let base_url = format!("http://{}", listener.local_addr().expect("addr"));
+        let ready = crate::test_env::register_mock_server(base_url.clone());
+        let requests = tokio::spawn(async move {
+            let _ = ready.await;
+            for page in 1..=1000_i64 {
+                let (mut stream, _) =
+                    tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                        .await
+                        .expect("test server accept timed out")
+                        .expect("request should connect");
+                let mut buffer = [0_u8; 4096];
+                let read = stream.read(&mut buffer).await.expect("request should read");
+                let request = String::from_utf8_lossy(&buffer[..read]);
+                assert!(
+                    request.starts_with("GET /api/lists/7/activity?"),
+                    "{request}"
+                );
+                let body = json!({
+                    "data": [{"id": page}],
+                    "page_info": {"next_cursor": page + 1, "truncated": true}
+                })
+                .to_string();
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(header.as_bytes()).await.unwrap();
+                stream.write_all(body.as_bytes()).await.unwrap();
+            }
+        });
+        let api = ApiClient::for_tests(&base_url);
+        let args = json!({"list_id": 7, "all": true});
+        let error = super::activity(&api, args.as_object().expect("object"))
+            .await
+            .expect_err("unbounded pagination must stop at the page cap");
+        assert_eq!(
+            error,
+            super::tr_args("cli-activity-incomplete", &[("pages", "1000".into())])
+        );
+        requests.await.expect("server should finish");
     }
 
     #[kramli_test_macros::tokio_test]

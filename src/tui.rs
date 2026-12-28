@@ -2232,13 +2232,11 @@ impl App {
                     let positions = order
                         .iter()
                         .filter_map(|value| value.as_i64())
-                        .collect::<HashSet<_>>();
-                    items.sort_by_key(|item| {
-                        positions
-                            .iter()
-                            .position(|id| *id == item.id)
-                            .unwrap_or(usize::MAX)
-                    });
+                        .enumerate()
+                        .map(|(position, id)| (id, position))
+                        .collect::<HashMap<_, _>>();
+                    items
+                        .sort_by_key(|item| positions.get(&item.id).copied().unwrap_or(usize::MAX));
                 }
             }
             "items:checked_all" => {
@@ -19228,5 +19226,1079 @@ mod existing_tests {
         assert_eq!(backend.size().unwrap(), Size::new(80, 24));
         backend.window_size().unwrap();
         backend.flush().unwrap();
+    }
+
+    fn ui_key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::empty())
+    }
+
+    fn ui_key_with(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, modifiers)
+    }
+
+    fn ui_mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::empty(),
+        }
+    }
+
+    fn ui_workspace_app() -> App {
+        let mut app = test_app();
+        app.beta_consent_pending = false;
+        app.lists = vec![test_list()];
+        app.focus = FocusPane::Items;
+        app.mode = ViewMode::List;
+        app.content_mode = ViewMode::List;
+        app.items_cache.insert(1, Vec::new());
+        app
+    }
+
+    #[kramli_test_macros::test]
+    fn item_details_render_optional_fields_and_scroll_back_to_them() {
+        let mut app = ui_workspace_app();
+        let mut item = sample_item(1, "Prepare the trip");
+        item.progress = Some("In Progress".to_string());
+        item.due_date = Some("2026-12-30T10:00".to_string());
+        item.due_time = Some("10:00".to_string());
+        item.planned_date = Some("2026-12-29".to_string());
+        item.planned_time = Some("09:15".to_string());
+        item.repeat_label = Some("Every week".to_string());
+        item.reminder = Some(false);
+        item.travel_time_minutes = Some(45);
+        item.tags = Some(vec!["travel".to_string(), "packing".to_string()]);
+        item.notes = Some("<p>Bring the travel adapter.</p>".to_string());
+        item.comment_count = Some(1);
+        item.image_url = Some("https://example.test/trip.png".to_string());
+        app.items = vec![item];
+
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(160, 36)).unwrap();
+        terminal
+            .draw(|frame| draw_item_detail(frame, &mut app, frame.area()))
+            .unwrap();
+        let top = terminal_text(&terminal);
+        assert!(top.contains("Prepare the trip"));
+        assert!(top.contains("In Progress"));
+        assert!(top.contains("2026-12-30 10:00"));
+        assert!(top.contains("2026-12-29 09:15"));
+        assert!(top.contains("Every week"));
+        assert!(top.contains(&tr("label-off")));
+        assert!(top.contains("45 min"));
+        assert!(top.contains("travel, packing"));
+        assert!(top.contains("Bring the travel adapter."));
+        assert!(top.contains(&tr("tui-image-state-available")));
+        assert!(!top.contains(&tr("label-reminder-time")));
+
+        app.items[0].reminder = Some(true);
+        app.items[0].reminder_time = Some("08:45".to_string());
+        app.items[0].reminder_offsets = Some(vec![15, 60]);
+        app.comments_cache.insert(
+            1,
+            vec![
+                ItemComment {
+                    id: 1,
+                    text: Some("Oldest".to_string()),
+                    user_id: Some(1),
+                    user_name: Some("Ada".to_string()),
+                    user_email: None,
+                    created_at: None,
+                },
+                ItemComment {
+                    id: 2,
+                    text: Some("Middle".to_string()),
+                    user_id: Some(2),
+                    user_name: None,
+                    user_email: Some("grace@example.test".to_string()),
+                    created_at: None,
+                },
+                ItemComment {
+                    id: 3,
+                    text: Some("Newest".to_string()),
+                    user_id: Some(3),
+                    user_name: None,
+                    user_email: None,
+                    created_at: None,
+                },
+                ItemComment {
+                    id: 4,
+                    text: Some("Latest".to_string()),
+                    user_id: Some(4),
+                    user_name: Some("Linus".to_string()),
+                    user_email: None,
+                    created_at: None,
+                },
+            ],
+        );
+        app.detail_scroll = 5;
+        terminal
+            .draw(|frame| draw_item_detail(frame, &mut app, frame.area()))
+            .unwrap();
+        let details = terminal_text(&terminal);
+        assert!(details.contains("08:45"));
+        assert!(details.contains(&reminder_offsets_display(&[15, 60])));
+        assert!(details.contains(&format!("{} 4", tr("label-comments").trim_end_matches(':'))));
+        assert!(details.contains("Grace") || details.contains("grace@example.test"));
+        assert!(details.contains("Linus: Latest"));
+        assert!(!details.contains("Ada: Oldest"));
+    }
+
+    #[kramli_test_macros::test]
+    fn list_rows_show_completion_pending_saves_and_metadata() {
+        let mut app = ui_workspace_app();
+        let mut pending = sample_item(-1, "Saving groceries");
+        pending.priority = Some("high".to_string());
+        pending.due_date = Some("2026-12-30".to_string());
+        pending.image_url = Some("https://example.test/groceries.png".to_string());
+        let mut done = sample_item(2, "Packed");
+        done.is_done = Some(true);
+        app.items = vec![pending, done];
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
+        terminal
+            .draw(|frame| draw_list_mode(frame, &mut app, Rect::new(0, 0, 100, 20)))
+            .unwrap();
+        let text = terminal_text(&terminal);
+        assert!(text.contains("Saving groceries"));
+        assert!(text.contains(&tr("tui-saving")));
+        assert!(text.contains("high"));
+        assert!(text.contains("2026-12-30"));
+        assert!(text.contains("[✓] Packed"));
+    }
+
+    #[kramli_test_macros::test]
+    fn board_view_and_shift_scroll_track_visible_cards_and_overflow() {
+        let mut app = ui_workspace_app();
+        app.mode = ViewMode::Kanban;
+        app.lists[0].states = Some(vec![
+            ApiListState {
+                name: Some("Backlog".to_string()),
+                color: None,
+                is_done: Some(false),
+            },
+            ApiListState {
+                name: Some("Done".to_string()),
+                color: None,
+                is_done: Some(true),
+            },
+        ]);
+        app.items = (0..12)
+            .map(|index| {
+                let mut item = sample_item(index + 1, &format!("Card {index}"));
+                item.progress = Some("Backlog".to_string());
+                item
+            })
+            .collect();
+        app.selected_item = 8;
+        app.apply_mouse_scroll(1, KeyModifiers::SHIFT);
+        assert_eq!(app.selected_item, 8);
+        app.items[0].progress = Some("Done".to_string());
+        app.items[0].is_done = Some(true);
+        app.selected_item = 0;
+        app.apply_mouse_scroll(-1, KeyModifiers::SHIFT);
+        assert_eq!(app.selected_item, 1);
+
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(72, 10)).unwrap();
+        terminal
+            .draw(|frame| draw_kanban_mode(frame, &app, Rect::new(0, 0, 72, 10)))
+            .unwrap();
+        let text = terminal_text(&terminal);
+        assert!(text.contains("Backlog"));
+        assert!(text.contains("Done"));
+        assert!(text.contains("↑") || text.contains("↓"));
+        assert!(text.contains(">>"));
+
+        app.items.clear();
+        app.loading_items_for = Some(1);
+        terminal
+            .draw(|frame| draw_kanban_mode(frame, &app, Rect::new(0, 0, 72, 10)))
+            .unwrap();
+        let empty = terminal_text(&terminal);
+        assert!(empty.contains(&tr_args(
+            "tui-items-loading",
+            &[("list", app.selected_list_display_name())]
+        )));
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn help_keys_scroll_isolate_navigation_and_dismiss() {
+        let mut app = ui_workspace_app();
+        app.handle_key(ui_key(KeyCode::Char('?'))).await.unwrap();
+        assert!(app.show_help);
+        app.handle_key(ui_key(KeyCode::Down)).await.unwrap();
+        app.handle_key(ui_key(KeyCode::Down)).await.unwrap();
+        assert_eq!(app.help_scroll, 2);
+        app.handle_key(ui_key(KeyCode::Up)).await.unwrap();
+        assert_eq!(app.help_scroll, 1);
+        let selected = app.selected_item;
+        app.handle_key(ui_key(KeyCode::Left)).await.unwrap();
+        assert_eq!(app.selected_item, selected);
+        assert_eq!(app.focus, FocusPane::Items);
+
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(54, 14)).unwrap();
+        terminal.draw(|frame| draw_ui(frame, &mut app)).unwrap();
+        assert!(terminal_text(&terminal).contains(&tr("tui-help-title")));
+
+        for key in [
+            KeyCode::Esc,
+            KeyCode::Char('q'),
+            KeyCode::Char('?'),
+            KeyCode::F(1),
+        ] {
+            app.show_help = true;
+            app.help_scroll = 1;
+            app.handle_key(ui_key(key)).await.unwrap();
+            assert!(!app.show_help);
+            assert_eq!(app.help_scroll, 0);
+        }
+
+        app.show_help = true;
+        app.handle_key(ui_key_with(KeyCode::Down, KeyModifiers::CONTROL))
+            .await
+            .unwrap();
+        assert!(app.show_help);
+        app.handle_key(ui_key(KeyCode::Up)).await.unwrap();
+        assert_eq!(app.help_scroll, 0);
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn missing_items_and_lists_report_editor_and_image_guards() {
+        let (api, _) = api_with_responses(Vec::new()).await;
+        let mut app = App::new(api);
+        app.open_selected_image_background().unwrap();
+        assert_eq!(app.status, Some(tr("output-no-items")));
+        app.open_editor().unwrap();
+        assert!(app.editor.is_none());
+        assert_eq!(app.status, Some(tr("output-no-items")));
+        app.open_comment_editor().unwrap();
+        assert!(app.editor.is_none());
+        assert_eq!(app.status, Some(tr("output-no-items")));
+        app.open_attachment_editor().unwrap();
+        assert!(app.editor.is_none());
+        assert_eq!(app.status, Some(tr("output-no-items")));
+
+        app.lists = vec![test_list()];
+        app.items = vec![sample_item(1, "No picture")];
+        app.open_selected_image_background().unwrap();
+        assert_eq!(app.status, Some(format!("{} —", tr("label-image"))));
+        assert!(app.pending_open_image.is_none());
+        app.open_comment_editor().unwrap();
+        assert_eq!(
+            app.editor.as_ref().map(|editor| editor.mode),
+            Some(EditorMode::Comment)
+        );
+        assert_eq!(
+            app.editor.as_ref().and_then(|editor| editor.item_id),
+            Some(1)
+        );
+        app.editor = None;
+        app.open_attachment_editor().unwrap();
+        assert_eq!(
+            app.editor.as_ref().map(|editor| editor.mode),
+            Some(EditorMode::Attachment)
+        );
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn note_editors_use_cached_documents_and_route_keyboard_and_mouse_actions() {
+        let mut app = ui_workspace_app();
+        app.lists[0].list_type = Some("note".to_string());
+        app.open_note_editor().unwrap();
+        assert!(app.note_editor.is_none());
+        assert_eq!(app.status, Some(tr("tui-note-loading")));
+
+        app.note_detail_cache.insert(
+            1,
+            json!({"id": 1, "list_type": "note", "note_version": 1, "note_delta": "[]"}),
+        );
+        app.status = Some("stale".to_string());
+        app.open_note_editor().unwrap();
+        assert!(app.note_editor.is_some());
+        assert!(app.status.is_none());
+
+        let (api, requests) = api_with_responses(vec![
+            json!({"id": 1, "list_type": "note", "note_version": 2, "note_delta": "[{\"insert\":\"Base\\n\"}]"}).to_string(),
+        ])
+        .await;
+        let mut app = App::new(api);
+        app.lists = vec![test_list()];
+        app.lists[0].list_type = Some("note".to_string());
+        app.note_detail_cache.insert(
+            1,
+            json!({"id": 1, "list_type": "note", "note_version": 1, "note_delta": "[{\"insert\":\"Base\\n\"}]"}),
+        );
+        app.open_note_editor().unwrap();
+        app.handle_note_editor_mouse(
+            ui_mouse(MouseEventKind::Down(MouseButton::Left), 79, 1),
+            Rect::new(0, 0, 80, 24),
+        );
+        assert!(app.note_editor.as_ref().unwrap().saving);
+        assert!(app.note_editor.as_ref().unwrap().close_after_save);
+        assert_eq!(app.note_detail_cache[&1]["note_version"], 1);
+
+        app.should_quit = false;
+        app.handle_note_editor_mouse(
+            ui_mouse(MouseEventKind::ScrollDown, 1, 1),
+            Rect::new(0, 0, 80, 24),
+        );
+        assert_eq!(app.note_editor.as_ref().unwrap().view_scroll, 3);
+        app.handle_note_editor_key(ui_key(KeyCode::Esc));
+        assert!(app.note_editor.is_some());
+        app.settle_operation(app.next_operation_id).await.unwrap();
+        assert!(app.note_editor.is_none());
+        assert_eq!(requests.await.unwrap(), vec!["PUT /api/lists/1 HTTP/1.1"]);
+
+        let mut invalid = ui_workspace_app();
+        invalid.lists[0].list_type = Some("note".to_string());
+        invalid
+            .note_detail_cache
+            .insert(1, json!({"id": 1, "list_type": "note", "note_version": 1}));
+        invalid.open_note_editor().unwrap();
+        assert_eq!(invalid.status, Some(tr("cli-note-metadata-required")));
+        invalid.note_editor = None;
+        invalid.handle_note_editor_key(ui_key(KeyCode::Esc));
+        invalid.handle_note_editor_mouse(
+            ui_mouse(MouseEventKind::ScrollUp, 1, 1),
+            Rect::new(0, 0, 80, 24),
+        );
+        assert!(invalid.note_editor.is_none());
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn list_settings_footer_only_opens_for_the_lists_pane() {
+        let mut app = ui_workspace_app();
+        app.trigger_footer_action(FooterAction::ListSettings)
+            .await
+            .unwrap();
+        assert!(app.list_settings.is_none());
+        app.focus = FocusPane::Lists;
+        app.trigger_footer_action(FooterAction::ListSettings)
+            .await
+            .unwrap();
+        assert!(app.list_settings.is_some());
+        app.list_settings = None;
+        app.lists.clear();
+        app.trigger_footer_action(FooterAction::ListSettings)
+            .await
+            .unwrap();
+        assert!(app.list_settings.is_none());
+        assert_eq!(app.status, Some(tr("output-no-lists")));
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn calendar_keyboard_and_mouse_navigation_updates_visible_agendas() {
+        let mut app = ui_workspace_app();
+        app.mode = ViewMode::Calendar;
+        let mut first = sample_item(1, "First appointment");
+        first.due_date = Some("2026-07-14T09:00".to_string());
+        let mut second = sample_item(2, "Second appointment");
+        second.due_date = Some("2026-07-14T11:00".to_string());
+        let mut undated = sample_item(3, "Someday");
+        undated.due_date = None;
+        app.items = vec![first, second, undated];
+        app.selected_item = 0;
+
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 20)).unwrap();
+        terminal
+            .draw(|frame| draw_calendar_mode(frame, &app, Rect::new(0, 0, 100, 20)))
+            .unwrap();
+        let month = terminal_text(&terminal);
+        assert!(month.contains("2026-07"));
+        assert!(month.contains("First appointment"));
+        assert!(month.contains("Second appointment"));
+        assert!(month.contains("Someday"));
+
+        app.handle_key(ui_key(KeyCode::Char('3'))).await.unwrap();
+        assert_eq!(app.calendar_selected_date.map(|date| date.day), Some(14));
+        app.handle_key(ui_key(KeyCode::Right)).await.unwrap();
+        assert_eq!(app.calendar_selected_date.map(|date| date.day), Some(15));
+        app.handle_key(ui_key(KeyCode::Down)).await.unwrap();
+        assert_eq!(app.calendar_selected_date.map(|date| date.day), Some(22));
+        app.handle_key(ui_key(KeyCode::PageDown)).await.unwrap();
+        assert_eq!(app.calendar_selected_date.map(|date| date.month), Some(8));
+        app.handle_mouse(
+            ui_mouse(MouseEventKind::ScrollUp, 50, 10),
+            Rect::new(0, 0, 100, 20),
+        )
+        .await
+        .unwrap();
+        assert_eq!(app.calendar_selected_date.map(|date| date.month), Some(7));
+        app.handle_key(ui_key(KeyCode::Esc)).await.unwrap();
+        assert!(app.calendar_selected_date.is_none());
+        app.mode = ViewMode::Calendar;
+        app.content_mode = ViewMode::Calendar;
+        app.focus = FocusPane::Lists;
+        app.handle_key(ui_key(KeyCode::Right)).await.unwrap();
+        assert_eq!(app.focus, FocusPane::Items);
+        app.handle_key(ui_key(KeyCode::Char('['))).await.unwrap();
+        assert!(app.calendar_visible_month.is_some());
+
+        app.mode = ViewMode::List;
+        app.content_mode = ViewMode::List;
+        app.last_terminal_width = 100;
+        app.handle_key(ui_key(KeyCode::Enter)).await.unwrap();
+        assert_eq!(app.mode, ViewMode::List);
+        assert_eq!(app.focus, FocusPane::Items);
+        app.last_terminal_width = 80;
+        app.focus = FocusPane::Lists;
+        app.mode = ViewMode::Kanban;
+        app.content_mode = ViewMode::List;
+        app.handle_key(ui_key(KeyCode::Enter)).await.unwrap();
+        assert_eq!(app.mode, ViewMode::List);
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn calendar_day_and_agenda_clicks_filter_drag_and_open_add_editor() {
+        let (api, requests) = api_with_responses(vec![json!({
+            "id": 1, "list_id": 1, "text": "Appointments", "due_date": "2026-07-16"
+        })
+        .to_string()])
+        .await;
+        let mut app = App::new(api);
+        app.beta_consent_pending = false;
+        app.focus = FocusPane::Items;
+        app.lists = vec![test_list()];
+        app.mode = ViewMode::Calendar;
+        let mut item = sample_item(1, "Appointments");
+        item.due_date = Some("2026-07-14".to_string());
+        app.items = vec![item];
+        app.items_cache.insert(1, app.items.clone());
+        app.selected_item = 0;
+        let area = Rect::new(0, 0, 120, 40);
+        let layout = ui_layout(area, true);
+        let content = selected_detail_layout(layout.content)[0];
+        app.calendar_visible_month = Some(SimpleDate {
+            year: 2026,
+            month: 7,
+            day: 1,
+        });
+        let calendar = app.calendar_layout(content);
+        let day = calendar
+            .date_hits
+            .iter()
+            .find(|hit| hit.date.day == 16 && hit.date.month == 7)
+            .unwrap();
+        app.handle_mouse(
+            ui_mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                day.rect.x,
+                day.rect.y,
+            ),
+            area,
+        )
+        .await
+        .unwrap();
+        assert_eq!(app.calendar_selected_date.map(|date| date.day), Some(16));
+        assert_eq!(app.status, Some(tr("tui-help-calendar-3")));
+        app.handle_mouse(
+            ui_mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                day.rect.x,
+                day.rect.y,
+            ),
+            area,
+        )
+        .await
+        .unwrap();
+        assert!(app.calendar_selected_date.is_none());
+        assert_eq!(app.status, Some(tr("tui-help-calendar-2")));
+
+        app.calendar_selected_date = Some(SimpleDate {
+            year: 2026,
+            month: 7,
+            day: 16,
+        });
+        let calendar = app.calendar_layout(content);
+        app.handle_mouse(
+            ui_mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                calendar.agenda_area.x + 1,
+                calendar.agenda_area.y,
+            ),
+            area,
+        )
+        .await
+        .unwrap();
+        assert!(app.calendar_selected_date.is_none());
+        assert_eq!(app.status, Some(tr("tui-help-calendar-2")));
+
+        app.calendar_selected_date = Some(SimpleDate {
+            year: 2026,
+            month: 7,
+            day: 14,
+        });
+        let calendar = app.calendar_layout(content);
+        let hit = calendar
+            .item_hits
+            .iter()
+            .find(|hit| {
+                hit.item_index == 0 && rect_contains(calendar.agenda_area, hit.rect.x, hit.rect.y)
+            })
+            .unwrap();
+        app.handle_mouse(
+            ui_mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                hit.rect.x,
+                hit.rect.y,
+            ),
+            area,
+        )
+        .await
+        .unwrap();
+        assert_eq!(app.selected_item, 0);
+        assert!(app.calendar_drag_item.is_some());
+        app.calendar_drag_target_date = None;
+        assert_eq!(app.status, Some(tr("tui-help-calendar-3")));
+        app.handle_mouse(
+            ui_mouse(
+                MouseEventKind::Drag(MouseButton::Left),
+                day.rect.x,
+                day.rect.y,
+            ),
+            area,
+        )
+        .await
+        .unwrap();
+        assert!(app.calendar_drag_started);
+        app.handle_mouse(
+            ui_mouse(
+                MouseEventKind::Up(MouseButton::Left),
+                day.rect.x,
+                day.rect.y,
+            ),
+            area,
+        )
+        .await
+        .unwrap();
+        assert!(app.calendar_drag_item.is_none());
+        app.calendar_selected_date = Some(SimpleDate {
+            year: 2026,
+            month: 7,
+            day: 14,
+        });
+        let calendar = app.calendar_layout(content);
+        app.handle_mouse(
+            ui_mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                calendar.agenda_area.x + 1,
+                calendar.agenda_area.y,
+            ),
+            area,
+        )
+        .await
+        .unwrap();
+        assert!(app.calendar_selected_date.is_none());
+        assert_eq!(requests.await.unwrap(), vec!["PUT /api/items/1 HTTP/1.1"]);
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn board_clicks_double_clicks_drag_release_and_scroll_change_selection() {
+        let (api, requests) = api_with_responses(vec![
+            json!({"id": 2, "list_id": 1, "text": "Second", "progress": "Doing", "is_done": false})
+                .to_string(),
+            json!({"id": 1, "list_id": 1, "text": "First", "progress": "Done", "is_done": true})
+                .to_string(),
+        ])
+        .await;
+        let mut app = App::new(api);
+        app.beta_consent_pending = false;
+        app.mode = ViewMode::Kanban;
+        app.focus = FocusPane::Items;
+        app.lists = vec![test_list()];
+        app.lists[0].states = Some(vec![
+            ApiListState {
+                name: Some("Backlog".to_string()),
+                color: None,
+                is_done: Some(false),
+            },
+            ApiListState {
+                name: Some("Doing".to_string()),
+                color: None,
+                is_done: Some(false),
+            },
+            ApiListState {
+                name: Some("Done".to_string()),
+                color: None,
+                is_done: Some(true),
+            },
+        ]);
+        let mut first = sample_item(1, "First");
+        first.progress = Some("Backlog".to_string());
+        let mut second = sample_item(2, "Second");
+        second.progress = Some("Backlog".to_string());
+        app.items = vec![first, second];
+        app.items_cache.insert(1, app.items.clone());
+        app.selected_item = 0;
+        let area = Rect::new(0, 0, 120, 30);
+        let content = ui_layout(area, true).content;
+        let (_, visible_count) = kanban_visible_range(content, 3, 0);
+        let columns = kanban_chunks(content, visible_count);
+
+        app.handle_mouse(
+            ui_mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                columns[0].x + 2,
+                columns[0].y + 2,
+            ),
+            area,
+        )
+        .await
+        .unwrap();
+        assert_eq!(app.selected_item, 1);
+        assert_eq!(app.kanban_drag_item, Some(1));
+        app.handle_mouse(
+            ui_mouse(
+                MouseEventKind::Up(MouseButton::Left),
+                columns[0].x + 2,
+                columns[0].y + 2,
+            ),
+            area,
+        )
+        .await
+        .unwrap();
+        assert!(app.kanban_drag_item.is_none());
+        assert!(app.editor.is_none());
+        app.handle_mouse(
+            ui_mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                columns[0].x + 2,
+                columns[0].y + 2,
+            ),
+            area,
+        )
+        .await
+        .unwrap();
+        app.handle_mouse(
+            ui_mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                columns[0].x + 2,
+                columns[0].y + 2,
+            ),
+            area,
+        )
+        .await
+        .unwrap();
+        assert!(app.editor.is_some());
+        app.editor = None;
+        app.last_item_click = None;
+
+        app.handle_mouse(
+            ui_mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                columns[0].x + 2,
+                columns[0].y + 2,
+            ),
+            area,
+        )
+        .await
+        .unwrap();
+        app.handle_mouse(
+            ui_mouse(
+                MouseEventKind::Drag(MouseButton::Left),
+                columns[1].x + 2,
+                columns[1].y + 2,
+            ),
+            area,
+        )
+        .await
+        .unwrap();
+        assert!(app.kanban_drag_started);
+        assert_eq!(app.kanban_drag_target_column, Some(1));
+        app.handle_mouse(
+            ui_mouse(
+                MouseEventKind::Up(MouseButton::Left),
+                columns[1].x + 2,
+                columns[1].y + 2,
+            ),
+            area,
+        )
+        .await
+        .unwrap();
+        assert_eq!(app.items[1].progress.as_deref(), Some("Doing"));
+        assert_eq!(
+            app.items_cache[&1][1].progress.as_deref(),
+            Some("Doing"),
+            "move must refresh the cache"
+        );
+        assert!(app.kanban_drag_item.is_none());
+
+        app.handle_mouse(
+            ui_mouse(
+                MouseEventKind::ScrollDown,
+                columns[1].x + 2,
+                columns[1].y + 2,
+            ),
+            area,
+        )
+        .await
+        .unwrap();
+        assert_eq!(app.selected_item, 1);
+        assert_eq!(requests.await.unwrap().len(), 2);
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn list_mouse_selection_and_footer_palette_have_distinct_targets() {
+        let mut app = ui_workspace_app();
+        app.items = vec![sample_item(1, "First"), sample_item(2, "Second")];
+        app.items_cache.insert(1, app.items.clone());
+        app.lists
+            .push(test_shopping_list(2, "Household", None, None, None, false));
+        app.items_cache.insert(2, Vec::new());
+        let area = Rect::new(0, 0, 120, 40);
+        let layout = ui_layout(area, true);
+        let (list_rect, _) = list_mode_layout(layout.content);
+        let rows = item_rows_area(list_rect);
+        app.detail_scroll = 2;
+        app.handle_mouse(
+            ui_mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                rows.x + 1,
+                rows.y + 1,
+            ),
+            area,
+        )
+        .await
+        .unwrap();
+        assert_eq!(app.selected_item, 1);
+        assert_eq!(app.detail_scroll, 0);
+        app.handle_mouse(
+            ui_mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                rows.x + 1,
+                rows.y + 80,
+            ),
+            area,
+        )
+        .await
+        .unwrap();
+        assert_eq!(app.selected_item, 1);
+        app.handle_mouse(ui_mouse(MouseEventKind::Up(MouseButton::Left), 0, 0), area)
+            .await
+            .unwrap();
+
+        let palette = palette_button_rect(layout.footer);
+        app.handle_mouse(
+            ui_mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                palette.x + 1,
+                palette.y,
+            ),
+            area,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            app.editor.as_ref().map(|editor| editor.mode),
+            Some(EditorMode::Palette)
+        );
+        app.editor = None;
+        app.focus = FocusPane::Lists;
+        let list_rows = item_rows_area(list_panel_rows_area(layout.lists));
+        let panel_rows = list_panel_rows(&app.lists);
+        let row = panel_rows
+            .iter()
+            .position(|row| row.list_index == Some(1))
+            .unwrap();
+        app.handle_mouse(
+            ui_mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                list_rows.x + 1,
+                list_rows.y + row as u16,
+            ),
+            area,
+        )
+        .await
+        .unwrap();
+        assert_eq!(app.selected_list, 1);
+        assert_eq!(app.mode, ViewMode::List);
+        assert_eq!(app.focus, FocusPane::Items);
+        assert!(app.items.is_empty());
+
+        let mut empty = ui_workspace_app();
+        empty
+            .handle_mouse(
+                ui_mouse(
+                    MouseEventKind::Up(MouseButton::Left),
+                    layout.content.x + 1,
+                    layout.content.y + 1,
+                ),
+                area,
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty.status, Some(tr("output-no-items")));
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn mouse_clicks_expand_collapse_and_focus_grouped_editor_fields() {
+        let mut app = ui_workspace_app();
+        app.items = vec![sample_item(1, "Milk")];
+        app.items_cache.insert(1, app.items.clone());
+        app.open_editor().unwrap();
+        app.editor.as_mut().unwrap().expanded_sections.clear();
+        let area = Rect::new(0, 0, 120, 30);
+        let layout = editor_layout(area);
+        let schedule = workspace::editor_display_rows(app.editor.as_ref().unwrap())
+            .iter()
+            .position(|row| {
+                matches!(
+                    row,
+                    workspace::EditorDisplayRow::Section(EditorSection::Schedule)
+                )
+            })
+            .unwrap() as u16;
+        app.handle_editor_mouse(
+            ui_mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                layout.field.x + 1,
+                layout.field.y + schedule,
+            ),
+            area,
+        )
+        .await
+        .unwrap();
+        assert!(app
+            .editor
+            .as_ref()
+            .unwrap()
+            .expanded_sections
+            .contains(&EditorSection::Schedule));
+        assert_eq!(app.editor.as_ref().unwrap().active_field, EditorField::Text);
+
+        let repeat = workspace::editor_display_rows(app.editor.as_ref().unwrap())
+            .iter()
+            .position(|row| {
+                matches!(
+                    row,
+                    workspace::EditorDisplayRow::Field(EditorField::RepeatType)
+                )
+            })
+            .unwrap() as u16;
+        app.handle_editor_mouse(
+            ui_mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                layout.field.x + 1,
+                layout.field.y + repeat,
+            ),
+            area,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            app.editor.as_ref().unwrap().cursor,
+            app.editor.as_ref().unwrap().repeat_type.len()
+        );
+        app.handle_editor_mouse(
+            ui_mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                layout.field.x + 1,
+                layout.field.y + schedule,
+            ),
+            area,
+        )
+        .await
+        .unwrap();
+        assert!(!app
+            .editor
+            .as_ref()
+            .unwrap()
+            .expanded_sections
+            .contains(&EditorSection::Schedule));
+        app.handle_editor_mouse(
+            ui_mouse(MouseEventKind::Moved, layout.field.x, layout.field.y),
+            area,
+        )
+        .await
+        .unwrap();
+        assert!(app.editor.is_some());
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn quick_add_mouse_places_cursor_cancels_outside_and_saves_from_button() {
+        let (api, requests) = api_with_responses(vec![
+            json!({"id": 2, "list_id": 1, "text": "Milk", "is_done": false}).to_string(),
+        ])
+        .await;
+        let mut app = App::new(api);
+        app.beta_consent_pending = false;
+        app.lists = vec![test_list()];
+        app.open_quick_add().unwrap();
+        app.editor.as_mut().unwrap().text = "Milk".to_string();
+        app.editor.as_mut().unwrap().cursor = 0;
+        let area = Rect::new(0, 0, 100, 24);
+        let (outer, input, save) = workspace::quick_add_layout(area);
+        app.handle_editor_mouse(
+            ui_mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                input.x + 1,
+                input.y,
+            ),
+            area,
+        )
+        .await
+        .unwrap();
+        assert_eq!(app.editor.as_ref().unwrap().cursor, 4);
+        app.handle_editor_mouse(
+            ui_mouse(MouseEventKind::Down(MouseButton::Left), save.x + 1, save.y),
+            area,
+        )
+        .await
+        .unwrap();
+        app.settle_operation(app.next_operation_id).await.unwrap();
+        assert!(app.editor.is_none());
+        assert_eq!(app.items[0].id, 2);
+        assert_eq!(
+            requests.await.unwrap(),
+            vec!["POST /api/lists/1/items HTTP/1.1"]
+        );
+
+        app.open_quick_add().unwrap();
+        app.handle_editor_mouse(
+            ui_mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                outer.right() + 1,
+                outer.bottom() + 1,
+            ),
+            area,
+        )
+        .await
+        .unwrap();
+        assert!(app.confirmation.is_some());
+        app.handle_confirmation_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+        assert!(app.editor.is_none());
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn editor_navigation_and_choices_use_visible_state_names_and_saved_defaults() {
+        let mut app = ui_workspace_app();
+        app.items = vec![sample_item(1, "Milk")];
+        app.open_editor().unwrap();
+        for code in [
+            KeyCode::Down,
+            KeyCode::Up,
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::Home,
+        ] {
+            app.handle_navigation_key(ui_key(code)).await.unwrap();
+        }
+        assert!(app.editor.is_some());
+
+        app.lists[0].states = Some(vec![
+            ApiListState {
+                name: Some(" Todo ".to_string()),
+                color: None,
+                is_done: Some(false),
+            },
+            ApiListState {
+                name: Some("Doing".to_string()),
+                color: None,
+                is_done: Some(false),
+            },
+            ApiListState {
+                name: Some("Complete".to_string()),
+                color: None,
+                is_done: Some(true),
+            },
+        ]);
+        app.open_add_editor().unwrap();
+        let editor = app.editor.as_mut().unwrap();
+        assert_eq!(editor.progress, "Todo");
+        editor.active_field = EditorField::Progress;
+        editor.expanded_sections.insert(EditorSection::Organization);
+        app.handle_grouped_editor_key(ui_key(KeyCode::Right))
+            .await
+            .unwrap();
+        assert_eq!(app.editor.as_ref().unwrap().progress, "Doing");
+        app.handle_grouped_editor_key(ui_key(KeyCode::Right))
+            .await
+            .unwrap();
+        assert_eq!(app.editor.as_ref().unwrap().progress, "Complete");
+        app.handle_grouped_editor_key(ui_key(KeyCode::Left))
+            .await
+            .unwrap();
+        assert_eq!(app.editor.as_ref().unwrap().progress, "Doing");
+
+        app.editor.as_mut().unwrap().active_field = EditorField::RepeatType;
+        app.editor
+            .as_mut()
+            .unwrap()
+            .expanded_sections
+            .insert(EditorSection::Schedule);
+        app.handle_grouped_editor_key(ui_key(KeyCode::Right))
+            .await
+            .unwrap();
+        assert_eq!(
+            app.editor.as_ref().unwrap().repeat_type,
+            tr("tui-repeat-none")
+        );
+        app.handle_grouped_editor_key(ui_key(KeyCode::Right))
+            .await
+            .unwrap();
+        assert_eq!(
+            app.editor.as_ref().unwrap().repeat_type,
+            tr("tui-repeat-weekly")
+        );
+        app.handle_grouped_editor_key(ui_key(KeyCode::Enter))
+            .await
+            .unwrap();
+        assert_eq!(
+            app.editor.as_ref().unwrap().repeat_type,
+            tr("tui-repeat-interval")
+        );
+        app.editor.as_mut().unwrap().active_field = EditorField::RepeatIntervalUnit;
+        app.handle_grouped_editor_key(ui_key(KeyCode::Right))
+            .await
+            .unwrap();
+        assert_eq!(app.editor.as_ref().unwrap().repeat_interval_unit, "day");
+
+        app.editor.as_mut().unwrap().active_field = EditorField::Habit;
+        app.editor
+            .as_mut()
+            .unwrap()
+            .expanded_sections
+            .insert(EditorSection::Health);
+        app.handle_grouped_editor_key(ui_key(KeyCode::Char(' ')))
+            .await
+            .unwrap();
+        assert_eq!(app.editor.as_ref().unwrap().habit, tr("label-on"));
+        app.handle_grouped_editor_key(ui_key(KeyCode::Enter))
+            .await
+            .unwrap();
+        assert_eq!(app.editor.as_ref().unwrap().habit, tr("label-off"));
+        assert_eq!(editor_bool_label(None), "");
+    }
+
+    #[kramli_test_macros::test]
+    fn list_json_merging_applies_list_panel_data_without_resetting_unknown_fields() {
+        let mut list = test_list();
+        merge_list_json(
+            &mut list,
+            &json!({
+                "name": "Updated groceries",
+                "icon": "basket",
+                "color": "#abcdef",
+                "view_mode": "board",
+                "folder_id": 4,
+                "folder_name": "Home",
+                "archived": true,
+                "archive_mode": "until_activity",
+                "states": [{"name": "Open", "is_done": false}],
+                "list_type": "note"
+            }),
+        );
+        assert_eq!(list.name, "Updated groceries");
+        assert_eq!(list.icon.as_deref(), Some("basket"));
+        assert_eq!(list.color.as_deref(), Some("#abcdef"));
+        assert_eq!(list.view_mode.as_deref(), Some("board"));
+        assert_eq!(list.folder_id, Some(4));
+        assert_eq!(list.folder_name.as_deref(), Some("Home"));
+        assert_eq!(list.archived, Some(true));
+        assert_eq!(list.archive_mode.as_deref(), Some("until_activity"));
+        assert_eq!(list.states.as_ref().unwrap().len(), 1);
+        assert!(list.is_note());
+        merge_list_json(&mut list, &Value::Null);
+        merge_list_json(&mut list, &json!([]));
+        assert_eq!(list.name, "Updated groceries");
     }
 }
