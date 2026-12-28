@@ -1517,6 +1517,43 @@ mod tests {
     }
 
     #[kramli_test_macros::tokio_test]
+    async fn clean_acknowledgement_queues_the_latest_revision_without_closing() {
+        let (mut app, requests) = crate::tui::tests::app_with_json_responses(vec![
+            json!({"id": 1, "list_type": "note", "note_version": 2, "note_delta": "[{\"insert\":\"Base\\n\"}]"}),
+            json!({"id": 1, "list_type": "note", "note_version": 3, "note_delta": "[{\"insert\":\"Base!\\n\"}]"}),
+        ])
+        .await;
+        app.note_editor = Some(NoteEditorState::new(1, note_document()));
+        app.save_rich_note_editor_with_close(true);
+        app.note_editor.as_mut().unwrap().saving = false;
+        app.note_editor
+            .as_mut()
+            .unwrap()
+            .handle_key(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::empty()));
+        app.save_rich_note_editor();
+        app.note_editor.as_mut().unwrap().save_again = true;
+        app.save_rich_note_editor_with_close(true);
+        let first_id = pending(&mut app, None);
+        let instance_id = app.note_editor.as_ref().unwrap().instance_id;
+        app.apply_operation_result(
+            first_id,
+            OperationResult::NoteSaved {
+                list_id: 1,
+                editor_instance_id: instance_id,
+                operation_id: 1,
+                submitted_revision: 0,
+                document: note_document(),
+                result: Ok(json!({"id": 1, "list_type": "note", "note_version": 2, "note_delta": "[{\"insert\":\"Base\\n\"}]"})),
+            },
+        );
+        assert!(app.note_editor.as_ref().is_some_and(|editor| editor.saving));
+        assert!(app.pending_operations.contains_key(&2));
+        app.settle_operation(2).await.unwrap();
+        assert!(app.note_editor.is_none());
+        assert!(requests.await.unwrap().len() >= 2);
+    }
+
+    #[kramli_test_macros::tokio_test]
     async fn operation_starters_cover_validation_and_member_summary() {
         let (mut app, requests) = crate::tui::tests::app_with_json_responses(vec![
             json!({"id": 1, "list_id": 1, "text": "task", "is_done": true}),
