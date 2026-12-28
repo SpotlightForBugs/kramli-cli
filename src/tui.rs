@@ -3848,9 +3848,7 @@ impl App {
                 Ok(())
             }
             FooterAction::ListSettings => {
-                if self.focus == FocusPane::Lists {
-                    self.open_list_settings();
-                }
+                self.open_list_settings();
                 Ok(())
             }
             FooterAction::Help => {
@@ -19633,12 +19631,13 @@ mod existing_tests {
     }
 
     #[kramli_test_macros::tokio_test]
-    async fn list_settings_footer_only_opens_for_the_lists_pane() {
+    async fn list_settings_footer_opens_from_the_items_pane() {
         let mut app = ui_workspace_app();
         app.trigger_footer_action(FooterAction::ListSettings)
             .await
             .unwrap();
-        assert!(app.list_settings.is_none());
+        assert!(app.list_settings.is_some());
+        app.list_settings = None;
         app.focus = FocusPane::Lists;
         app.trigger_footer_action(FooterAction::ListSettings)
             .await

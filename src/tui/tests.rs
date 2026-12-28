@@ -116,6 +116,44 @@ async fn runtime_routes_input_to_the_active_editor_and_reports_errors() {
 }
 
 #[kramli_test_macros::tokio_test]
+async fn list_settings_shortcut_and_palette_work_from_the_items_pane() {
+    let mut app = test_app();
+    app.beta_consent_pending = false;
+    app.folders_loaded = true;
+    app.lists = vec![test_list()];
+    app.focus = FocusPane::Items;
+
+    handle_runtime_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('S'), KeyModifiers::SHIFT),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        app.list_settings.as_ref().and_then(|state| state.list_id),
+        Some(1)
+    );
+    assert_eq!(app.focus, FocusPane::Items);
+    app.handle_list_settings_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()));
+
+    app.open_palette();
+    let palette = app.editor.as_mut().unwrap().palette.as_mut().unwrap();
+    palette.selected = palette
+        .matching_actions(&app.key_bindings)
+        .iter()
+        .position(|action| *action == FooterAction::ListSettings)
+        .unwrap();
+    app.handle_grouped_editor_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()))
+        .await
+        .unwrap();
+    assert!(app.editor.is_none());
+    assert_eq!(
+        app.list_settings.as_ref().and_then(|state| state.list_id),
+        Some(1)
+    );
+}
+
+#[kramli_test_macros::tokio_test]
 async fn live_list_and_item_updates_reconcile_local_state_without_debug_ui() {
     let mut app = existing_tests::test_app();
     app.lists = vec![existing_tests::test_list()];
