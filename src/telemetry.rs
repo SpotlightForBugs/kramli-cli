@@ -1428,6 +1428,41 @@ mod tests {
     }
 
     #[kramli_test_macros::test]
+    fn transport_discards_non_event_envelope_items() {
+        for item in [
+            sentry::protocol::EnvelopeItem::SessionUpdate(sentry::protocol::SessionUpdate {
+                session_id: sentry::protocol::Uuid::nil(),
+                distinct_id: None,
+                sequence: None,
+                timestamp: None,
+                started: std::time::SystemTime::now(),
+                init: false,
+                duration: None,
+                status: sentry::protocol::SessionStatus::Ok,
+                errors: 0,
+                attributes: sentry::protocol::SessionAttributes {
+                    release: "test".into(),
+                    environment: None,
+                    ip_address: None,
+                    user_agent: None,
+                },
+            }),
+            sentry::protocol::EnvelopeItem::Attachment(sentry::protocol::Attachment {
+                buffer: b"private attachment".to_vec(),
+                ..Default::default()
+            }),
+        ] {
+            let mut envelope = Envelope::new();
+            envelope.add_item(item);
+            let mut rendered = Vec::new();
+            scrub_envelope(envelope).to_writer(&mut rendered).unwrap();
+            assert!(!String::from_utf8(rendered)
+                .unwrap()
+                .contains("private attachment"));
+        }
+    }
+
+    #[kramli_test_macros::test]
     fn scrub_event_does_not_cover_transaction_protocol_fields() {
         let event = Event {
             message: Some("safe".into()),

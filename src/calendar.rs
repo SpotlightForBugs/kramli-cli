@@ -1817,7 +1817,7 @@ mod tests {
 
     #[kramli_test_macros::tokio_test]
     async fn range_requires_a_resolved_start_and_end_date() {
-        let (api, requests) = api_with_responses(vec![json!({"results": [{"date": null}]})]).await;
+        let (api, requests) = api_with_responses(vec![json!({"results": [{}]})]).await;
         let Err(error) = execute_calendar(&api, range_command()).await else {
             panic!("range should fail without both dates");
         };
@@ -2076,6 +2076,11 @@ mod tests {
         let api = ApiClient::for_tests("http://127.0.0.1:9");
         for (name, arguments) in [
             ("calendar_range", json!({"from": true, "to": "tomorrow"})),
+            ("calendar_range", json!({"from": "today", "to": true})),
+            (
+                "calendar_range",
+                json!({"from": "today", "to": "tomorrow", "include_feeds": 1}),
+            ),
             (
                 "calendar_range",
                 json!({"from": "today", "to": "tomorrow", "include_done": 1}),
@@ -2089,9 +2094,14 @@ mod tests {
             ),
             ("update_item_schedule", json!({"due_date": "2026-12-26"})),
             ("update_item_schedule", json!({"item_id": "bad"})),
+            ("update_item_schedule", json!({"item_id": true})),
             (
                 "update_item_schedule",
                 json!({"item_id": 72, "due_date": true}),
+            ),
+            (
+                "update_item_schedule",
+                json!({"item_id": 72, "planned_time": false}),
             ),
             (
                 "update_item_schedule",
@@ -2120,6 +2130,20 @@ mod tests {
             .unwrap(),
             CalendarCmd::Schedule { item_id: 72, due_date: Some(date), .. } if date == "2026-12-26"
         ));
+    }
+
+    #[kramli_test_macros::test]
+    fn calendar_output_helpers_cover_all_display_variants() {
+        print_calendar_value(&json!({"id": "feed-8"}), CalendarOutput::FeedCreated, false);
+        print_calendar_value(&json!({}), CalendarOutput::FeedUpdated, false);
+        print_calendar_value(&json!({}), CalendarOutput::FeedDeleted, false);
+        print_range(&json!({"events": []}));
+        print_sources(&json!({"sources": []}));
+        print_feeds(&json!({"feeds": []}));
+        let delete = CalendarCmd::Feeds {
+            action: CalendarFeedCmd::Delete { id: 8, yes: false },
+        };
+        assert!(confirm_calendar_delete(&delete, false).is_err());
     }
 
     #[kramli_test_macros::test]

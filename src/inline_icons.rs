@@ -368,6 +368,7 @@ mod tests {
             prepare_for_search_lists(&[]).await;
         })
         .await;
+        assert!(encode_png(&DynamicImage::new_rgba8(4, 4)).is_ok());
         let fallback = encode_sixel(b"invalid");
         assert!(fallback.contains("\x1bP") && fallback.ends_with("\x1b\\"));
         store_sequence_for_test("inline-repeated", Some("cached"));

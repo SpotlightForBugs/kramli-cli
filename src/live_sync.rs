@@ -1201,7 +1201,7 @@ mod tests {
             .expect("reconnection replayed current subscriptions");
     }
 
-    #[tokio::test]
+    #[kramli_test_macros::tokio_test]
     async fn reconnect_shutdown_stops_backoff_without_another_connection() {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await

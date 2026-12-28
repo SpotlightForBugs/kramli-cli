@@ -830,10 +830,25 @@ mod tests {
             renderer.remember(&source);
         }
         assert_eq!(renderer.recent.len(), MAX_CACHED_IMAGES);
-        renderer.remember("pending-new");
-        assert!(renderer.recent.len() <= MAX_CACHED_IMAGES + 1);
+        let (request_sender, request_receiver) = mpsc::channel();
+        renderer.requests = request_sender;
+        renderer.remember("diagram-0");
+        assert!(renderer.recent.len() >= MAX_CACHED_IMAGES);
+        assert!(renderer
+            .recent
+            .iter()
+            .all(|source| renderer.pending.contains_key(source)));
         assert!(renderer.image("another", &picker, area).is_none());
         assert!(!renderer.pending.contains_key("another"));
+        drop(request_receiver);
+        let mut available_worker = MermaidRenderer {
+            requests: renderer.requests.clone(),
+            ..MermaidRenderer::default()
+        };
+        assert!(available_worker
+            .image("unavailable", &picker, area)
+            .is_none());
+        assert!(available_worker.failed("unavailable"));
     }
 
     #[kramli_test_macros::test]
@@ -944,12 +959,40 @@ mod tests {
             assert!(args[1].contains("puppeteer.json"));
             assert!(mermaid_config_arguments().unwrap()[1].contains("config.json"));
         });
-        crate::test_env::with_env_vars(&[("PATH", root.to_str().unwrap())], || {
-            assert_eq!(executable_in_path("chrome"), Some(chrome.clone()));
-        });
+        crate::test_env::with_env_vars(
+            &[(CHROME_ENV, ""), ("PATH", root.to_str().unwrap())],
+            || {
+                assert_eq!(executable_in_path("chrome"), Some(chrome.clone()));
+            },
+        );
         crate::test_env::with_env_vars(&[("PATH", "")], || {
             assert!(executable_in_path("missing-browser").is_none());
         });
+        if cfg!(target_os = "macos") {
+            crate::test_env::with_env_vars(&[(CHROME_ENV, "")], || {
+                if let Some(executable) = chrome_executable() {
+                    assert!(executable.is_file());
+                }
+            });
+        }
+        if cfg!(target_os = "windows") {
+            let suffix = "Google/Chrome/Application/chrome.exe";
+            let program_files = root.join("program-files");
+            let discovered = program_files.join(suffix);
+            std::fs::create_dir_all(discovered.parent().unwrap()).unwrap();
+            std::fs::write(&discovered, b"local browser placeholder").unwrap();
+            crate::test_env::with_env_vars(
+                &[
+                    (CHROME_ENV, ""),
+                    ("PROGRAMFILES", program_files.to_str().unwrap()),
+                    ("PROGRAMFILES(X86)", ""),
+                    ("LOCALAPPDATA", ""),
+                ],
+                || {
+                    assert_eq!(chrome_executable(), Some(discovered.clone()));
+                },
+            );
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -1028,19 +1071,37 @@ mod tests {
     #[kramli_test_macros::test]
     #[cfg(unix)]
     fn executable_returns_only_the_svg_payload() {
-        let script =
-            std::env::temp_dir().join(format!("kramli-mermaid-test-{}", std::process::id()));
-        std::fs::write(&script, "#!/bin/sh\ncat >/dev/null\nprintf '<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"2\" height=\"2\"></svg>'\n")
+        let root =
+            std::env::temp_dir().join(format!("kramli-mermaid-success-{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("successful renderer fixture");
+        let script = root.join("renderer.sh");
+        std::fs::write(&script, "#!/bin/sh\ncat >/dev/null\nprintf 'renderer log\\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"2\" height=\"2\"></svg>'\n")
             .expect("mock renderer");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let svg = render_with_executable(&script, "flowchart LR\nA-->B").expect("SVG output");
-        assert!(svg.starts_with(b"<svg"));
-        let image = rasterize_svg(&svg).expect("SVG rasterization");
-        assert_eq!((image.width(), image.height()), (2, 2));
-        let _ = std::fs::remove_file(script);
+        crate::test_env::with_env_vars(
+            &[
+                (COMMAND_ENV, script.to_str().unwrap()),
+                (CONFIG_ENV, root.to_str().unwrap()),
+                (PUPPETEER_ENV, root.to_str().unwrap()),
+            ],
+            || {
+                let svg = render_with_mermaid_cli("flowchart LR\nA-->B").expect("SVG output");
+                assert!(svg.starts_with(b"<svg"));
+                let image = rasterize_svg(&svg).expect("SVG rasterization");
+                assert_eq!((image.width(), image.height()), (2, 2));
+                assert!(render_request(
+                    "flowchart LR\nA-->B",
+                    Rect::new(0, 0, 4, 2),
+                    &Picker::halfblocks(),
+                    None
+                )
+                .is_ok());
+            },
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 }

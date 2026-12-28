@@ -407,6 +407,10 @@ mod tests {
             Err(error) => error,
         };
         assert!(error.contains("could not create temporary TUI cache"));
+        let temporary = TemporaryCacheFile::create(&directory.0.join("snapshot.json")).unwrap();
+        let temporary_path = temporary.path.clone();
+        drop(temporary);
+        assert!(!temporary_path.exists());
     }
 
     #[kramli_test_macros::tokio_test]

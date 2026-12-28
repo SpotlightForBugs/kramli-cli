@@ -240,6 +240,9 @@ mod tests {
         assert!(renderer.images.len() <= MAX_IMAGES);
         renderer.pending.clear();
         renderer.refresh();
+        renderer.recent.clear();
+        assert!(!renderer.needs_redraw());
+        assert_eq!(renderer.rendered_count(), renderer.images.len());
     }
 
     #[kramli_test_macros::test]

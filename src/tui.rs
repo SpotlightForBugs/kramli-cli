@@ -13198,6 +13198,28 @@ mod existing_tests {
                 editor.active_field = field;
                 terminal.draw(|frame| draw_editor(frame, &editor)).unwrap();
             }
+            for mode in [
+                EditorMode::Create,
+                EditorMode::Note,
+                EditorMode::Comment,
+                EditorMode::Filter,
+                EditorMode::Attachment,
+                EditorMode::QuickAdd,
+                EditorMode::Palette,
+                EditorMode::FolderName,
+            ] {
+                editor.mode = mode;
+                terminal.draw(|frame| draw_editor(frame, &editor)).unwrap();
+            }
+            editor.mode = EditorMode::Edit;
+            render_editor_field(
+                &mut terminal.get_frame(),
+                Rect::new(0, 0, 20, 3),
+                EditorField::Text,
+                &editor,
+            );
+            let link_lines = link_preview_lines(&[], 0);
+            assert_eq!(note_link_preview_index_at_line(&link_lines, 0), None);
             ..EditorState::blank(EditorMode::Edit, Some(1))
         });
     }

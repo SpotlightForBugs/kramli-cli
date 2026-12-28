@@ -602,6 +602,10 @@ mod tests {
 
                 assert!(prompts.is_empty());
                 assert!(!saved_icons_prompt_seen(&prompts));
+                assert!(saved_icons_prompt_seen(&[(
+                    "2,078 Bootstrap icons".into(),
+                    true
+                )]));
                 let saved = Config::load();
                 assert!(saved.telemetry_enabled());
             },
