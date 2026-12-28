@@ -1,0 +1,43 @@
+{
+  "name": "bootstrap-icons",
+  "version": "1.13.2",
+  "description": "Official open source SVG icon library for Bootstrap",
+  "author": "mdo",
+  "license": "MIT",
+  "homepage": "https://icons.getbootstrap.com/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/twbs/icons.git"
+  },
+  "bugs": {
+    "url": "https://github.com/twbs/icons/issues"
+  },
+  "funding": [
+    {
+      "type": "github",
+      "url": "https://github.com/sponsors/twbs"
+    },
+    {
+      "type": "opencollective",
+      "url": "https://opencollective.com/bootstrap"
+    }
+  ],
+  "keywords": [
+    "bootstrap",
+    "icons",
+    "svg",
+    "font",
+    "sprite",
+    "woff",
+    "woff2"
+  ],
+  "style": "font/bootstrap-icons.css",
+  "sass": "font/bootstrap-icons.scss",
+  "types": "font/bootstrap-icons.ts",
+  "files": [
+    "icons/*.svg",
+    "bootstrap-icons.svg",
+    "font",
+    "!.DS_Store"
+  ]
+}

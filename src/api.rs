@@ -72,6 +72,11 @@ impl ApiClient {
         &self.base_url
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn live_connection_details(&self) -> (String, String) {
+        (self.base_url.clone(), self.api_key.clone())
+    }
+
     /// Build an API client from persisted configuration and keychain credentials.
     pub(crate) fn new(config: &Config) -> Result<Self, String> {
         #[cfg(test)]
@@ -262,20 +267,37 @@ impl ApiClient {
 
     async fn send_with_retry<F>(
         &self,
+        build_request: F,
+        span: Option<&telemetry::TraceSpan>,
+    ) -> Result<Response, String>
+    where
+        F: FnMut() -> reqwest::RequestBuilder,
+    {
+        self.send_with_retry_policy(build_request, span, true).await
+    }
+
+    async fn send_with_retry_policy<F>(
+        &self,
         mut build_request: F,
         span: Option<&telemetry::TraceSpan>,
+        retry_transient: bool,
     ) -> Result<Response, String>
     where
         F: FnMut() -> reqwest::RequestBuilder,
     {
         let mut attempt = 0;
         let mut wait_ms = 0_u128;
+        #[cfg(test)]
+        tokio::task::yield_now().await;
         loop {
             wait_ms = wait_ms.saturating_add(self.wait_for_rate_limit().await);
             let resp = match build_request().send().await {
                 Ok(resp) => resp,
                 Err(e) => {
-                    if attempt < MAX_TRANSIENT_RETRIES && Self::is_transient_transport_error(&e) {
+                    if retry_transient
+                        && attempt < MAX_TRANSIENT_RETRIES
+                        && Self::is_transient_transport_error(&e)
+                    {
                         attempt += 1;
                         let delay = Duration::from_millis(150_u64.saturating_mul(attempt as u64));
                         tokio::time::sleep(delay).await;
@@ -626,6 +648,7 @@ impl ApiClient {
             retry_after_seconds: Self::retry_after_seconds(headers),
             server_message: Some(server_message),
             rendered: rendered.clone(),
+            payload: serde_json::from_slice::<Value>(body).ok(),
         });
         rendered
     }
@@ -869,6 +892,61 @@ impl ApiClient {
         result
     }
 
+    /// PUT a note and retain its structured conflict response with the result.
+    pub(crate) async fn put_note<B: Serialize>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<Value, (String, Option<Value>)> {
+        let span = self.request_span("PUT", path);
+        let url = self.url(path);
+        let headers = self.headers();
+        let payload = serde_json::to_value(body).map_err(|error| (error.to_string(), None))?;
+        let response = self
+            .send_with_retry(
+                || {
+                    self.client
+                        .put(&url)
+                        .headers(headers.clone())
+                        .json(&payload)
+                },
+                Some(&span),
+            )
+            .await;
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                span.set_status(false);
+                span.finish();
+                return Err((error, None));
+            }
+        };
+        let status = response.status();
+        self.finish_response_span(&span, "PUT", path, status.as_u16());
+        let headers = response.headers().clone();
+        let text = response.text().await.unwrap_or_default();
+        let result = if status.is_success() {
+            serde_json::from_str(&text).map_err(|error| {
+                (
+                    tr_args(
+                        "api-parse-response-error",
+                        &[
+                            ("error", error.to_string()),
+                            ("body", format!("[{} bytes]", text.len())),
+                        ],
+                    ),
+                    None,
+                )
+            })
+        } else {
+            let payload = serde_json::from_str(&text).ok();
+            Err((Self::api_error(status, &headers, text.as_bytes()), payload))
+        };
+        span.set_status(result.is_ok());
+        span.finish();
+        result
+    }
+
     /// Send an authenticated PUT request with a JSON body.
     pub(crate) async fn put<B: Serialize, T: DeserializeOwned>(
         &self,
@@ -901,6 +979,64 @@ impl ApiClient {
         };
         self.finish_response_span(&span, "PUT", path, resp.status().as_u16());
         let result = Self::handle(resp, Some(&span)).await;
+        span.set_status(result.is_ok());
+        span.finish();
+        result
+    }
+
+    /// PATCH an item schedule and retain its structured conflict response.
+    pub(crate) async fn patch_item_schedule<B: Serialize>(
+        &self,
+        item_id: i64,
+        body: &B,
+    ) -> Result<Value, (String, Option<Value>)> {
+        let path = format!("/items/{item_id}/schedule");
+        let span = self.request_span("PATCH", &path);
+        let url = self.url(&path);
+        let headers = self.headers();
+        let payload = serde_json::to_value(body).map_err(|error| (error.to_string(), None))?;
+        span.set_data_i64("api.request_bytes", metric_i64(payload.to_string().len()));
+        let response = self
+            .send_with_retry_policy(
+                || {
+                    self.client
+                        .patch(&url)
+                        .headers(headers.clone())
+                        .json(&payload)
+                },
+                Some(&span),
+                payload.get("series_scope").and_then(Value::as_str) != Some("one"),
+            )
+            .await;
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                span.set_status(false);
+                span.finish();
+                return Err((error, None));
+            }
+        };
+        let status = response.status();
+        self.finish_response_span(&span, "PATCH", &path, status.as_u16());
+        let headers = response.headers().clone();
+        let text = response.text().await.unwrap_or_default();
+        let result = if status.is_success() {
+            serde_json::from_str(&text).map_err(|error| {
+                (
+                    tr_args(
+                        "api-parse-response-error",
+                        &[
+                            ("error", error.to_string()),
+                            ("body", format!("[{} bytes]", text.len())),
+                        ],
+                    ),
+                    None,
+                )
+            })
+        } else {
+            let payload = serde_json::from_str(&text).ok();
+            Err((Self::api_error(status, &headers, text.as_bytes()), payload))
+        };
         span.set_status(result.is_ok());
         span.finish();
         result
@@ -1617,6 +1753,34 @@ mod tests {
     }
 
     #[kramli_test_macros::tokio_test]
+    async fn put_note_preserves_success_conflict_and_invalid_response_contracts() {
+        let (api, server) = api_with_responses(vec![
+            TestResponse::json(json!({"id": 1, "note_version": 2, "note_delta": "[]"})),
+            TestResponse::status(
+                409,
+                br#"{"error":"conflict","note_version":3,"note_delta":"[]"}"#.to_vec(),
+            ),
+            TestResponse::bytes(b"not json".to_vec()),
+            TestResponse::status(500, b"unavailable".to_vec()),
+        ])
+        .await;
+        let updated = api
+            .put_note("/lists/1", &json!({"note_delta": "[]"}))
+            .await
+            .unwrap();
+        assert_eq!(updated["note_version"], 2);
+        let (_, conflict) = api.put_note("/lists/1", &json!({})).await.unwrap_err();
+        assert_eq!(conflict.unwrap()["note_version"], 3);
+        assert!(api.put_note("/lists/1", &json!({})).await.is_err());
+        let (_, conflict) = api.put_note("/lists/1", &json!({})).await.unwrap_err();
+        assert!(conflict.is_none());
+        server.await.expect("server finished");
+        let offline = test_client("http://127.0.0.1:1");
+        let (_, conflict) = offline.put_note("/lists/1", &json!({})).await.unwrap_err();
+        assert!(conflict.is_none());
+    }
+
+    #[kramli_test_macros::tokio_test]
     async fn api_network_errors_record_network_code_for_json_output() {
         let api = test_client("http://127.0.0.1:1");
         crate::error_report::clear();
@@ -1830,7 +1994,7 @@ GdzaWItrbfAg0TSf4sxw5mkc4g==\n\
                 ("CURL_CA_BUNDLE", ""),
                 ("REQUESTS_CA_BUNDLE", ""),
             ],
-            || ApiClient::extra_root_certificates(),
+            ApiClient::extra_root_certificates,
         );
         let _ = std::fs::remove_file(&path);
         assert_eq!(loaded.len(), 1);
@@ -1959,6 +2123,44 @@ GdzaWItrbfAg0TSf4sxw5mkc4g==\n\
             .expect("retried request should succeed");
         assert!(got["ok"].as_bool().unwrap_or(false));
         handle.await.expect("server finished");
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn detach_schedule_does_not_retry_a_committed_request() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test server");
+        let addr = listener.local_addr().expect("test server address");
+        let base_url = format!("http://{addr}");
+        let ready = crate::test_env::register_mock_server(base_url.clone());
+        let handle = tokio::spawn(async move {
+            let _ = ready.await;
+            let mut stream = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .expect("one detach request")
+                .expect("accept request")
+                .0;
+            let mut buffer = [0_u8; 4096];
+            let _ = stream.read(&mut buffer).await.expect("read request");
+            drop(stream);
+        });
+        let api = test_client(&base_url);
+        let result = api
+            .patch_item_schedule(
+                42,
+                &json!({
+                    "base_revision": 3,
+                    "planned_date": "2027-01-12",
+                    "occurrence_date": "2027-01-10",
+                    "series_scope": "one"
+                }),
+            )
+            .await;
+        assert!(result.is_err(), "an ambiguous detach must not be repeated");
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("only one detach request is accepted")
+            .expect("server should finish");
     }
 
     #[kramli_test_macros::tokio_test]

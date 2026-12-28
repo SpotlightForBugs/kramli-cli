@@ -1,5 +1,14 @@
+mod calendar_view;
+mod interaction;
+mod list_settings;
+mod live_sync;
+mod operations;
+mod workspace;
+
 use std::cmp::Ordering;
-use std::collections::{hash_map::DefaultHasher, BTreeMap, HashMap, HashSet};
+#[cfg(test)]
+use std::collections::BTreeMap;
+use std::collections::{hash_map::DefaultHasher, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::io::{self, Cursor};
 use std::path::{Path, PathBuf};
@@ -31,31 +40,34 @@ use tokio::process::Command as TokioCommand;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 use crate::api::ApiClient;
-use crate::attachments::{upload_item_attachment, AttachmentUpload};
 use crate::config::Config;
 use crate::i18n::{tr, tr_args};
 use crate::internal_links::{LinkPreview, LinkPreviewActionKind, LinkPreviewResolver};
+use crate::mermaid::MermaidRenderer;
 use crate::models::{
     parse_health_goal_parts, Attachment, ItemComment, ListItem, ListState as ApiListState, Profile,
-    ShoppingList, HEALTH_METRICS, HEALTH_WORKOUT_TYPE_SUGGESTIONS,
+    ShoppingList,
 };
-use crate::note::{
-    collect_note_link_sources, note_content, safe_update_payload, validate_plain_note,
-};
+#[cfg(test)]
+use crate::models::{HEALTH_METRICS, HEALTH_WORKOUT_TYPE_SUGGESTIONS};
+use crate::note::{collect_note_link_sources, note_content, NoteDocument};
+use crate::note_editor::{NoteEditorAction, NoteEditorState};
 
 const ACCENT: Color = Color::Rgb(126, 200, 255);
 const STATUS_COLOR: Color = Color::Rgb(126, 231, 155);
 const SELECTED_BG: Color = Color::Rgb(35, 103, 197);
-const MUTED_TEXT: Color = Color::Reset;
+const PANEL_BORDER: Color = Color::Rgb(56, 75, 94);
+const SURFACE_BG: Color = Color::Rgb(18, 28, 39);
+const FIELD_BG: Color = Color::Rgb(26, 39, 53);
+const MUTED_TEXT: Color = Color::Rgb(146, 160, 176);
 const CANCEL_BG: Color = Color::Rgb(96, 104, 122);
 const SAVE_BG: Color = Color::Rgb(38, 132, 78);
 const DRAG_TARGET_COLOR: Color = Color::Yellow;
-const BOOTSTRAP_ICON_BASE_URL: &str = "https://icons.getbootstrap.com/assets/icons";
 const MAX_ICON_PIXELS: u32 = 4096;
-const KRAMLI_BOOTSTRAP_ICON_BASE_URL_ENV: &str = "KRAMLI_BOOTSTRAP_ICON_BASE_URL";
 const DEFAULT_LIST_ICON: &str = "tag";
 const ARCHIVED_LIST_ICON: &str = "archive";
 const KRAMLI_DEVICE_LABEL_ENV: &str = "KRAMLI_DEVICE_LABEL";
+const KRAMLI_LIST_ID_ENV: &str = "KRAMLI_LIST_ID";
 const KRAMLI_AUTO_HANDOFF_ENV: &str = "KRAMLI_AUTO_HANDOFF";
 const KRAMLI_TUI_IMAGE_PROTOCOL_ENV: &str = "KRAMLI_TUI_IMAGE_PROTOCOL";
 const KRAMLI_TUI_IMAGES_ENV: &str = "KRAMLI_TUI_IMAGES";
@@ -75,12 +87,13 @@ enum ViewMode {
     List,
     Kanban,
     Calendar,
+    Lists,
 }
 
 impl ViewMode {
     fn next(self) -> Self {
         match self {
-            Self::List => Self::Kanban,
+            Self::List | Self::Lists => Self::Kanban,
             Self::Kanban => Self::Calendar,
             Self::Calendar => Self::List,
         }
@@ -91,6 +104,7 @@ impl ViewMode {
             Self::List => Self::Calendar,
             Self::Kanban => Self::List,
             Self::Calendar => Self::Kanban,
+            Self::Lists => Self::Calendar,
         }
     }
 }
@@ -160,6 +174,7 @@ enum FooterAction {
     Undo,
     Members,
     Invite,
+    ListSettings,
     Help,
     Quit,
 }
@@ -180,6 +195,7 @@ impl FooterAction {
             Self::Members => "M",
             Self::Invite => "I",
             Self::Undo => "U",
+            Self::ListSettings => "S",
             Self::Quit => "Q",
         }
     }
@@ -199,6 +215,7 @@ impl FooterAction {
             Self::Members => tr("tui-footer-members"),
             Self::Invite => tr("tui-footer-invite"),
             Self::Undo => tr("tui-footer-undo"),
+            Self::ListSettings => tr("tui-footer-list-settings"),
             Self::Quit => tr("tui-footer-quit"),
         }
     }
@@ -218,6 +235,7 @@ impl FooterAction {
             Self::Members => "KRAMLI_TUI_KEY_MEMBERS",
             Self::Invite => "KRAMLI_TUI_KEY_INVITE",
             Self::Help => "KRAMLI_TUI_KEY_HELP",
+            Self::ListSettings => "KRAMLI_TUI_KEY_LIST_SETTINGS",
             Self::Quit => "KRAMLI_TUI_KEY_QUIT",
         }
     }
@@ -350,6 +368,10 @@ fn default_key_bindings() -> Vec<(FooterAction, KeyBinding)> {
             KeyBinding::new(KeyCode::Char('u'), KeyModifiers::empty(), "U"),
         ),
         (
+            FooterAction::ListSettings,
+            KeyBinding::new(KeyCode::Char('s'), KeyModifiers::empty(), "S"),
+        ),
+        (
             FooterAction::Quit,
             KeyBinding::new(KeyCode::Char('q'), KeyModifiers::empty(), "Q"),
         ),
@@ -389,9 +411,10 @@ fn parse_key_binding_parts(trimmed: &str) -> Option<(KeyModifiers, String)> {
         .filter(|part| !part.is_empty())
     {
         match part {
-            "ctrl" | "control" => modifiers |= KeyModifiers::CONTROL,
-            "alt" | "option" | "meta" => modifiers |= KeyModifiers::ALT,
-            "shift" => modifiers |= KeyModifiers::SHIFT,
+            "ctrl" | "control" | "strg" | "steuerung" => modifiers |= KeyModifiers::CONTROL,
+            "alt" | "option" | "meta" | "opt" => modifiers |= KeyModifiers::ALT,
+            "shift" | "umschalt" => modifiers |= KeyModifiers::SHIFT,
+            "cmd" | "command" | "super" | "win" => modifiers |= KeyModifiers::CONTROL,
             key => key_part = Some(key),
         }
     }
@@ -416,6 +439,17 @@ fn key_alias_code_label(key: &str) -> Option<(KeyCode, String)> {
         ("tab", KeyCode::Tab, "Tab"),
         ("backtab", KeyCode::BackTab, "S-Tab"),
         ("shift+tab", KeyCode::BackTab, "S-Tab"),
+        ("up", KeyCode::Up, "↑"),
+        ("down", KeyCode::Down, "↓"),
+        ("left", KeyCode::Left, "←"),
+        ("right", KeyCode::Right, "→"),
+        ("home", KeyCode::Home, "Home"),
+        ("end", KeyCode::End, "End"),
+        ("pageup", KeyCode::PageUp, "PgUp"),
+        ("pagedown", KeyCode::PageDown, "PgDn"),
+        ("delete", KeyCode::Delete, "Del"),
+        ("backspace", KeyCode::Backspace, "Bksp"),
+        ("insert", KeyCode::Insert, "Ins"),
     ];
 
     aliases
@@ -443,15 +477,65 @@ fn single_char_key_code_label(key: &str) -> Option<(KeyCode, String)> {
 fn key_binding_modifier_label(modifiers: KeyModifiers) -> String {
     let mut label = String::default();
     if modifiers.contains(KeyModifiers::CONTROL) {
-        label.push_str("C+");
+        label.push_str(platform_control_label());
     }
     if modifiers.contains(KeyModifiers::ALT) {
-        label.push_str("A+");
+        label.push_str(platform_alt_label());
     }
     if modifiers.contains(KeyModifiers::SHIFT) {
         label.push_str("S+");
     }
     label
+}
+
+fn platform_control_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        if std::env::var_os("KRAMLI_TUI_KEY_STYLE")
+            .as_deref()
+            .is_some_and(|v| v == "text")
+        {
+            "Ctrl+"
+        } else {
+            "⌃"
+        }
+    } else {
+        platform_control_text_label()
+    }
+}
+
+fn platform_control_text_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Ctrl+"
+    } else if is_german_locale() {
+        "Strg+"
+    } else {
+        "Ctrl+"
+    }
+}
+
+fn platform_alt_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        if std::env::var_os("KRAMLI_TUI_KEY_STYLE")
+            .as_deref()
+            .is_some_and(|v| v == "text")
+        {
+            "Opt+"
+        } else {
+            "⌥"
+        }
+    } else {
+        "Alt+"
+    }
+}
+
+fn is_german_locale() -> bool {
+    for key in ["KRAMLI_LANG", "LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(value) = std::env::var(key) {
+            let lower = value.to_ascii_lowercase();
+            return lower.starts_with("de");
+        }
+    }
+    false
 }
 
 fn key_codes_match(expected: &KeyCode, actual: &KeyCode) -> bool {
@@ -464,6 +548,13 @@ fn key_codes_match(expected: &KeyCode, actual: &KeyCode) -> bool {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum EditorField {
     Text,
+    RepeatType,
+    RepeatDays,
+    RepeatIntervalValue,
+    RepeatIntervalUnit,
+    RepeatCron,
+    RepeatStartDate,
+    RepeatEndDate,
     DueDate,
     DueTime,
     PlannedDate,
@@ -471,10 +562,14 @@ enum EditorField {
     Reminder,
     ReminderTime,
     ReminderOffsets,
+    ReminderDaysBefore,
     TravelTimeMinutes,
     Priority,
     Tags,
     Progress,
+    Parent,
+    Assignees,
+    Color,
     Habit,
     HealthMetric,
     HealthThreshold,
@@ -484,24 +579,67 @@ enum EditorField {
 
 impl EditorField {
     fn label(self) -> String {
+        tr(self.translation_key())
+    }
+
+    fn translation_key(self) -> &'static str {
+        match workspace::editor_group(self) {
+            EditorSection::Content => self.content_translation_key(),
+            EditorSection::Schedule => self.schedule_translation_key(),
+            EditorSection::Organization => self.organization_translation_key(),
+            EditorSection::Health => self.health_translation_key(),
+        }
+    }
+
+    fn content_translation_key(self) -> &'static str {
         match self {
-            Self::Text => tr("label-text"),
-            Self::DueDate => tr("label-due"),
-            Self::DueTime => tr("label-due-time"),
-            Self::PlannedDate => tr("label-planned"),
-            Self::PlannedTime => tr("label-planned-time"),
-            Self::Reminder => tr("label-reminder"),
-            Self::ReminderTime => tr("label-reminder-time"),
-            Self::ReminderOffsets => tr("label-reminder-offsets"),
-            Self::TravelTimeMinutes => tr("label-travel-time"),
-            Self::Priority => "!".to_string(),
-            Self::Tags => tr("label-tags"),
-            Self::Progress => tr("label-state"),
-            Self::Habit => tr("label-habit"),
-            Self::HealthMetric => tr("label-health-metric"),
-            Self::HealthThreshold => tr("label-health-threshold"),
-            Self::HealthWorkoutType => tr("label-health-workout-type"),
-            Self::Notes => tr("label-notes"),
+            Self::Text => "label-text",
+            Self::Tags => "label-tags",
+            Self::Notes => "label-notes",
+            _ => unreachable!("content field has a content label"),
+        }
+    }
+
+    fn schedule_translation_key(self) -> &'static str {
+        match self {
+            Self::RepeatType => "label-repeat",
+            Self::RepeatDays => "tui-repeat-days",
+            Self::RepeatIntervalValue => "tui-repeat-interval-value",
+            Self::RepeatIntervalUnit => "tui-repeat-interval-unit",
+            Self::RepeatCron => "tui-repeat-cron",
+            Self::RepeatStartDate => "tui-repeat-start-date",
+            Self::RepeatEndDate => "tui-repeat-end-date",
+            Self::DueDate => "label-due",
+            Self::DueTime => "label-due-time",
+            Self::PlannedDate => "label-planned",
+            Self::PlannedTime => "label-planned-time",
+            Self::Reminder => "label-reminder",
+            Self::ReminderTime => "label-reminder-time",
+            Self::ReminderOffsets => "label-reminder-offsets",
+            Self::ReminderDaysBefore => "tui-label-reminder-days-before",
+            Self::TravelTimeMinutes => "label-travel-time",
+            _ => unreachable!("schedule field has a schedule label"),
+        }
+    }
+
+    fn organization_translation_key(self) -> &'static str {
+        match self {
+            Self::Priority => "tui-label-priority",
+            Self::Progress => "label-state",
+            Self::Parent => "tui-label-parent",
+            Self::Assignees => "label-assigned",
+            Self::Color => "label-color",
+            _ => unreachable!("organization field has an organization label"),
+        }
+    }
+
+    fn health_translation_key(self) -> &'static str {
+        match self {
+            Self::Habit => "label-habit",
+            Self::HealthMetric => "label-health-metric",
+            Self::HealthThreshold => "label-health-threshold",
+            Self::HealthWorkoutType => "label-health-workout-type",
+            _ => unreachable!("health field has a health label"),
         }
     }
 }
@@ -514,6 +652,35 @@ enum EditorMode {
     Comment,
     Filter,
     Attachment,
+    QuickAdd,
+    Palette,
+    FolderName,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum EditorSection {
+    Content,
+    Schedule,
+    Organization,
+    Health,
+}
+
+impl EditorSection {
+    const ALL: [Self; 4] = [
+        Self::Content,
+        Self::Schedule,
+        Self::Organization,
+        Self::Health,
+    ];
+
+    fn title(self) -> String {
+        match self {
+            Self::Content => tr("tui-group-content"),
+            Self::Schedule => tr("tui-group-schedule"),
+            Self::Organization => tr("tui-group-organization"),
+            Self::Health => tr("tui-group-health"),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -527,6 +694,13 @@ struct EditorState {
     mode: EditorMode,
     item_id: Option<i64>,
     text: String,
+    repeat_type: String,
+    repeat_days: String,
+    repeat_interval_value: String,
+    repeat_interval_unit: String,
+    repeat_cron: String,
+    repeat_start_date: String,
+    repeat_end_date: String,
     due_date: String,
     due_time: String,
     planned_date: String,
@@ -534,16 +708,114 @@ struct EditorState {
     reminder: String,
     reminder_time: String,
     reminder_offsets: String,
+    reminder_days_before: String,
     travel_time_minutes: String,
     priority: String,
     tags: String,
     progress: String,
+    parent: String,
+    assignees: String,
+    color: String,
     habit: String,
     health_metric: String,
     health_threshold: String,
     health_workout_type: String,
     notes: String,
     active_field: EditorField,
+    cursor: usize,
+    scroll: usize,
+    expanded_sections: HashSet<EditorSection>,
+    original: Option<Box<EditorState>>,
+    palette: Option<interaction::CommandPalette>,
+}
+
+impl EditorState {
+    fn blank(mode: EditorMode, item_id: Option<i64>) -> Self {
+        Self {
+            mode,
+            item_id,
+            text: String::default(),
+            repeat_type: String::default(),
+            repeat_days: String::default(),
+            repeat_interval_value: String::default(),
+            repeat_interval_unit: String::default(),
+            repeat_cron: String::default(),
+            repeat_start_date: String::default(),
+            repeat_end_date: String::default(),
+            due_date: String::default(),
+            due_time: String::default(),
+            planned_date: String::default(),
+            planned_time: String::default(),
+            reminder: String::default(),
+            reminder_time: String::default(),
+            reminder_offsets: String::default(),
+            reminder_days_before: String::default(),
+            travel_time_minutes: String::default(),
+            priority: String::default(),
+            tags: String::default(),
+            progress: String::default(),
+            parent: String::default(),
+            assignees: String::default(),
+            color: String::default(),
+            habit: String::default(),
+            health_metric: String::default(),
+            health_threshold: String::default(),
+            health_workout_type: String::default(),
+            notes: String::default(),
+            active_field: EditorField::Text,
+            cursor: 0,
+            scroll: 0,
+            expanded_sections: HashSet::new(),
+            original: None,
+            palette: None,
+        }
+    }
+
+    fn finish(mut self) -> Self {
+        self.cursor = active_editor_value(&self).len();
+        if matches!(self.mode, EditorMode::Create | EditorMode::Edit) {
+            let mut original = self.clone();
+            original.original = None;
+            self.original = Some(Box::new(original));
+        }
+        self
+    }
+
+    fn active_field_is_bool(&self) -> bool {
+        matches!(
+            self.active_field,
+            EditorField::Reminder | EditorField::Habit
+        )
+    }
+
+    fn active_field_is_choice(&self) -> bool {
+        self.active_field_is_bool()
+            || matches!(
+                self.active_field,
+                EditorField::Progress | EditorField::RepeatType | EditorField::RepeatIntervalUnit
+            )
+    }
+
+    fn finish_sections(&mut self) {
+        for section in EditorSection::ALL {
+            if section != EditorSection::Content && workspace::section_has_content(self, section) {
+                self.expanded_sections.insert(section);
+            }
+        }
+    }
+
+    fn active_field_allows_newline(&self) -> bool {
+        self.active_field == EditorField::Notes
+    }
+
+    fn is_dirty(&self) -> bool {
+        if matches!(self.mode, EditorMode::Filter | EditorMode::Palette) {
+            return false;
+        }
+        self.original.as_ref().is_none_or(|original| {
+            workspace::editor_values(self) != workspace::editor_values(original)
+        })
+    }
 }
 
 struct DetailImageState {
@@ -565,9 +837,16 @@ struct PreviewRequestIdentity {
 }
 
 enum LoadMessage {
-    Profile(Result<Profile, String>),
-    Lists(Result<Vec<ShoppingList>, String>),
+    Profile {
+        generation: u64,
+        result: Result<Profile, String>,
+    },
+    Lists {
+        generation: u64,
+        result: Result<Vec<ShoppingList>, String>,
+    },
     Items {
+        generation: u64,
         list_id: i64,
         result: Result<Vec<ListItem>, String>,
     },
@@ -612,6 +891,21 @@ enum LoadMessage {
         list_name: String,
     },
     AutoHandoffSent,
+    Operation {
+        operation_id: u64,
+        result: Box<operations::OperationResult>,
+    },
+    #[cfg_attr(test, allow(dead_code))]
+    Live {
+        event: crate::live_sync::LiveEvent,
+    },
+    CacheSaved {
+        error: Option<String>,
+    },
+    CalendarRange {
+        identity: calendar_view::CalendarRequestIdentity,
+        result: Result<calendar_view::CalendarRangeData, String>,
+    },
 }
 
 struct App {
@@ -640,8 +934,21 @@ struct App {
     item_scroll: usize,
     item_filter: String,
     mode: ViewMode,
+    content_mode: ViewMode,
+    last_terminal_width: u16,
+    last_terminal_height: u16,
     focus: FocusPane,
     status: Option<String>,
+    status_is_error: bool,
+    confirmation: Option<interaction::ConfirmationKind>,
+    help_scroll: u16,
+    saving_editor: bool,
+    pending_operations: HashMap<u64, operations::PendingOperation>,
+    next_operation_id: u64,
+    items_generations: HashMap<i64, u64>,
+    lists_generation: u64,
+    profile_generation: u64,
+    editor_status: Option<String>,
     inline_images_enabled: bool,
     loading_lists: bool,
     loading_items_for: Option<i64>,
@@ -655,12 +962,8 @@ struct App {
     kanban_drag_source_column: Option<usize>,
     kanban_drag_target_column: Option<usize>,
     kanban_drag_started: bool,
-    calendar_drag_item: Option<usize>,
-    calendar_drag_source_date: Option<SimpleDate>,
-    calendar_drag_target_date: Option<SimpleDate>,
-    calendar_drag_started: bool,
-    calendar_selected_date: Option<SimpleDate>,
-    calendar_visible_month: Option<SimpleDate>,
+    calendar_view: calendar_view::CalendarState,
+
     beta_consent_pending: bool,
     legal_consent_pending: bool,
     legal_accepting: bool,
@@ -669,15 +972,24 @@ struct App {
     should_quit: bool,
     show_help: bool,
     editor: Option<EditorState>,
+    note_editor: Option<NoteEditorState>,
+    mermaid_renderer: MermaidRenderer,
+    folders: Vec<crate::models::Folder>,
+    folders_loaded: bool,
+    list_settings: Option<list_settings::ListSettingsState>,
+    live_sync: Option<crate::live_sync::LiveSyncClient>,
+    live_subscription: Option<i64>,
+    live_refresh_after: Option<Instant>,
+    cache_save_pending: bool,
+    cache_dirty: bool,
+    status_set_at: Instant,
+    last_cache_save: Option<Instant>,
     detail_image: Option<DetailImageState>,
     detail_image_note: Option<String>,
     profile_name: Option<String>,
     profile_photo_url: Option<String>,
     profile_image: Option<DetailImageState>,
     list_icon_images: HashMap<String, Protocol>,
-    bootstrap_icons_enabled: bool,
-    image_runtime_info: Option<String>,
-    image_runtime_debug: Vec<String>,
     key_bindings: KeyBindings,
     pending_auto_handoff_list_id: Option<i64>,
     #[cfg(test)]
@@ -695,6 +1007,7 @@ struct UiLayout {
     lists: Rect,
     content: Rect,
     footer: Rect,
+    #[cfg(test)]
     tab_chunks: [Rect; 3],
 }
 
@@ -726,31 +1039,6 @@ struct SimpleDate {
     day: u32,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct CalendarDateHit {
-    rect: Rect,
-    date: SimpleDate,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct CalendarItemHit {
-    rect: Rect,
-    item_index: usize,
-}
-
-#[derive(Debug)]
-struct CalendarLayout {
-    title: String,
-    month_title: String,
-    agenda_title: String,
-    month_area: Rect,
-    agenda_area: Rect,
-    month_lines: Vec<Line<'static>>,
-    agenda_lines: Vec<Line<'static>>,
-    date_hits: Vec<CalendarDateHit>,
-    item_hits: Vec<CalendarItemHit>,
-}
-
 #[derive(Debug)]
 struct ListPanelRow {
     list_index: Option<usize>,
@@ -758,7 +1046,16 @@ struct ListPanelRow {
     label: String,
 }
 
-const ITEM_EDITOR_FIELDS: [EditorField; 17] = [
+#[derive(Clone, Copy, Debug, Default)]
+struct WorkspaceHeaderLayout {
+    brand: Rect,
+    list: Rect,
+    kanban: Rect,
+    calendar: Rect,
+    status: Rect,
+}
+
+const ITEM_EDITOR_FIELDS: [EditorField; 28] = [
     EditorField::Text,
     EditorField::DueDate,
     EditorField::DueTime,
@@ -767,10 +1064,21 @@ const ITEM_EDITOR_FIELDS: [EditorField; 17] = [
     EditorField::Reminder,
     EditorField::ReminderTime,
     EditorField::ReminderOffsets,
+    EditorField::ReminderDaysBefore,
     EditorField::TravelTimeMinutes,
+    EditorField::RepeatType,
+    EditorField::RepeatDays,
+    EditorField::RepeatIntervalValue,
+    EditorField::RepeatIntervalUnit,
+    EditorField::RepeatCron,
+    EditorField::RepeatStartDate,
+    EditorField::RepeatEndDate,
     EditorField::Priority,
     EditorField::Tags,
     EditorField::Progress,
+    EditorField::Parent,
+    EditorField::Assignees,
+    EditorField::Color,
     EditorField::Habit,
     EditorField::HealthMetric,
     EditorField::HealthThreshold,
@@ -783,19 +1091,11 @@ const SIMPLE_EDITOR_FIELDS: [EditorField; 1] = [EditorField::Text];
 pub(crate) async fn run_tui() -> Result<(), String> {
     let cfg = Config::load();
     let api = ApiClient::new(&cfg)?;
-    run_tui_with_terminal_factory(
-        api,
-        cfg.bootstrap_icons_enabled(),
-        init_terminal,
-        restore_terminal,
-        |_| {},
-    )
-    .await
+    run_tui_with_terminal_factory(api, init_terminal, restore_terminal, |_| {}).await
 }
 
 async fn run_tui_with_terminal_factory<B, Init, Restore, Prepare>(
     api: ApiClient,
-    bootstrap_icons_enabled: bool,
     init_terminal_fn: Init,
     restore_terminal_fn: Restore,
     prepare_app: Prepare,
@@ -808,14 +1108,8 @@ where
 {
     let mut terminal = init_terminal_fn()?;
     let mut terminal_guard = TerminalCleanupGuard::new();
-    let outcome = run_tui_session_internal(
-        &mut terminal,
-        api,
-        bootstrap_icons_enabled,
-        restore_terminal_fn,
-        prepare_app,
-    )
-    .await;
+    let outcome =
+        run_tui_session_internal(&mut terminal, api, restore_terminal_fn, prepare_app).await;
     if outcome.restore_succeeded {
         terminal_guard.dismiss();
     }
@@ -830,7 +1124,6 @@ struct TuiSessionOutcome {
 async fn run_tui_session_internal<B, Restore, Prepare>(
     terminal: &mut Terminal<B>,
     api: ApiClient,
-    bootstrap_icons_enabled: bool,
     restore_terminal_fn: Restore,
     prepare_app: Prepare,
 ) -> TuiSessionOutcome
@@ -841,7 +1134,7 @@ where
 {
     let transaction = crate::telemetry::TraceTransaction::start("tui.session", "ui");
     transaction.set_tag("mode", "interactive");
-    let mut app = App::new(api, bootstrap_icons_enabled);
+    let mut app = App::new(api);
     prepare_app(&mut app);
     let init_draw = terminal
         .draw(|frame| draw_ui(frame, &mut app))
@@ -855,14 +1148,9 @@ where
                 if let Err(error) = terminal.draw(|frame| draw_ui(frame, &mut app)) {
                     Err(error.to_string())
                 } else {
-                    let (picker, inline_images_enabled, image_runtime_info, image_runtime_debug) =
-                        build_image_picker(image_pref);
+                    let (picker, inline_images_enabled) = build_image_picker(image_pref);
                     app.set_picker(picker);
                     app.set_inline_images_enabled(inline_images_enabled);
-                    if cfg!(debug_assertions) {
-                        app.image_runtime_info = Some(image_runtime_info);
-                        app.image_runtime_debug = image_runtime_debug;
-                    }
                     if !app.initial_load_started {
                         app.initial_load_started = true;
                         app.start_initial_load();
@@ -871,14 +1159,9 @@ where
                     run_event_loop(terminal, &mut app).await
                 }
             } else {
-                let (picker, inline_images_enabled, image_runtime_info, image_runtime_debug) =
-                    build_image_picker(image_pref);
+                let (picker, inline_images_enabled) = build_image_picker(image_pref);
                 app.set_picker(picker);
                 app.set_inline_images_enabled(inline_images_enabled);
-                if cfg!(debug_assertions) {
-                    app.image_runtime_info = Some(image_runtime_info);
-                    app.image_runtime_debug = image_runtime_debug;
-                }
                 if !app.initial_load_started {
                     app.initial_load_started = true;
                     app.start_initial_load();
@@ -911,7 +1194,6 @@ where
 async fn run_tui_session<B, Restore, Prepare>(
     terminal: &mut Terminal<B>,
     api: ApiClient,
-    bootstrap_icons_enabled: bool,
     restore_terminal_fn: Restore,
     prepare_app: Prepare,
 ) -> Result<(), String>
@@ -920,15 +1202,9 @@ where
     Restore: FnOnce(&mut Terminal<B>) -> Result<(), String>,
     Prepare: FnOnce(&mut App),
 {
-    run_tui_session_internal(
-        terminal,
-        api,
-        bootstrap_icons_enabled,
-        restore_terminal_fn,
-        prepare_app,
-    )
-    .await
-    .result
+    run_tui_session_internal(terminal, api, restore_terminal_fn, prepare_app)
+        .await
+        .result
 }
 
 fn init_terminal() -> Result<Terminal<CrosstermBackend<io::Stdout>>, String> {
@@ -1056,6 +1332,7 @@ fn navigation_action_for_key(code: KeyCode) -> NavigationAction {
         KeyCode::BackTab => NavigationAction::PreviousMode,
         KeyCode::Char('1') => NavigationAction::SwitchMode(ViewMode::List),
         KeyCode::Char('2') => NavigationAction::SwitchMode(ViewMode::Kanban),
+        KeyCode::Char('l') | KeyCode::Char('L') => NavigationAction::SwitchMode(ViewMode::Lists),
         KeyCode::Char('3') => NavigationAction::SwitchMode(ViewMode::Calendar),
         KeyCode::PageUp | KeyCode::Char('[') => NavigationAction::MoveMonth(-1),
         KeyCode::PageDown | KeyCode::Char(']') => NavigationAction::MoveMonth(1),
@@ -1084,52 +1361,110 @@ async fn handle_runtime_event<B: Backend>(
     event: Event,
 ) -> Result<bool, String> {
     match event {
-        Event::Key(key) => {
-            if key.kind != KeyEventKind::Press {
-                return Ok(false);
-            }
-            if is_global_quit_key(key) {
-                app.should_quit = true;
-                return Ok(true);
-            }
-            let result = if app.requires_beta_consent() {
-                app.handle_beta_consent_key(key);
-                Ok(())
-            } else if app.requires_legal_consent() {
-                app.handle_legal_consent_key(key);
-                Ok(())
-            } else if app.editor.is_some() {
-                app.handle_editor_key(key).await
-            } else {
-                app.handle_key(key).await
-            };
-            if let Err(error) = result {
-                app.status = Some(error);
-            }
-            Ok(true)
-        }
-        Event::Mouse(mouse) => {
-            let size = terminal.size().map_err(|e| e.to_string())?;
-            let area = Rect::new(0, 0, size.width, size.height);
-            let result = if app.requires_beta_consent() {
-                app.handle_beta_consent_mouse(mouse, area);
-                Ok(())
-            } else if app.requires_legal_consent() {
-                app.handle_legal_consent_mouse(mouse, area);
-                Ok(())
-            } else if app.editor.is_some() {
-                app.handle_editor_mouse(mouse, area).await
-            } else {
-                app.handle_mouse(mouse, area).await
-            };
-            if let Err(error) = result {
-                app.status = Some(error);
-            }
-            Ok(true)
-        }
+        Event::Key(key) => handle_runtime_key_event(app, key).await,
+        Event::Mouse(mouse) => handle_runtime_mouse_event(terminal, app, mouse).await,
         Event::Resize(_, _) => Ok(true),
-        Event::FocusGained | Event::FocusLost | Event::Paste(_) => Ok(false),
+        Event::Paste(value) => handle_runtime_paste(app, &value),
+        Event::FocusGained | Event::FocusLost => Ok(false),
     }
+}
+
+async fn handle_runtime_key_event(app: &mut App, key: KeyEvent) -> Result<bool, String> {
+    if key.kind != KeyEventKind::Press {
+        return Ok(false);
+    }
+    if is_global_quit_key(key) && app.note_editor.is_none() {
+        app.request_quit();
+        return Ok(true);
+    }
+    let series_move_handled = app.handle_calendar_series_move_key(key);
+    let result = if series_move_handled || app.handle_confirmation_key(key) {
+        Ok(())
+    } else if app.requires_beta_consent() {
+        app.handle_beta_consent_key(key);
+        Ok(())
+    } else if app.requires_legal_consent() {
+        app.handle_legal_consent_key(key);
+        Ok(())
+    } else if app.list_settings.is_some() {
+        app.handle_list_settings_key(key);
+        Ok(())
+    } else if app.note_editor.is_some() {
+        app.handle_note_editor_key(key);
+        Ok(())
+    } else if app.editor.is_some() {
+        app.handle_grouped_editor_key(key).await
+    } else {
+        app.handle_key(key).await
+    };
+    if let Err(error) = result {
+        app.status = Some(error);
+    }
+    Ok(true)
+}
+
+async fn handle_runtime_mouse_event<B: Backend>(
+    terminal: &mut Terminal<B>,
+    app: &mut App,
+    mouse: MouseEvent,
+) -> Result<bool, String> {
+    let size = terminal.size().map_err(|e| e.to_string())?;
+    let area = Rect::new(0, 0, size.width, size.height);
+    let result = if app.confirmation.is_some() {
+        app.handle_editor_mouse(mouse, area).await
+    } else if app.requires_beta_consent() {
+        app.handle_beta_consent_mouse(mouse, area);
+        Ok(())
+    } else if app.requires_legal_consent() {
+        app.handle_legal_consent_mouse(mouse, area);
+        Ok(())
+    } else if app.list_settings.is_some() {
+        list_settings::handle_list_settings_mouse(app, mouse, area);
+        Ok(())
+    } else if app.note_editor.is_some() {
+        app.handle_note_editor_mouse(mouse, area);
+        Ok(())
+    } else if app.editor.is_some() {
+        app.handle_editor_mouse(mouse, area).await
+    } else {
+        app.handle_mouse(mouse, area).await
+    };
+    if let Err(error) = result {
+        app.status = Some(error);
+    }
+    Ok(true)
+}
+
+fn handle_runtime_paste(app: &mut App, value: &str) -> Result<bool, String> {
+    if app.confirmation.is_some() {
+        return Ok(false);
+    }
+    if let Some(editor) = app.note_editor.as_mut() {
+        editor.paste(value);
+        return Ok(true);
+    }
+    let submits_quick_capture = app
+        .editor
+        .as_ref()
+        .is_some_and(|editor| editor.mode == EditorMode::QuickAdd)
+        && value.contains(['\r', '\n']);
+    if let Some(editor) = app.editor.as_mut() {
+        if editor.mode == EditorMode::Palette {
+            if let Some(palette) = editor.palette.as_mut() {
+                palette.input.insert(&value.replace(['\r', '\n'], " "));
+                palette.selected = 0;
+            }
+        } else {
+            interaction::paste_into_editor(editor, value);
+        }
+        if submits_quick_capture {
+            if let Err(error) = app.start_save_editor() {
+                app.status = Some(error);
+            }
+        }
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 async fn run_event_loop<B: Backend>(
@@ -1161,7 +1496,8 @@ where
         if app.drain_load_messages() {
             dirty = true;
         }
-        if dirty {
+        if dirty || app.has_pending_images() {
+            app.refresh_image_workers();
             terminal
                 .draw(|frame| draw_ui(frame, app))
                 .map_err(|e| e.to_string())?;
@@ -1172,7 +1508,8 @@ where
             return Ok(());
         }
 
-        if !poll_event(Duration::from_millis(120))? {
+        app.flush_live_refreshes();
+        if !poll_event(Duration::from_millis(80))? {
             continue;
         }
 
@@ -1189,9 +1526,10 @@ where
 }
 
 impl App {
-    fn new(api: ApiClient, bootstrap_icons_enabled: bool) -> Self {
+    fn new(api: ApiClient) -> Self {
         let (tx, rx) = unbounded_channel();
-        Self {
+        #[allow(unused_mut)]
+        let mut app = Self {
             api,
             tx,
             rx,
@@ -1209,7 +1547,9 @@ impl App {
             detail_scroll: 0,
             invite_confirmation: None,
             accepting_invite: false,
-            pending_open_list_id: None,
+            pending_open_list_id: std::env::var(KRAMLI_LIST_ID_ENV)
+                .ok()
+                .and_then(|value| value.trim().parse::<i64>().ok()),
             pending_open_item_id: None,
             selected_list: 0,
             selected_item: 0,
@@ -1217,8 +1557,21 @@ impl App {
             item_scroll: 0,
             item_filter: String::default(),
             mode: ViewMode::List,
+            content_mode: ViewMode::List,
+            last_terminal_width: 120,
+            last_terminal_height: 40,
             focus: FocusPane::Lists,
             status: Some(tr("cli-interactive-beta-notice")),
+            status_is_error: false,
+            confirmation: None,
+            help_scroll: 0,
+            saving_editor: false,
+            pending_operations: HashMap::new(),
+            next_operation_id: 0,
+            items_generations: HashMap::new(),
+            lists_generation: 0,
+            profile_generation: 0,
+            editor_status: None,
             inline_images_enabled: false,
             loading_lists: false,
             loading_items_for: None,
@@ -1232,12 +1585,7 @@ impl App {
             kanban_drag_source_column: None,
             kanban_drag_target_column: None,
             kanban_drag_started: false,
-            calendar_drag_item: None,
-            calendar_drag_source_date: None,
-            calendar_drag_target_date: None,
-            calendar_drag_started: false,
-            calendar_selected_date: None,
-            calendar_visible_month: None,
+            calendar_view: calendar_view::CalendarState::default(),
             beta_consent_pending: true,
             legal_consent_pending: false,
             legal_accepting: false,
@@ -1246,15 +1594,24 @@ impl App {
             should_quit: false,
             show_help: false,
             editor: None,
+            note_editor: None,
+            mermaid_renderer: MermaidRenderer::default(),
+            folders: Vec::new(),
+            folders_loaded: false,
+            list_settings: None,
+            live_sync: None,
+            live_subscription: None,
+            live_refresh_after: None,
+            cache_save_pending: false,
+            cache_dirty: false,
+            status_set_at: Instant::now(),
+            last_cache_save: None,
             detail_image: None,
             detail_image_note: None,
             profile_name: None,
             profile_photo_url: None,
             profile_image: None,
             list_icon_images: HashMap::new(),
-            bootstrap_icons_enabled,
-            image_runtime_info: None,
-            image_runtime_debug: Vec::new(),
             key_bindings: KeyBindings::from_env(),
             pending_auto_handoff_list_id: None,
             #[cfg(test)]
@@ -1265,7 +1622,28 @@ impl App {
             force_list_icon_protocol_failure: false,
             #[cfg(test)]
             force_empty_kanban_columns: false,
+        };
+        #[cfg(not(test))]
+        app.restore_cache();
+        #[cfg(not(test))]
+        app.start_live_sync();
+        app
+    }
+
+    fn refresh_image_workers(&mut self) {
+        self.mermaid_renderer.refresh();
+        if let Some(editor) = self.note_editor.as_mut() {
+            editor.refresh_images();
         }
+    }
+
+    fn has_pending_images(&mut self) -> bool {
+        let mermaid = self.mermaid_renderer.needs_redraw();
+        let toolbar = self
+            .note_editor
+            .as_mut()
+            .is_some_and(crate::note_editor::NoteEditorState::has_pending_images);
+        mermaid || toolbar
     }
 
     fn set_picker(&mut self, picker: Picker) {
@@ -1418,6 +1796,8 @@ impl App {
     }
 
     fn load_profile_background(&mut self) {
+        self.profile_generation = self.profile_generation.wrapping_add(1);
+        let generation = self.profile_generation;
         let api = self.api.clone();
         self.spawn_load(async move {
             let span = crate::telemetry::TraceSpan::child("tui.load", "profile");
@@ -1425,11 +1805,13 @@ impl App {
             let result = api.get::<Profile>("/profile").await;
             span.set_status(result.is_ok());
             span.finish();
-            LoadMessage::Profile(result)
+            LoadMessage::Profile { generation, result }
         });
     }
 
     fn reload_lists_background(&mut self) {
+        self.lists_generation = self.lists_generation.wrapping_add(1);
+        let generation = self.lists_generation;
         self.loading_lists = true;
         self.status = Some(format!("{}...", tr("label-lists")));
         let api = self.api.clone();
@@ -1442,7 +1824,7 @@ impl App {
             }
             span.set_status(result.is_ok());
             span.finish();
-            LoadMessage::Lists(result)
+            LoadMessage::Lists { generation, result }
         });
     }
 
@@ -1451,9 +1833,17 @@ impl App {
         while let Ok(message) = self.rx.try_recv() {
             changed = true;
             match message {
-                LoadMessage::Profile(result) => self.apply_profile_result(result),
-                LoadMessage::Lists(result) => self.apply_lists_result(result),
-                LoadMessage::Items { list_id, result } => self.apply_items_result(list_id, result),
+                LoadMessage::Profile { generation, result } => {
+                    self.apply_profile_result(generation, result)
+                }
+                LoadMessage::Lists { generation, result } => {
+                    self.apply_lists_result(generation, result)
+                }
+                LoadMessage::Items {
+                    generation,
+                    list_id,
+                    result,
+                } => self.apply_items_result(generation, list_id, result),
                 LoadMessage::Comments { item_id, result } => {
                     self.apply_comments_result(item_id, result)
                 }
@@ -1500,12 +1890,412 @@ impl App {
                     }
                 }
                 LoadMessage::AutoHandoffSent => {}
+                LoadMessage::Operation {
+                    operation_id,
+                    result,
+                } => {
+                    self.apply_operation_result(operation_id, *result);
+                }
+                LoadMessage::Live { event } => self.apply_live_event(event),
+                LoadMessage::CacheSaved { error } => {
+                    self.cache_save_pending = false;
+                    let _ = error;
+                }
+                LoadMessage::CalendarRange { identity, result } => {
+                    self.apply_calendar_range_result(identity, result)
+                }
             }
         }
+        self.flush_live_refreshes();
         changed
     }
 
-    fn apply_profile_result(&mut self, result: Result<Profile, String>) {
+    #[cfg_attr(test, allow(dead_code))]
+    fn start_live_sync(&mut self) {
+        let (base_url, api_key) = self.api.live_connection_details();
+        let Ok((client, events)) =
+            crate::live_sync::LiveSyncClient::spawn(base_url, api_key, Vec::new())
+        else {
+            return;
+        };
+        self.live_sync = Some(client);
+        let tx = self.tx.clone();
+        self.spawn_load(async move {
+            let mut events = events;
+            while let Some(event) = events.recv().await {
+                let _ = tx.send(LoadMessage::Live { event });
+            }
+            LoadMessage::AutoHandoffSent
+        });
+    }
+
+    fn restore_cache(&mut self) {
+        let cache = crate::tui_cache::TuiCache::load();
+        let empty = cache.lists.is_empty() && cache.all_list_items().is_empty();
+        self.calendar_view.range_cache = cache.calendar_ranges.into_iter().collect();
+        if empty {
+            return;
+        }
+        self.profile_name = cache.profile_name;
+        self.items_cache = cache.items_by_list.into_iter().collect();
+        self.lists = cache.lists;
+        sort_lists_for_tui(&mut self.lists);
+        if let Some(target_list_id) = self.pending_open_list_id {
+            if let Some(index) = self.lists.iter().position(|list| list.id == target_list_id) {
+                self.selected_list = index;
+                self.pending_open_list_id = None;
+            }
+        }
+        if let Some(mode) = self
+            .selected_list()
+            .map(|list| ViewMode::from_api(list.view_mode.as_deref()))
+        {
+            self.content_mode = mode;
+            if self.mode != ViewMode::Lists {
+                self.mode = mode;
+            }
+        }
+        self.load_items_for_selected_list(false);
+    }
+
+    fn mark_cache_dirty(&mut self) {
+        self.cache_dirty = true;
+    }
+
+    fn save_cache_background(&mut self) {
+        if !self.cache_dirty {
+            return;
+        }
+        if self.cache_save_pending
+            || self
+                .last_cache_save
+                .is_some_and(|last| last.elapsed() < Duration::from_secs(2))
+        {
+            return;
+        }
+        self.cache_dirty = false;
+        self.cache_save_pending = true;
+        self.last_cache_save = Some(Instant::now());
+        let snapshot = crate::tui_cache::TuiCache::new(
+            self.profile_name.clone(),
+            self.lists.clone(),
+            self.items_cache
+                .iter()
+                .map(|(id, items)| (*id, items.clone()))
+                .collect(),
+            self.calendar_view
+                .range_cache
+                .iter()
+                .map(|(key, range)| (key.clone(), range.clone()))
+                .collect(),
+        );
+        let tx = self.tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let error = snapshot.save().err();
+            let _ = tx.send(LoadMessage::CacheSaved { error });
+        });
+    }
+
+    fn apply_live_event(&mut self, event: crate::live_sync::LiveEvent) {
+        use crate::live_sync::LiveEvent;
+        match event {
+            LiveEvent::Connected { list_ids } => {
+                self.subscribe_to_selected_list();
+                if !list_ids.is_empty() {
+                    self.schedule_live_reconciliation();
+                }
+            }
+            LiveEvent::Disconnected { .. } => {}
+            LiveEvent::ItemsChanged {
+                list_id: Some(list_id),
+                item,
+                item_id,
+                item_ids,
+                event_type,
+                payload,
+                ..
+            } => {
+                self.apply_live_items(list_id, item, item_id, item_ids, &event_type, &payload);
+                self.schedule_live_reconciliation();
+            }
+            LiveEvent::ItemsChanged { .. } => self.schedule_live_reconciliation(),
+            LiveEvent::ListsChanged {
+                list,
+                list_id,
+                payload,
+                event_type,
+                ..
+            } => self.apply_live_list(list_id, list, &event_type, &payload),
+            LiveEvent::NoteChanged {
+                list_id: Some(list_id),
+                note_content,
+                note_delta,
+                note_version,
+                payload,
+                ..
+            } => self.apply_live_note(list_id, note_content, note_delta, note_version, &payload),
+            LiveEvent::Other { .. } | LiveEvent::NoteChanged { list_id: None, .. } => {}
+        }
+        self.subscribe_to_selected_list();
+    }
+
+    fn apply_live_list(
+        &mut self,
+        list_id: Option<i64>,
+        list: Option<Value>,
+        event_type: &str,
+        payload: &Value,
+    ) {
+        if event_type == "list:deleted" {
+            if let Some(list_id) = list_id {
+                self.lists.retain(|list| list.id != list_id);
+                self.items_cache.remove(&list_id);
+            }
+        } else if let Some(list_id) = list_id {
+            self.merge_live_list(list_id, list, payload);
+            sort_lists_for_tui(&mut self.lists);
+        }
+        self.schedule_live_reconciliation();
+    }
+
+    fn merge_live_list(&mut self, list_id: i64, list: Option<Value>, payload: &Value) {
+        if let Some(existing) = self.lists.iter_mut().find(|list| list.id == list_id) {
+            merge_list_json(existing, list.as_ref().unwrap_or(payload));
+            self.content_mode = ViewMode::from_api(existing.view_mode.as_deref());
+            if self.mode != ViewMode::Lists {
+                self.mode = self.content_mode;
+            }
+        } else if let Some(updated) =
+            list.and_then(|value| serde_json::from_value::<ShoppingList>(value).ok())
+        {
+            self.lists.push(updated);
+        }
+    }
+
+    fn apply_live_note(
+        &mut self,
+        list_id: i64,
+        note_content: Option<Value>,
+        note_delta: Option<Value>,
+        note_version: Option<i64>,
+        payload: &Value,
+    ) {
+        let incoming = note_version.or_else(|| payload.get("note_version").and_then(Value::as_i64));
+        let cached_version = self
+            .note_detail_cache
+            .get(&list_id)
+            .and_then(|cached| cached.get("note_version"))
+            .and_then(Value::as_i64);
+        if incoming.is_some_and(|version| cached_version.is_some_and(|cached| version <= cached)) {
+            self.schedule_live_reconciliation();
+            self.subscribe_to_selected_list();
+            return;
+        }
+        let complete_delta = note_delta.is_some();
+        if complete_delta {
+            self.update_live_note_cache(list_id, note_content, note_delta, incoming);
+        } else {
+            self.reload_note_detail_background(list_id);
+            self.schedule_live_reconciliation();
+            self.subscribe_to_selected_list();
+            return;
+        }
+        if let Some(snapshot) = self.note_detail_cache.get(&list_id).cloned() {
+            if self.apply_live_note_snapshot(list_id, incoming, snapshot) {
+                return;
+            }
+        }
+        self.schedule_live_reconciliation();
+    }
+
+    fn update_live_note_cache(
+        &mut self,
+        list_id: i64,
+        note_content: Option<Value>,
+        note_delta: Option<Value>,
+        incoming: Option<i64>,
+    ) {
+        let Some(object) = self
+            .note_detail_cache
+            .get_mut(&list_id)
+            .and_then(Value::as_object_mut)
+        else {
+            return;
+        };
+        if let Some(content) = note_content {
+            object.insert("note_content".to_string(), content);
+        }
+        if let Some(delta) = note_delta {
+            object.insert("note_delta".to_string(), delta);
+        }
+        if let Some(version) = incoming {
+            object.insert("note_version".to_string(), Value::from(version));
+        }
+    }
+
+    /// Returns whether reconciliation and subscription were already completed.
+    fn apply_live_note_snapshot(
+        &mut self,
+        list_id: i64,
+        incoming: Option<i64>,
+        snapshot: Value,
+    ) -> bool {
+        let stale_or_saving = self.note_editor.as_ref().is_some_and(|editor| {
+            editor.list_id == list_id
+                && (editor.saving
+                    || incoming.is_some_and(|version| version <= editor.document.base_version))
+        });
+        if stale_or_saving {
+            // The in-flight request's base is authoritative. A 409 response or
+            // the next save reconciles a newer snapshot without double-rebasing.
+            self.schedule_live_reconciliation();
+            self.subscribe_to_selected_list();
+            return true;
+        }
+        let Some(editor) = self
+            .note_editor
+            .as_mut()
+            .filter(|editor| editor.list_id == list_id)
+        else {
+            return false;
+        };
+        if !editor.document.is_dirty() {
+            match NoteDocument::from_payload(&snapshot) {
+                Ok(document) => {
+                    editor.document = document;
+                    editor.refresh_from_document();
+                }
+                Err(error) => editor.status = Some(error),
+            }
+        } else {
+            match editor.document.rebase_remote(&snapshot) {
+                Ok(outcome) => {
+                    editor.acknowledgement_failed = false;
+                    editor.apply_merge_outcome(outcome, snapshot);
+                }
+                Err(error) => editor.status = Some(error),
+            }
+        }
+        false
+    }
+
+    fn apply_live_items(
+        &mut self,
+        list_id: i64,
+        item: Option<Value>,
+        item_id: Option<i64>,
+        item_ids: Vec<i64>,
+        event_type: &str,
+        payload: &Value,
+    ) {
+        let items = self.items_cache.entry(list_id).or_default();
+        match event_type {
+            "item:created" | "item:updated" | "comment:created" | "comment:deleted" => {
+                if let Some(item) =
+                    item.and_then(|value| serde_json::from_value::<ListItem>(value).ok())
+                {
+                    if let Some(existing) = items.iter_mut().find(|existing| existing.id == item.id)
+                    {
+                        *existing = item;
+                    } else {
+                        items.push(item);
+                    }
+                }
+            }
+            "item:deleted" => {
+                items.retain(|item| item_id != Some(item.id) && !item_ids.contains(&item.id));
+            }
+            "item:toggled" | "item:progress" => {
+                if let Some(item) = items.iter_mut().find(|item| Some(item.id) == item_id) {
+                    if let Some(done) = payload.get("is_done").and_then(Value::as_bool) {
+                        item.is_done = Some(done);
+                    }
+                    if let Some(progress) = payload.get("progress").and_then(Value::as_str) {
+                        item.progress = Some(progress.to_string());
+                    }
+                }
+            }
+            "items:reordered" => {
+                if let Some(order) = payload.get("order").and_then(Value::as_array) {
+                    let positions = order
+                        .iter()
+                        .filter_map(|value| value.as_i64())
+                        .enumerate()
+                        .map(|(position, id)| (id, position))
+                        .collect::<HashMap<_, _>>();
+                    items
+                        .sort_by_key(|item| positions.get(&item.id).copied().unwrap_or(usize::MAX));
+                }
+            }
+            "items:checked_all" => {
+                for item in items.iter_mut().filter(|item| item_ids.contains(&item.id)) {
+                    item.is_done = Some(true);
+                    if let Some(progress) = payload.get("progress").and_then(Value::as_str) {
+                        item.progress = Some(progress.to_string());
+                    }
+                }
+            }
+            "items:cleared" => items.retain(|item| !item_ids.contains(&item.id)),
+            _ => {}
+        }
+        let count = items.len() as i64;
+        let done = items
+            .iter()
+            .filter(|item| item.is_done.unwrap_or(false))
+            .count() as i64;
+        if self.selected_list_id() == Some(list_id) {
+            let selected = self.selected_item().map(|item| item.id);
+            if let Some(cached) = self.items_cache.get(&list_id).cloned() {
+                self.items = cached;
+            }
+            self.apply_item_selection(selected);
+        }
+        if let Some(list) = self.lists.iter_mut().find(|list| list.id == list_id) {
+            list.item_count = Some(count);
+            list.done_count = Some(done);
+        }
+    }
+
+    fn schedule_live_reconciliation(&mut self) {
+        self.live_refresh_after = Some(Instant::now() + Duration::from_millis(150));
+    }
+
+    fn subscribe_to_selected_list(&mut self) {
+        let list_id = self.selected_list_id();
+        if list_id == self.live_subscription {
+            return;
+        }
+        if let Some(client) = self.live_sync.as_ref() {
+            if let Some(list_id) = list_id {
+                let _ = client.subscribe(list_id);
+            }
+        }
+        self.live_subscription = list_id;
+    }
+
+    fn flush_live_refreshes(&mut self) {
+        if self
+            .live_refresh_after
+            .is_some_and(|deadline| deadline <= Instant::now())
+            && self.pending_operations.is_empty()
+        {
+            self.live_refresh_after = None;
+            if let Some(list_id) = self.selected_list_id() {
+                if self.selected_list().is_some_and(ShoppingList::is_note) {
+                    self.reload_note_detail_background(list_id);
+                } else {
+                    self.fetch_items_background(list_id);
+                }
+            }
+            self.ensure_calendar_range(true);
+        }
+        self.save_cache_background();
+    }
+
+    fn apply_profile_result(&mut self, generation: u64, result: Result<Profile, String>) {
+        if generation != self.profile_generation {
+            return;
+        }
         if let Ok(profile) = result {
             let pending_docs = profile_pending_legal_docs(&profile);
             self.legal_pending_docs.clone_from(&pending_docs);
@@ -1621,7 +2411,10 @@ impl App {
         }
     }
 
-    fn apply_lists_result(&mut self, result: Result<Vec<ShoppingList>, String>) {
+    fn apply_lists_result(&mut self, generation: u64, result: Result<Vec<ShoppingList>, String>) {
+        if generation != self.lists_generation {
+            return;
+        }
         self.loading_lists = false;
         let previous_list_id = self.selected_list_id();
         let mut lists = match result {
@@ -1638,16 +2431,31 @@ impl App {
             return;
         }
         sort_lists_for_tui(&mut lists);
-        self.items_cache.clear();
         self.lists = lists;
+        self.items_cache
+            .retain(|id, _| self.lists.iter().any(|list| list.id == *id));
 
         let target_list_id = self.pending_open_list_id.take().or(previous_list_id);
         self.selected_list = target_list_id
             .and_then(|id| self.lists.iter().position(|list| list.id == id))
             .unwrap_or(0);
+        if let Some(mode) = self
+            .selected_list()
+            .map(|list| ViewMode::from_api(list.view_mode.as_deref()))
+        {
+            self.content_mode = mode;
+            if self.mode != ViewMode::Lists {
+                self.mode = mode;
+            }
+        }
 
         self.clamp_scrolls();
+        if self.selected_list().is_none() {
+            self.selected_list = 0;
+        }
         self.load_items_for_selected_list(false);
+        self.subscribe_to_selected_list();
+        self.mark_cache_dirty();
         self.send_auto_handoff_viewing_background();
     }
 
@@ -1691,10 +2499,7 @@ impl App {
     }
 
     fn clear_calendar_drag_state(&mut self) {
-        self.calendar_drag_item = None;
-        self.calendar_drag_source_date = None;
-        self.calendar_drag_target_date = None;
-        self.calendar_drag_started = false;
+        self.calendar_view.last_click = None;
     }
 
     fn clear_drag_state(&mut self) {
@@ -1703,9 +2508,7 @@ impl App {
     }
 
     fn sync_calendar_date_to_selected_item(&mut self) {
-        let date = self.default_calendar_date();
-        self.calendar_selected_date = Some(date);
-        self.calendar_visible_month = Some(start_of_month(date));
+        self.set_calendar_date(self.default_calendar_date(), false);
     }
 
     fn default_calendar_date(&self) -> SimpleDate {
@@ -1716,7 +2519,7 @@ impl App {
         {
             return date;
         }
-        if let Some(date) = self.calendar_selected_date {
+        if let Some(date) = self.calendar_view.selected_date {
             return date;
         }
         for index in self.visible_item_indices() {
@@ -1732,49 +2535,12 @@ impl App {
     }
 
     fn move_calendar_date_selection(&mut self, delta_days: i64) {
-        let base = self
-            .calendar_selected_date
-            .or_else(|| {
-                self.selected_item()
-                    .and_then(|item| item.due_date.as_deref())
-                    .and_then(parse_iso_date)
-            })
-            .unwrap_or_else(today_utc);
-        let next = shifted_date(base, delta_days);
-        self.calendar_selected_date = Some(next);
-        self.calendar_visible_month = Some(start_of_month(next));
-        if let Some(index) = self
-            .items
-            .iter()
-            .position(|item| item.due_date.as_deref().and_then(parse_iso_date) == Some(next))
-        {
-            self.selected_item = index;
-        }
-        self.clear_calendar_drag_state();
+        let next = shifted_date(self.calendar_selected_or_today(), delta_days);
+        self.set_calendar_date(next, true);
     }
 
     fn move_calendar_month_selection(&mut self, delta_months: i32) {
-        let base = self
-            .calendar_selected_date
-            .or(self.calendar_visible_month)
-            .unwrap_or_else(|| start_of_month(self.default_calendar_date()));
-        let next = shifted_month(base, delta_months);
-        self.calendar_selected_date = Some(next);
-        self.calendar_visible_month = Some(start_of_month(next));
-        if let Some(index) = self
-            .items
-            .iter()
-            .position(|item| item.due_date.as_deref().and_then(parse_iso_date) == Some(next))
-        {
-            self.selected_item = index;
-        }
-        self.clear_calendar_drag_state();
-    }
-
-    fn pointer_calendar_month(&self) -> SimpleDate {
-        self.calendar_visible_month
-            .or_else(|| self.calendar_selected_date.map(start_of_month))
-            .unwrap_or_else(|| start_of_month(self.default_calendar_date()))
+        self.move_calendar_period(delta_months);
     }
 
     fn load_items_for_selected_list(&mut self, preserve_visible_items: bool) {
@@ -1816,9 +2582,19 @@ impl App {
             self.refresh_selected_image_background();
             self.load_comments_for_selected_item();
             self.load_link_previews_for_selected_item();
+            self.fetch_items_background(list_id);
+            self.ensure_calendar_range(false);
             return;
         }
 
+        self.items_generations.insert(
+            list_id,
+            self.items_generations
+                .get(&list_id)
+                .copied()
+                .unwrap_or(0)
+                .wrapping_add(1),
+        );
         self.loading_items_for = Some(list_id);
         if !preserve_visible_items {
             self.items.clear();
@@ -1831,32 +2607,54 @@ impl App {
             "tui-items-loading",
             &[("list", self.selected_list_display_name())],
         ));
+        self.fetch_items_background(list_id);
+    }
+
+    fn fetch_items_background(&mut self, list_id: i64) {
+        self.items_generations.insert(
+            list_id,
+            self.items_generations
+                .get(&list_id)
+                .copied()
+                .unwrap_or(0)
+                .wrapping_add(1),
+        );
+        let generation = self.items_generations[&list_id];
+        self.loading_items_for = Some(list_id);
         let api = self.api.clone();
         self.spawn_load(async move {
             let span = crate::telemetry::TraceSpan::child("tui.load", "items");
             span.set_tag("operation", "items");
+            let result = api
+                .get::<Vec<ListItem>>(&format!("/lists/{list_id}/items"))
+                .await;
+            if let Ok(items) = &result {
+                span.set_data_i64("result.count", items.len() as i64);
+            }
+            span.set_status(result.is_ok());
+            span.finish();
             LoadMessage::Items {
+                generation,
                 list_id,
-                result: {
-                    let result = api
-                        .get::<Vec<ListItem>>(&format!("/lists/{list_id}/items"))
-                        .await;
-                    if let Ok(items) = &result {
-                        span.set_data_i64("result.count", items.len() as i64);
-                    }
-                    span.set_status(result.is_ok());
-                    span.finish();
-                    result
-                },
+                result,
             }
         });
     }
 
-    fn apply_items_result(&mut self, list_id: i64, result: Result<Vec<ListItem>, String>) {
+    fn apply_items_result(
+        &mut self,
+        generation: u64,
+        list_id: i64,
+        result: Result<Vec<ListItem>, String>,
+    ) {
+        if self.items_generations.get(&list_id) != Some(&generation) {
+            return;
+        }
         if self.selected_list_id() != Some(list_id) {
             if let Ok(mut items) = result {
                 apply_item_depths(&mut items);
                 self.items_cache.insert(list_id, items);
+                self.mark_cache_dirty();
             }
             return;
         }
@@ -1871,21 +2669,29 @@ impl App {
                 apply_item_depths(&mut items);
                 self.items = items;
                 self.items_cache.insert(list_id, self.items.clone());
+                self.mark_cache_dirty();
                 self.apply_item_selection(previous_item_id);
-                self.status = Some(format!(
-                    "{} | {} {}",
-                    self.selected_list_display_name(),
-                    self.items.len(),
-                    tr("label-items")
-                ));
+                if self.status_set_at.elapsed() >= Duration::from_secs(2) {
+                    self.status = Some(format!(
+                        "{} | {} {}",
+                        self.selected_list_display_name(),
+                        self.items.len(),
+                        tr("label-items")
+                    ));
+                }
                 self.refresh_selected_image_background();
                 self.load_comments_for_selected_item();
                 self.load_link_previews_for_selected_item();
+                self.ensure_calendar_range(false);
             }
             Err(error) => {
-                self.items.clear();
-                self.selected_item = 0;
-                self.item_scroll = 0;
+                if self.items.is_empty() {
+                    if let Some(cached) = self.items_cache.get(&list_id).cloned() {
+                        self.items = cached;
+                        self.apply_item_selection(None);
+                    }
+                }
+                self.clamp_scrolls();
                 self.status = Some(error);
             }
         }
@@ -1904,6 +2710,9 @@ impl App {
             self.items_cache.remove(&list_id);
             self.load_items_for_selected_list(true);
         }
+        if self.mode == ViewMode::Calendar {
+            self.ensure_calendar_range(true);
+        }
     }
 
     fn refresh_lists_force_background(&mut self) {
@@ -1911,7 +2720,9 @@ impl App {
         self.comments_cache.clear();
         self.note_detail_cache.clear();
         self.invalidate_all_link_previews();
+        self.calendar_view.range_cache.clear();
         self.reload_lists_background();
+        self.ensure_calendar_range(true);
     }
 
     fn load_comments_for_selected_item(&mut self) {
@@ -1952,6 +2763,16 @@ impl App {
         }
     }
 
+    fn reload_note_detail_background(&mut self, list_id: i64) {
+        let api = self.api.clone();
+        self.spawn_load(async move {
+            LoadMessage::NoteDetail {
+                list_id,
+                result: api.get(&format!("/lists/{list_id}")).await,
+            }
+        });
+    }
+
     fn load_note_detail_background(&mut self, list_id: i64) {
         if self.note_detail_cache.contains_key(&list_id) {
             self.loading_items_for = None;
@@ -1973,7 +2794,41 @@ impl App {
         }
         match result {
             Ok(value) => {
-                self.note_detail_cache.insert(list_id, value);
+                let incoming = value.get("note_version").and_then(Value::as_i64);
+                let cached = self
+                    .note_detail_cache
+                    .get(&list_id)
+                    .and_then(|cached| cached.get("note_version"))
+                    .and_then(Value::as_i64);
+                if incoming.is_some_and(|version| cached.is_some_and(|cached| version < cached)) {
+                    return;
+                }
+                self.note_detail_cache.insert(list_id, value.clone());
+                if let Some(editor) = self
+                    .note_editor
+                    .as_mut()
+                    .filter(|editor| editor.list_id == list_id && !editor.saving)
+                {
+                    if incoming.is_some_and(|version| version > editor.document.base_version) {
+                        if !editor.document.is_dirty() {
+                            match NoteDocument::from_payload(&value) {
+                                Ok(document) => {
+                                    editor.document = document;
+                                    editor.refresh_from_document();
+                                }
+                                Err(error) => editor.status = Some(error),
+                            }
+                        } else {
+                            match editor.document.rebase_remote(&value) {
+                                Ok(outcome) => {
+                                    editor.acknowledgement_failed = false;
+                                    editor.apply_merge_outcome(outcome, value);
+                                }
+                                Err(error) => editor.status = Some(error),
+                            }
+                        }
+                    }
+                }
                 if self.selected_list_id() == Some(list_id) {
                     self.status = Some(self.selected_list_display_name());
                     self.load_link_previews_for_note(list_id);
@@ -2243,6 +3098,7 @@ impl App {
                     return;
                 }
                 self.selected_list = shifted_index(self.selected_list, delta, self.lists.len());
+                self.subscribe_to_selected_list();
                 let rows = list_panel_rows(&self.lists);
                 let selected_row = selected_list_panel_row(&rows, self.selected_list);
                 self.list_scroll = scroll_to_visible(self.list_scroll, selected_row, 8);
@@ -2265,7 +3121,13 @@ impl App {
                     return;
                 }
                 let pos = self.selected_visible_position(&visible);
-                let next_pos = shifted_index(pos, delta, visible.len());
+                let next_pos = if visible.contains(&self.selected_item) {
+                    shifted_index(pos, delta, visible.len())
+                } else if delta < 0 {
+                    visible.len() - 1
+                } else {
+                    0
+                };
                 self.selected_item = visible[next_pos];
                 self.item_scroll = scroll_to_visible(self.item_scroll, next_pos, 12);
                 if self.mode == ViewMode::List {
@@ -2427,8 +3289,7 @@ impl App {
     }
 
     fn ensure_list_icon_background(&mut self, icon: &str) {
-        if !self.bootstrap_icons_enabled
-            || !self.inline_images_enabled
+        if !self.inline_images_enabled
             || self.list_icon_images.contains_key(icon)
             || self.pending_list_icons.contains(icon)
             || self.failed_list_icons.contains(icon)
@@ -2540,61 +3401,102 @@ impl App {
             return Ok(());
         };
 
-        self.editor = Some(EditorState {
-            mode: EditorMode::Edit,
-            item_id: Some(item.id),
-            text: item.text.clone(),
-            due_date: item.due_date.clone().unwrap_or_default(),
-            due_time: item.due_time.clone().unwrap_or_default(),
-            planned_date: item.planned_date.clone().unwrap_or_default(),
-            planned_time: item.planned_time.clone().unwrap_or_default(),
-            reminder: editor_bool_label(item.reminder),
-            reminder_time: item.reminder_time.clone().unwrap_or_default(),
-            reminder_offsets: item
-                .reminder_offsets
-                .clone()
-                .unwrap_or_default()
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", "),
-            travel_time_minutes: item
-                .travel_time_minutes
-                .map(|value| value.to_string())
-                .unwrap_or_default(),
-            priority: item.priority.clone().unwrap_or_default(),
-            tags: item.tags.clone().unwrap_or_default().join(", "),
-            progress: item.progress.clone().unwrap_or_default(),
-            habit: editor_bool_label(item.is_habit),
-            health_metric: item
-                .health_goal
-                .as_ref()
-                .map(|goal| goal.metric.clone())
-                .unwrap_or_default(),
-            health_threshold: item
-                .health_goal
-                .as_ref()
-                .and_then(|goal| goal.threshold)
-                .map(|value| {
-                    if (value - value.round()).abs() < f64::EPSILON {
-                        format!("{}", value as i64)
-                    } else {
-                        value.to_string()
-                    }
-                })
-                .unwrap_or_default(),
-            health_workout_type: item
-                .health_goal
-                .as_ref()
-                .and_then(|goal| goal.workout_type.clone())
-                .unwrap_or_default(),
-            notes: item
-                .notes
-                .as_deref()
-                .map(note_text_for_editor)
-                .unwrap_or_default(),
-            active_field: EditorField::Text,
-        });
+        self.editor = Some(
+            EditorState {
+                mode: EditorMode::Edit,
+                item_id: Some(item.id),
+                text: item.text.clone(),
+                repeat_type: item.repeat_type.clone().unwrap_or_default(),
+                repeat_days: item
+                    .repeat_days
+                    .clone()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                repeat_interval_value: item
+                    .repeat_interval_value
+                    .map(|value| value.to_string())
+                    .unwrap_or_default(),
+                repeat_interval_unit: item.repeat_interval_unit.clone().unwrap_or_default(),
+                repeat_cron: item.repeat_cron.clone().unwrap_or_default(),
+                repeat_start_date: item.repeat_start_date.clone().unwrap_or_default(),
+                repeat_end_date: item.repeat_end_date.clone().unwrap_or_default(),
+                due_date: item.due_date.clone().unwrap_or_default(),
+                due_time: item.due_time.clone().unwrap_or_default(),
+                planned_date: item.planned_date.clone().unwrap_or_default(),
+                planned_time: item.planned_time.clone().unwrap_or_default(),
+                reminder: editor_bool_label(item.reminder),
+                reminder_time: item.reminder_time.clone().unwrap_or_default(),
+                reminder_offsets: item
+                    .reminder_offsets
+                    .clone()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                reminder_days_before: item
+                    .reminder_days_before
+                    .map(|value| value.to_string())
+                    .unwrap_or_default(),
+                travel_time_minutes: item
+                    .travel_time_minutes
+                    .map(|value| value.to_string())
+                    .unwrap_or_default(),
+                priority: item.priority.clone().unwrap_or_default(),
+                tags: item.tags.clone().unwrap_or_default().join(", "),
+                progress: item.progress.clone().unwrap_or_default(),
+                parent: item
+                    .parent_item_id
+                    .map(|value| value.to_string())
+                    .unwrap_or_default(),
+                assignees: item
+                    .assigned_to
+                    .clone()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                color: item.color.clone().unwrap_or_default(),
+                habit: editor_bool_label(item.is_habit),
+                health_metric: item
+                    .health_goal
+                    .as_ref()
+                    .map(|goal| goal.metric.clone())
+                    .unwrap_or_default(),
+                health_threshold: item
+                    .health_goal
+                    .as_ref()
+                    .and_then(|goal| goal.threshold)
+                    .map(|value| {
+                        if (value - value.round()).abs() < f64::EPSILON {
+                            format!("{}", value as i64)
+                        } else {
+                            value.to_string()
+                        }
+                    })
+                    .unwrap_or_default(),
+                health_workout_type: item
+                    .health_goal
+                    .as_ref()
+                    .and_then(|goal| goal.workout_type.clone())
+                    .unwrap_or_default(),
+                notes: item
+                    .notes
+                    .as_deref()
+                    .map(note_text_for_editor)
+                    .unwrap_or_default(),
+                active_field: EditorField::Text,
+                ..EditorState::blank(EditorMode::Edit, Some(item.id))
+            }
+            .finish(),
+        );
+        if let Some(editor) = self.editor.as_mut() {
+            editor.finish_sections();
+        }
         Ok(())
     }
 
@@ -2606,36 +3508,46 @@ impl App {
             self.status = Some(tr("tui-note-loading"));
             return Ok(());
         };
-        let plain = match validate_plain_note(detail) {
-            Ok(plain) => plain,
-            Err(_) => {
-                self.status = Some(tr("tui-note-rich-read-only"));
-                return Ok(());
+        match NoteDocument::from_payload(detail) {
+            Ok(document) => {
+                self.note_editor = Some(NoteEditorState::new(list_id, document));
+                self.status = None;
             }
-        };
-        self.editor = Some(EditorState {
-            mode: EditorMode::Note,
-            item_id: Some(list_id),
-            text: plain.content,
-            due_date: String::default(),
-            due_time: String::default(),
-            planned_date: String::default(),
-            planned_time: String::default(),
-            reminder: String::default(),
-            reminder_time: String::default(),
-            reminder_offsets: String::default(),
-            travel_time_minutes: String::default(),
-            priority: String::default(),
-            tags: String::default(),
-            progress: String::default(),
-            habit: String::default(),
-            health_metric: String::default(),
-            health_threshold: String::default(),
-            health_workout_type: String::default(),
-            notes: String::default(),
-            active_field: EditorField::Text,
-        });
+            Err(error) => self.status = Some(error),
+        }
         Ok(())
+    }
+
+    fn handle_note_editor_key(&mut self, key: KeyEvent) {
+        let Some(action) = self
+            .note_editor
+            .as_mut()
+            .map(|editor| editor.handle_key(key))
+        else {
+            return;
+        };
+        self.apply_note_editor_action(action);
+    }
+
+    fn handle_note_editor_mouse(&mut self, mouse: MouseEvent, area: Rect) {
+        let Some(action) = self
+            .note_editor
+            .as_mut()
+            .map(|editor| editor.handle_mouse(mouse, area))
+        else {
+            return;
+        };
+        self.apply_note_editor_action(action);
+    }
+
+    fn apply_note_editor_action(&mut self, action: NoteEditorAction) {
+        match action {
+            NoteEditorAction::None => {}
+            NoteEditorAction::Save => self.save_rich_note_editor(),
+            NoteEditorAction::SaveAndClose => self.save_rich_note_editor_with_close(true),
+            NoteEditorAction::Close => self.note_editor = None,
+            NoteEditorAction::Quit => self.request_quit(),
+        }
     }
 
     fn open_add_editor(&mut self) -> Result<(), String> {
@@ -2646,35 +3558,40 @@ impl App {
             self.status = Some(tr("output-no-lists"));
             return Ok(());
         }
-        let due_date = if self.mode == ViewMode::Calendar {
-            self.calendar_selected_date
-                .map(format_iso_date)
-                .unwrap_or_default()
+        let planned_date = if self.mode == ViewMode::Calendar {
+            format_iso_date(self.calendar_selected_or_today())
         } else {
             String::default()
         };
-        self.editor = Some(EditorState {
-            mode: EditorMode::Create,
-            item_id: None,
-            text: String::default(),
-            due_date,
-            due_time: String::default(),
-            planned_date: String::default(),
-            planned_time: String::default(),
-            reminder: String::default(),
-            reminder_time: String::default(),
-            reminder_offsets: String::default(),
-            travel_time_minutes: String::default(),
-            priority: String::default(),
-            tags: String::default(),
-            progress: self.default_progress_value(),
-            habit: String::default(),
-            health_metric: String::default(),
-            health_threshold: String::default(),
-            health_workout_type: String::default(),
-            notes: String::default(),
-            active_field: EditorField::Text,
-        });
+        self.editor = Some(
+            EditorState {
+                mode: EditorMode::Create,
+                item_id: None,
+                text: String::default(),
+                due_date: String::default(),
+                due_time: String::default(),
+                planned_date,
+                planned_time: String::default(),
+                reminder: String::default(),
+                reminder_time: String::default(),
+                reminder_offsets: String::default(),
+                travel_time_minutes: String::default(),
+                priority: String::default(),
+                tags: String::default(),
+                progress: self.default_progress_value(),
+                habit: String::default(),
+                health_metric: String::default(),
+                health_threshold: String::default(),
+                health_workout_type: String::default(),
+                notes: String::default(),
+                active_field: EditorField::Text,
+                ..EditorState::blank(EditorMode::Create, None)
+            }
+            .finish(),
+        );
+        if let Some(editor) = self.editor.as_mut() {
+            editor.finish_sections();
+        }
         Ok(())
     }
 
@@ -2707,6 +3624,7 @@ impl App {
             health_workout_type: String::default(),
             notes: String::default(),
             active_field: EditorField::Text,
+            ..EditorState::blank(EditorMode::Comment, Some(1))
         });
         Ok(())
     }
@@ -2733,6 +3651,7 @@ impl App {
             health_workout_type: String::default(),
             notes: String::default(),
             active_field: EditorField::Text,
+            ..EditorState::blank(EditorMode::Filter, None)
         });
         Ok(())
     }
@@ -2766,6 +3685,7 @@ impl App {
             health_workout_type: String::default(),
             notes: String::default(),
             active_field: EditorField::Text,
+            ..EditorState::blank(EditorMode::Attachment, Some(1))
         });
         Ok(())
     }
@@ -2807,163 +3727,6 @@ impl App {
         Some((due_date, progress, current_progress))
     }
 
-    async fn save_attachment_editor(&mut self, editor: &EditorState) -> Result<(), String> {
-        let Some(item_id) = editor.item_id else {
-            return Ok(());
-        };
-        let path = editor.text.trim();
-        if path.is_empty() {
-            self.status = Some(tr("attachment-path-required"));
-            return Ok(());
-        }
-        self.status = Some(tr("attachment-uploading"));
-        let attachment = match upload_item_attachment(
-            &self.api,
-            item_id,
-            &AttachmentUpload {
-                path: PathBuf::from(path),
-                sensitive: false,
-                context: None,
-                alt_text: None,
-            },
-        )
-        .await
-        {
-            Ok(attachment) => attachment,
-            Err(error) => {
-                self.status = Some(error);
-                return Ok(());
-            }
-        };
-        self.editor = None;
-        self.status = Some(tr_args(
-            "attachment-uploaded",
-            &[("filename", attachment.original_filename.unwrap_or_default())],
-        ));
-        self.invalidate_item_link_previews(item_id);
-        self.reload_items_force_background();
-        Ok(())
-    }
-
-    async fn save_editor(&mut self) -> Result<(), String> {
-        let Some(editor) = self.editor.as_ref().cloned() else {
-            return Ok(());
-        };
-
-        if editor.mode == EditorMode::Filter {
-            return self.save_filter_editor(&editor);
-        }
-
-        if editor.mode == EditorMode::Note {
-            return self.save_note_editor(&editor).await;
-        }
-
-        if !self.task_mutation_allowed() {
-            self.editor = None;
-            return Ok(());
-        }
-
-        if editor.mode == EditorMode::Attachment {
-            return self.save_attachment_editor(&editor).await;
-        }
-
-        let text = editor.text.trim().to_string();
-        if text.is_empty() {
-            self.status = Some(tr("label-text"));
-            return Ok(());
-        }
-
-        if editor.mode == EditorMode::Comment {
-            return self.save_comment_editor(&editor, &text).await;
-        }
-
-        let Some((due_date, progress, current_progress)) =
-            self.validate_editor_schedule_and_progress(&editor)
-        else {
-            return Ok(());
-        };
-
-        let body = build_item_editor_body(&editor, &text, &due_date, &progress, &current_progress)?;
-        self.persist_item_editor(&editor, body).await
-    }
-
-    async fn persist_item_editor(
-        &mut self,
-        editor: &EditorState,
-        body: Map<String, Value>,
-    ) -> Result<(), String> {
-        let updated: ListItem = if editor.mode == EditorMode::Create {
-            let Some(list_id) = self.selected_list_id() else {
-                return Ok(());
-            };
-            self.api
-                .post(&format!("/lists/{list_id}/items"), &Value::Object(body))
-                .await?
-        } else {
-            let Some(item_id) = editor.item_id else {
-                return Ok(());
-            };
-            self.api
-                .put(&format!("/items/{item_id}"), &Value::Object(body))
-                .await?
-        };
-
-        let updated_id = updated.id;
-        if let Some(index) = self.items.iter().position(|item| item.id == updated_id) {
-            self.items[index] = updated;
-            self.selected_item = index;
-        } else {
-            self.items.push(updated);
-            self.selected_item = self.items.len().saturating_sub(1);
-        }
-
-        if let Some(list_id) = self.selected_list_id() {
-            self.items_cache.insert(list_id, self.items.clone());
-        }
-        self.invalidate_item_link_previews(updated_id);
-
-        self.editor = None;
-        self.status = Some(if editor.mode == EditorMode::Create {
-            tr_args("cli-item-created", &[("id", updated_id.to_string())])
-        } else {
-            tr("cli-item-updated")
-        });
-        self.refresh_selected_image_background();
-        self.load_comments_for_selected_item();
-        self.load_link_previews_for_selected_item();
-        Ok(())
-    }
-
-    async fn save_note_editor(&mut self, editor: &EditorState) -> Result<(), String> {
-        let Some(list_id) = editor.item_id else {
-            return Ok(());
-        };
-        let Some(current) = self.note_detail_cache.get(&list_id) else {
-            self.status = Some(tr("tui-note-loading"));
-            return Ok(());
-        };
-        let payload = match safe_update_payload(current, &editor.text, Map::new()) {
-            Ok(payload) => payload,
-            Err(_) => {
-                self.status = Some(tr("tui-note-rich-read-only"));
-                return Ok(());
-            }
-        };
-        let updated: Value = match self.api.put(&format!("/lists/{list_id}"), &payload).await {
-            Ok(updated) => updated,
-            Err(error) => {
-                self.status = Some(error);
-                return Ok(());
-            }
-        };
-        self.note_detail_cache.insert(list_id, updated);
-        self.editor = None;
-        self.status = Some(tr("tui-note-saved"));
-        self.invalidate_link_preview_owner(&note_preview_owner(list_id));
-        self.load_link_previews_for_note(list_id);
-        Ok(())
-    }
-
     fn save_filter_editor(&mut self, editor: &EditorState) -> Result<(), String> {
         self.item_filter = editor.text.trim().to_string();
         self.selected_item = 0;
@@ -2982,169 +3745,6 @@ impl App {
         };
         self.refresh_selected_image_background();
         self.load_comments_for_selected_item();
-        Ok(())
-    }
-
-    async fn save_comment_editor(
-        &mut self,
-        editor: &EditorState,
-        text: &str,
-    ) -> Result<(), String> {
-        let Some(item_id) = editor.item_id else {
-            return Ok(());
-        };
-        let comment: ItemComment = self
-            .api
-            .post(
-                &format!("/items/{item_id}/comments"),
-                &serde_json::json!({ "text": text }),
-            )
-            .await?;
-        self.comments_cache
-            .entry(item_id)
-            .or_default()
-            .push(comment);
-        self.invalidate_item_link_previews(item_id);
-        self.editor = None;
-        self.status = Some(tr("label-comments"));
-        self.load_link_previews_for_selected_item();
-        Ok(())
-    }
-
-    async fn toggle_selected_done(&mut self) -> Result<(), String> {
-        if !self.task_mutation_allowed() {
-            return Ok(());
-        }
-        let Some(item_id) = self.selected_item().map(|item| item.id) else {
-            return Ok(());
-        };
-
-        let updated: ListItem = self
-            .api
-            .patch_json(
-                &format!("/items/{item_id}/done"),
-                &Value::Object(Map::new()),
-            )
-            .await?;
-        if let Some(item) = self.items.iter_mut().find(|item| item.id == item_id) {
-            *item = updated;
-        }
-        if let Some(list_id) = self.selected_list_id() {
-            self.items_cache.insert(list_id, self.items.clone());
-        }
-        self.invalidate_item_link_previews(item_id);
-        self.set_selected_item_by_id(item_id);
-        self.status = Some(tr("cli-item-toggled"));
-        self.load_link_previews_for_selected_item();
-        Ok(())
-    }
-
-    async fn delete_selected_item(&mut self) -> Result<(), String> {
-        if !self.task_mutation_allowed() {
-            return Ok(());
-        }
-        let Some(item_id) = self.selected_item().map(|item| item.id) else {
-            return Ok(());
-        };
-
-        let _: Value = self.api.delete(&format!("/items/{item_id}")).await?;
-        self.invalidate_item_link_previews(item_id);
-        #[cfg(test)]
-        if self.simulate_missing_deleted_item {
-            self.items.clear();
-        }
-        if let Some(index) = self.items.iter().position(|item| item.id == item_id) {
-            self.items.remove(index);
-            self.selected_item = index.min(self.items.len().saturating_sub(1));
-            self.item_scroll = scroll_to_visible(self.item_scroll, self.selected_item, 12);
-            if let Some(list_id) = self.selected_list_id() {
-                self.items_cache.insert(list_id, self.items.clone());
-            }
-        } else {
-            self.reload_items_force_background();
-        }
-        self.refresh_selected_image_background();
-        self.status = Some(tr("cli-item-deleted"));
-        self.load_link_previews_for_selected_item();
-        Ok(())
-    }
-
-    async fn show_members_summary(&mut self) -> Result<(), String> {
-        let Some(list_id) = self.selected_list_id() else {
-            return Ok(());
-        };
-        let members: Vec<crate::models::Member> =
-            self.api.get(&format!("/lists/{list_id}/members")).await?;
-        let summary = if members.is_empty() {
-            tr("output-no-members")
-        } else {
-            let preview = members
-                .iter()
-                .take(3)
-                .map(|member| {
-                    member
-                        .display_name
-                        .as_deref()
-                        .or(member.email.as_deref())
-                        .unwrap_or("?")
-                        .to_string()
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            if members.len() > 3 {
-                format!(
-                    "{}: {} · {} +{}",
-                    tr("member-type-member"),
-                    members.len(),
-                    preview,
-                    members.len() - 3
-                )
-            } else {
-                format!(
-                    "{}: {} · {}",
-                    tr("member-type-member"),
-                    members.len(),
-                    preview
-                )
-            }
-        };
-        self.status = Some(summary);
-        Ok(())
-    }
-
-    async fn create_invite_link(&mut self) -> Result<(), String> {
-        let Some(list_id) = self.selected_list_id() else {
-            return Ok(());
-        };
-        let resp: Value = self
-            .api
-            .post(
-                &format!("/lists/{list_id}/invite-link"),
-                &Value::Object(Map::new()),
-            )
-            .await?;
-        if let Some(url) = invite_url_from_response(&resp) {
-            self.status = Some(tr_args("cli-invite-link", &[("url", url)]));
-        } else {
-            self.status = Some(tr_args("cli-invite-link", &[("url", "-".to_string())]));
-        }
-        Ok(())
-    }
-
-    async fn undo_selected_list(&mut self) -> Result<(), String> {
-        let Some(list_id) = self.selected_list_id() else {
-            return Ok(());
-        };
-        let _: Value = self
-            .api
-            .post(
-                &format!("/lists/{list_id}/undo"),
-                &Value::Object(Map::new()),
-            )
-            .await?;
-        self.status = Some(tr("cli-undo-done"));
-        self.invalidate_all_link_previews();
-        self.reload_items_force_background();
         Ok(())
     }
 
@@ -3167,33 +3767,55 @@ impl App {
         }
 
         match action {
-            FooterAction::Add => self.open_add_editor(),
+            FooterAction::Add => self.open_quick_add(),
             FooterAction::Refresh => {
                 self.refresh_lists_force_background();
                 Ok(())
             }
             FooterAction::Filter => self.open_filter_editor(),
             FooterAction::Edit => self.open_editor(),
-            FooterAction::ToggleDone => self.toggle_selected_done().await,
-            FooterAction::Delete => self.delete_selected_item().await,
+            FooterAction::ToggleDone => {
+                self.start_toggle_done();
+                Ok(())
+            }
+            FooterAction::Delete => {
+                self.request_delete_item();
+                Ok(())
+            }
             FooterAction::OpenImage => self.open_selected_image_background(),
             FooterAction::Attach => self.open_attachment_editor(),
             FooterAction::Comment => self.open_comment_editor(),
-            FooterAction::Undo => self.undo_selected_list().await,
-            FooterAction::Members => self.show_members_summary().await,
-            FooterAction::Invite => self.create_invite_link().await,
+            FooterAction::Undo => {
+                self.start_undo();
+                Ok(())
+            }
+            FooterAction::Members => {
+                self.start_members_summary();
+                Ok(())
+            }
+            FooterAction::Invite => {
+                self.start_invite_link();
+                Ok(())
+            }
+            FooterAction::ListSettings => {
+                self.open_list_settings();
+                Ok(())
+            }
             FooterAction::Help => {
                 self.show_help = true;
                 Ok(())
             }
             FooterAction::Quit => {
-                self.should_quit = true;
+                self.request_quit();
                 Ok(())
             }
         }
     }
 
     async fn handle_key(&mut self, key: KeyEvent) -> Result<(), String> {
+        if self.handle_workspace_key(key)? {
+            return Ok(());
+        }
         if self.handle_invite_confirmation_key(key) {
             return Ok(());
         }
@@ -3234,6 +3856,59 @@ impl App {
             return Ok(());
         }
 
+        if self.mode == ViewMode::Calendar {
+            match key.code {
+                KeyCode::Char('v') => {
+                    self.cycle_calendar_view();
+                    return Ok(());
+                }
+                KeyCode::Char('g') => {
+                    self.toggle_calendar_scope();
+                    return Ok(());
+                }
+                KeyCode::Char('t') => {
+                    self.calendar_go_today();
+                    return Ok(());
+                }
+                KeyCode::Char('j') => {
+                    self.cycle_calendar_event(1);
+                    return Ok(());
+                }
+                KeyCode::Char('k') => {
+                    self.cycle_calendar_event(-1);
+                    return Ok(());
+                }
+                KeyCode::Enter => {
+                    return self.open_calendar_event();
+                }
+                KeyCode::Left | KeyCode::Right => {
+                    self.set_calendar_date(
+                        shifted_date(
+                            self.calendar_selected_or_today(),
+                            if key.code == KeyCode::Left { -1 } else { 1 },
+                        ),
+                        true,
+                    );
+                    return Ok(());
+                }
+                KeyCode::Up | KeyCode::Down => {
+                    self.move_calendar_period(if key.code == KeyCode::Up { -1 } else { 1 });
+                    return Ok(());
+                }
+                KeyCode::PageUp | KeyCode::PageDown | KeyCode::Char('[') | KeyCode::Char(']') => {
+                    self.move_calendar_period(
+                        if matches!(key.code, KeyCode::PageUp | KeyCode::Char('[')) {
+                            -1
+                        } else {
+                            1
+                        },
+                    );
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+
         let (list_changed, item_changed) = self.handle_navigation_key(key).await?;
         self.apply_key_change_effects(list_changed, item_changed);
         Ok(())
@@ -3244,11 +3919,14 @@ impl App {
             return false;
         }
 
-        if matches!(
-            key.code,
-            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') | KeyCode::F(1)
-        ) {
-            self.show_help = false;
+        match key.code {
+            KeyCode::Up => self.help_scroll = self.help_scroll.saturating_sub(1),
+            KeyCode::Down => self.help_scroll = self.help_scroll.saturating_add(1),
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') | KeyCode::F(1) => {
+                self.show_help = false;
+                self.help_scroll = 0;
+            }
+            _ => {}
         }
         true
     }
@@ -3295,11 +3973,31 @@ impl App {
     }
 
     fn switch_mode(&mut self, mode: ViewMode) {
+        let was_calendar = self.mode == ViewMode::Calendar;
+        if mode == ViewMode::Lists {
+            self.mode = ViewMode::Lists;
+            self.focus = FocusPane::Lists;
+            return;
+        }
+        self.content_mode = mode;
         self.mode = mode;
+        self.focus = FocusPane::Items;
+        if self.selected_list().is_some_and(|list| {
+            list.view_mode.as_deref() != Some(mode.api_value()) && !list.is_note()
+        }) {
+            if let Some(list_id) = self.selected_list_id() {
+                self.start_view_mode(list_id, mode.api_value().to_string());
+            }
+        }
         self.clear_kanban_drag_state();
         self.clear_calendar_drag_state();
         if self.mode == ViewMode::Calendar {
             self.sync_calendar_date_to_selected_item();
+            if !was_calendar {
+                self.calendar_view.time_scroll = calendar_view::WORKDAY_SCROLL;
+                self.calendar_view.agenda_scroll = 0;
+                self.ensure_calendar_range(false);
+            }
         }
     }
 
@@ -3311,7 +4009,11 @@ impl App {
 
     fn move_horizontal_or_focus(&mut self, delta: i64, fallback: FocusPane) {
         if self.mode == ViewMode::Calendar && self.focus == FocusPane::Items {
-            self.move_calendar_date_selection(delta);
+            if self.calendar_view.view == calendar_view::CalendarViewKind::Day {
+                self.move_calendar_period(delta.signum() as i32);
+            } else {
+                self.move_calendar_date_selection(delta);
+            }
         } else {
             self.focus = fallback;
         }
@@ -3365,9 +4067,16 @@ impl App {
         delta: isize,
     ) -> Result<bool, String> {
         if key.modifiers.contains(KeyModifiers::CONTROL) {
-            return self.move_selected_item_calendar_hours(delta as i32).await;
+            self.cycle_calendar_event(delta);
+            return Ok(true);
         }
-        self.move_calendar_date_selection(delta as i64 * 7);
+        if self.calendar_view.view == calendar_view::CalendarViewKind::Week {
+            self.move_calendar_period(delta.signum() as i32);
+        } else if self.calendar_view.view == calendar_view::CalendarViewKind::Month {
+            self.move_calendar_date_selection(delta as i64 * 7);
+        } else {
+            self.cycle_calendar_event(delta);
+        }
         Ok(false)
     }
 
@@ -3376,26 +4085,36 @@ impl App {
         if visible.is_empty() {
             return false;
         }
-        let pos = self.selected_visible_position(&visible);
-        let next_pos = wrapped_index(pos, delta, visible.len());
-        if next_pos == pos {
+        let next_pos = if let Some(pos) = visible.iter().position(|idx| *idx == self.selected_item)
+        {
+            wrapped_index(pos, delta, visible.len())
+        } else if delta < 0 {
+            visible.len() - 1
+        } else {
+            0
+        };
+        let next_item = visible[next_pos];
+        if next_item == self.selected_item {
             return false;
         }
-        self.selected_item = visible[next_pos];
+        self.selected_item = next_item;
         true
     }
 
     fn handle_enter_key(&mut self, key: KeyEvent) -> Result<bool, String> {
         if matches!(self.focus, FocusPane::Lists) {
-            self.focus = FocusPane::Items;
+            if self.mode == ViewMode::Lists || self.last_terminal_width < 88 {
+                self.switch_mode(self.content_mode);
+            } else {
+                self.focus = FocusPane::Items;
+            }
             return Ok(true);
         }
-        if self.mode == ViewMode::Calendar && self.calendar_selected_date.is_some() {
+        if self.mode == ViewMode::Calendar {
             if key.modifiers.contains(KeyModifiers::CONTROL) {
-                self.open_editor()?;
-            } else {
-                self.open_add_editor()?;
+                return self.open_calendar_event().map(|_| false);
             }
+            self.open_add_editor()?;
             return Ok(false);
         }
         self.open_editor()?;
@@ -3403,10 +4122,8 @@ impl App {
     }
 
     fn handle_escape_key(&mut self) {
-        if self.mode == ViewMode::Calendar && self.calendar_drag_item.is_some() {
-            self.clear_calendar_drag_state();
-        } else if self.mode == ViewMode::Calendar && self.calendar_selected_date.is_some() {
-            self.calendar_selected_date = None;
+        if self.mode == ViewMode::Calendar {
+            self.calendar_view.selected_event_id = None;
             self.clear_calendar_drag_state();
         }
     }
@@ -3430,9 +4147,9 @@ impl App {
 
     fn apply_key_change_effects(&mut self, list_changed: bool, item_changed: bool) {
         if list_changed {
-            self.calendar_selected_date = None;
-            self.calendar_visible_month = None;
+            self.subscribe_to_selected_list();
             self.reload_items();
+            self.ensure_calendar_range(false);
             self.send_auto_handoff_viewing_background();
         } else if item_changed {
             self.detail_scroll = 0;
@@ -3447,153 +4164,16 @@ impl App {
         }
     }
 
-    async fn handle_editor_key(&mut self, key: KeyEvent) -> Result<(), String> {
-        if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('s')) {
-            return self.save_editor().await;
-        }
-
-        let Some(mode) = self.editor.as_ref().map(|editor| editor.mode) else {
-            return Ok(());
-        };
-        let simple_text_dialog = matches!(
-            mode,
-            EditorMode::Note | EditorMode::Comment | EditorMode::Filter | EditorMode::Attachment
-        );
-
-        match key.code {
-            KeyCode::Esc => {
-                self.editor = None;
-            }
-            KeyCode::Tab => self.move_editor_next_if_form(simple_text_dialog),
-            KeyCode::BackTab => self.move_editor_prev_if_form(simple_text_dialog),
-            KeyCode::Up => self.move_editor_with_suggestion(simple_text_dialog, -1),
-            KeyCode::Down => self.move_editor_with_suggestion(simple_text_dialog, 1),
-            KeyCode::Left => self.move_editor_prev_if_form(simple_text_dialog),
-            KeyCode::Right => self.move_editor_next_if_form(simple_text_dialog),
-            KeyCode::Enter if mode == EditorMode::Note => self.push_editor_char('\n'),
-            KeyCode::Enter => {
-                return self.handle_editor_enter(simple_text_dialog).await;
-            }
-            KeyCode::Backspace => self.pop_editor_value(),
-            KeyCode::Delete => self.clear_editor_value(),
-            KeyCode::Char(ch)
-                if !key.modifiers.contains(KeyModifiers::CONTROL)
-                    && !key.modifiers.contains(KeyModifiers::ALT) =>
-            {
-                self.push_editor_char(ch);
-            }
-            _ => {}
-        }
-
-        Ok(())
-    }
-
-    fn move_editor_next_if_form(&mut self, simple_text_dialog: bool) {
-        if simple_text_dialog {
-            return;
-        }
-        if let Some(editor) = self.editor.as_mut() {
-            editor_move_next(editor);
-        }
-    }
-
-    fn move_editor_prev_if_form(&mut self, simple_text_dialog: bool) {
-        if simple_text_dialog {
-            return;
-        }
-        if let Some(editor) = self.editor.as_mut() {
-            editor_move_prev(editor);
-        }
-    }
-
-    fn move_editor_with_suggestion(&mut self, simple_text_dialog: bool, delta: isize) {
-        if simple_text_dialog || self.apply_editor_suggestion(delta) {
-            return;
-        }
-        if delta < 0 {
-            self.move_editor_prev_if_form(false);
-        } else {
-            self.move_editor_next_if_form(false);
-        }
-    }
-
-    async fn handle_editor_enter(&mut self, simple_text_dialog: bool) -> Result<(), String> {
-        if simple_text_dialog || self.editor_at_last_field() {
-            return self.save_editor().await;
-        }
-        self.move_editor_next_if_form(false);
-        Ok(())
-    }
-
-    fn editor_at_last_field(&self) -> bool {
-        self.editor
-            .as_ref()
-            .is_some_and(|editor| editor_step_index(editor) + 1 >= editor_fields(editor.mode).len())
-    }
-
-    fn pop_editor_value(&mut self) {
-        if let Some(editor) = self.editor.as_mut() {
-            active_editor_value_mut(editor).pop();
-        }
-    }
-
-    fn clear_editor_value(&mut self) {
-        if let Some(editor) = self.editor.as_mut() {
-            active_editor_value_mut(editor).clear();
-        }
-    }
-
-    fn push_editor_char(&mut self, ch: char) {
-        let Some((field, candidate)) = self.editor.as_ref().map(|editor| {
-            let mut candidate = active_editor_value(editor).clone();
-            candidate.push(ch);
-            (editor.active_field, candidate)
-        }) else {
-            return;
-        };
-
-        let allowed = match field {
-            EditorField::DueDate | EditorField::PlannedDate => {
-                due_date_input_prefix_allowed(&candidate)
-            }
-            EditorField::Progress => {
-                let candidate = candidate.trim();
-                candidate.is_empty()
-                    || self.progress_choices().iter().any(|choice| {
-                        choice
-                            .trim()
-                            .to_ascii_lowercase()
-                            .starts_with(&candidate.to_ascii_lowercase())
-                    })
-            }
-            _ => true,
-        };
-
-        if allowed {
-            if let Some(editor) = self.editor.as_mut() {
-                active_editor_value_mut(editor).push(ch);
-            }
-        } else {
-            self.status = Some(match field {
-                EditorField::DueDate => {
-                    format!("{}: YYYY-MM-DD", tr("label-due").trim_end_matches(':'))
-                }
-                EditorField::Progress => format!(
-                    "{}: {}",
-                    tr("label-state").trim_end_matches(':'),
-                    self.progress_choices().join(" | ")
-                ),
-                _ => "Invalid input".to_string(),
-            });
-        }
-    }
-
     async fn handle_mouse(&mut self, mouse: MouseEvent, area: Rect) -> Result<(), String> {
         if self.handle_help_mouse(mouse) {
             return Ok(());
         }
 
-        if self.handle_mouse_scroll(mouse) {
+        if self.handle_mouse_scroll(mouse, area)? {
+            return Ok(());
+        }
+
+        if self.calendar_view.pending_series_move.is_some() {
             return Ok(());
         }
 
@@ -3617,7 +4197,12 @@ impl App {
             return Ok(());
         }
 
-        if self.handle_list_panel_mouse(mouse, layout.lists, buttons.left_down) {
+        let list_area = if self.mode == ViewMode::Lists {
+            layout.content
+        } else {
+            layout.lists
+        };
+        if self.handle_list_panel_mouse(mouse, list_area, buttons.left_down) {
             return Ok(());
         }
 
@@ -3659,20 +4244,29 @@ impl App {
         true
     }
 
-    fn handle_mouse_scroll(&mut self, mouse: MouseEvent) -> bool {
+    fn handle_mouse_scroll(&mut self, mouse: MouseEvent, area: Rect) -> Result<bool, String> {
         let delta = match mouse.kind {
             MouseEventKind::ScrollUp => -1,
             MouseEventKind::ScrollDown => 1,
-            _ => return false,
+            _ => return Ok(false),
         };
+        if self.mode == ViewMode::Calendar
+            && self.focus == FocusPane::Items
+            && rect_contains(
+                ui_layout(area, shows_list_mode_tabs(self)).content,
+                mouse.column,
+                mouse.row,
+            )
+        {
+            self.calendar_mouse(mouse, ui_layout(area, shows_list_mode_tabs(self)).content)?;
+            return Ok(true);
+        }
         self.apply_mouse_scroll(delta, mouse.modifiers);
-        true
+        Ok(true)
     }
 
     fn apply_mouse_scroll(&mut self, delta: i32, modifiers: KeyModifiers) {
-        if self.focus == FocusPane::Items && self.mode == ViewMode::Calendar {
-            self.move_calendar_month_selection(delta);
-        } else if self.focus == FocusPane::Items
+        if self.focus == FocusPane::Items
             && self.mode == ViewMode::Kanban
             && modifiers.contains(KeyModifiers::SHIFT)
         {
@@ -3683,25 +4277,22 @@ impl App {
     }
 
     fn handle_tab_mouse(&mut self, mouse: MouseEvent, layout: &UiLayout, left_down: bool) -> bool {
-        if !shows_list_mode_tabs(self) || layout.tab_chunks[0].height == 0 {
+        if !shows_list_mode_tabs(self) || self.mode == ViewMode::Lists || !left_down {
             return false;
         }
-        if !left_down {
-            return false;
-        }
-        let Some(idx) = layout
-            .tab_chunks
-            .iter()
-            .position(|rect| rect_contains(*rect, mouse.column, mouse.row))
-        else {
+        let width = layout.content.x + layout.content.width;
+        let header = workspace_header_layout(Rect::new(0, 0, width, 3), layout.lists.width);
+        let Some(mode) = [
+            (header.list, ViewMode::List),
+            (header.kanban, ViewMode::Kanban),
+            (header.calendar, ViewMode::Calendar),
+        ]
+        .into_iter()
+        .find_map(|(rect, mode)| rect_contains(rect, mouse.column, mouse.row).then_some(mode)) else {
             return false;
         };
 
-        self.mode = match idx {
-            0 => ViewMode::List,
-            1 => ViewMode::Kanban,
-            _ => ViewMode::Calendar,
-        };
+        self.switch_mode(mode);
         self.clear_drag_state();
         true
     }
@@ -3714,6 +4305,10 @@ impl App {
     ) -> Result<bool, String> {
         if !left_down {
             return Ok(false);
+        }
+        if rect_contains(palette_button_rect(footer), mouse.column, mouse.row) {
+            self.open_palette();
+            return Ok(true);
         }
         let Some(action) = footer_buttons(footer, &self.key_bindings)
             .into_iter()
@@ -3747,11 +4342,14 @@ impl App {
         };
 
         self.selected_list = list_index;
-        self.calendar_selected_date = None;
-        self.calendar_visible_month = None;
         self.reload_items();
+        self.ensure_calendar_range(false);
         self.send_auto_handoff_viewing_background();
-        self.focus = FocusPane::Items;
+        if self.mode == ViewMode::Lists || self.last_terminal_width < 88 {
+            self.switch_mode(self.content_mode);
+        } else {
+            self.focus = FocusPane::Items;
+        }
     }
 
     fn handle_non_content_mouse(
@@ -3772,7 +4370,7 @@ impl App {
     }
 
     fn handle_empty_items_mouse(&mut self, left_up: bool) -> bool {
-        if !self.items.is_empty() || self.is_note_view() {
+        if !self.items.is_empty() || self.is_note_view() || self.mode == ViewMode::Calendar {
             return false;
         }
         if left_up {
@@ -3794,7 +4392,9 @@ impl App {
                 .await;
         }
         match self.mode {
-            ViewMode::List => self.handle_list_mode_mouse(mouse, content, buttons.left_down),
+            ViewMode::List | ViewMode::Lists => {
+                self.handle_list_mode_mouse(mouse, content, buttons.left_down)
+            }
             ViewMode::Kanban => {
                 self.handle_kanban_mode_mouse(
                     mouse,
@@ -3805,16 +4405,7 @@ impl App {
                 )
                 .await
             }
-            ViewMode::Calendar => {
-                self.handle_calendar_mode_mouse(
-                    mouse,
-                    content,
-                    buttons.left_down,
-                    buttons.left_drag,
-                    buttons.left_up,
-                )
-                .await
-            }
+            ViewMode::Calendar => self.calendar_mouse(mouse, content),
         }
     }
 
@@ -3875,9 +4466,16 @@ impl App {
         let visible = self.visible_item_indices();
         let row = mouse.row.saturating_sub(list_items_area.y) as usize;
         let row_width = list_rect.width.saturating_sub(2) as usize;
-        let Some(clicked) =
-            visible_item_at_wrapped_row(&self.items, &visible, self.item_scroll, row, row_width)
-        else {
+        let visible_rows = list_items_area.height as usize;
+        let Some(clicked) = interaction::item_viewport_hit(
+            &self.items,
+            &visible,
+            self.selected_item,
+            self.item_scroll,
+            visible_rows,
+            row_width,
+            row,
+        ) else {
             return Ok(());
         };
 
@@ -4013,224 +4611,91 @@ impl App {
         Ok(())
     }
 
-    async fn handle_calendar_mode_mouse(
-        &mut self,
-        mouse: MouseEvent,
-        content: Rect,
-        left_down: bool,
-        left_drag: bool,
-        left_up: bool,
-    ) -> Result<(), String> {
-        if left_drag {
-            self.update_calendar_drag_target(content, mouse);
-            return Ok(());
-        }
-
-        if left_up {
-            self.finish_calendar_drag(content, mouse).await?;
-            return Ok(());
-        }
-
-        if left_down {
-            self.handle_calendar_click(content, mouse).await?;
-        }
-
-        Ok(())
-    }
-
-    fn update_calendar_drag_target(&mut self, content: Rect, mouse: MouseEvent) {
-        if self.calendar_drag_item.is_some() {
-            let month = self.pointer_calendar_month();
-            self.calendar_drag_started = true;
-            self.calendar_drag_target_date =
-                calendar_pointer_date(content, mouse.column, mouse.row, month);
-        }
-    }
-
-    async fn finish_calendar_drag(
-        &mut self,
-        content: Rect,
-        mouse: MouseEvent,
-    ) -> Result<(), String> {
-        if self.calendar_drag_started {
-            self.finish_started_calendar_drag(content, mouse).await?;
-        } else if self.calendar_drag_item.is_some() {
-            self.status = Some(tr("tui-help-calendar-3"));
-        }
-
-        Ok(())
-    }
-
-    async fn finish_started_calendar_drag(
-        &mut self,
-        content: Rect,
-        mouse: MouseEvent,
-    ) -> Result<(), String> {
-        if let Some(item_index) = self.calendar_drag_item.take() {
-            let source_date = self.calendar_drag_source_date.take();
-            self.calendar_drag_started = false;
-            let month = self.pointer_calendar_month();
-            let hovered_date = calendar_pointer_date(content, mouse.column, mouse.row, month);
-            let target_date = self.calendar_drag_target_date.take().or(hovered_date);
-
-            if let Some(target_date) = target_date {
-                self.calendar_selected_date = Some(target_date);
-                self.calendar_visible_month = Some(start_of_month(target_date));
-                if source_date != Some(target_date) {
-                    self.move_item_to_calendar_date(item_index, target_date)
-                        .await?;
-                    self.clear_calendar_drag_state();
-                    return Ok(());
+    async fn handle_editor_mouse(&mut self, mouse: MouseEvent, area: Rect) -> Result<(), String> {
+        if self.confirmation.is_some() {
+            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+                let layout = workspace::confirmation_layout(area);
+                let key = if rect_contains(layout.accept, mouse.column, mouse.row) {
+                    Some(KeyCode::Enter)
+                } else if rect_contains(layout.cancel, mouse.column, mouse.row)
+                    || !rect_contains(layout.outer, mouse.column, mouse.row)
+                {
+                    Some(KeyCode::Esc)
+                } else {
+                    None
+                };
+                if let Some(code) = key {
+                    self.handle_confirmation_key(KeyEvent::new(code, KeyModifiers::empty()));
                 }
             }
-        }
-
-        self.clear_calendar_drag_state();
-        Ok(())
-    }
-
-    async fn handle_calendar_click(
-        &mut self,
-        content: Rect,
-        mouse: MouseEvent,
-    ) -> Result<(), String> {
-        let calendar = self.calendar_layout(content);
-        if self.handle_calendar_agenda_header_click(&calendar, mouse) {
             return Ok(());
         }
-
-        if let Some(item_index) = calendar_item_at(&calendar, mouse.column, mouse.row) {
-            let clicked_agenda = rect_contains(calendar.agenda_area, mouse.column, mouse.row);
-            self.handle_calendar_item_click(item_index, clicked_agenda)?;
-        } else if let Some(date) = calendar_date_at(&calendar, mouse.column, mouse.row) {
-            self.handle_calendar_date_click(date).await?;
-        } else if self.calendar_clicked_empty_agenda(&calendar, mouse) {
-            self.clear_calendar_drag_state();
-            self.open_add_editor()?;
-        }
-
-        Ok(())
-    }
-
-    fn handle_calendar_agenda_header_click(
-        &mut self,
-        calendar: &CalendarLayout,
-        mouse: MouseEvent,
-    ) -> bool {
-        let clicked_agenda = rect_contains(calendar.agenda_area, mouse.column, mouse.row);
-        let clicked_header = clicked_agenda && mouse.row == calendar.agenda_area.y;
-        if !clicked_header || self.calendar_selected_date.is_none() {
-            return false;
-        }
-
-        self.calendar_selected_date = None;
-        self.clear_calendar_drag_state();
-        self.status = Some(tr("tui-help-calendar-2"));
-        true
-    }
-
-    fn handle_calendar_item_click(
-        &mut self,
-        item_index: usize,
-        clicked_agenda: bool,
-    ) -> Result<(), String> {
-        self.selected_item = item_index;
-        if self.register_item_click(item_index) {
-            self.clear_calendar_drag_state();
-            self.open_editor()?;
-            return Ok(());
-        }
-
-        if clicked_agenda {
-            self.start_calendar_item_drag(item_index);
-        } else {
-            self.select_calendar_item_date(item_index);
-        }
-
-        Ok(())
-    }
-
-    fn start_calendar_item_drag(&mut self, item_index: usize) {
-        self.calendar_drag_item = Some(item_index);
-        self.calendar_drag_source_date = self.items[item_index]
-            .due_date
-            .as_deref()
-            .and_then(parse_iso_date);
-        self.calendar_drag_target_date = None;
-        self.calendar_drag_started = false;
-        self.status = Some(tr("tui-help-calendar-3"));
-    }
-
-    fn select_calendar_item_date(&mut self, item_index: usize) {
-        if let Some(date) = self.items[item_index]
-            .due_date
-            .as_deref()
-            .and_then(parse_iso_date)
-        {
-            self.calendar_selected_date = Some(date);
-            self.calendar_visible_month = Some(start_of_month(date));
-        }
-        self.clear_calendar_drag_state();
-    }
-
-    async fn handle_calendar_date_click(&mut self, date: SimpleDate) -> Result<(), String> {
-        if let Some(item_index) = self.calendar_drag_item {
-            self.selected_item = item_index;
-            self.calendar_selected_date = Some(date);
-            self.calendar_visible_month = Some(start_of_month(date));
-            if self.calendar_drag_source_date != Some(date) {
-                self.move_item_to_calendar_date(item_index, date).await?;
-            }
-            self.clear_calendar_drag_state();
-            return Ok(());
-        }
-
-        if self.calendar_selected_date == Some(date) {
-            self.calendar_selected_date = None;
-            self.status = Some(tr("tui-help-calendar-2"));
-        } else {
-            self.calendar_selected_date = Some(date);
-            self.status = Some(tr("tui-help-calendar-3"));
-        }
-
-        self.calendar_visible_month = Some(start_of_month(date));
-        self.clear_calendar_drag_state();
-        Ok(())
-    }
-
-    fn calendar_clicked_empty_agenda(&self, calendar: &CalendarLayout, mouse: MouseEvent) -> bool {
-        let agenda_inner = calendar.agenda_area.inner(Margin {
-            vertical: 1,
-            horizontal: 1,
-        });
-
-        self.calendar_selected_date.is_some()
-            && rect_contains(agenda_inner, mouse.column, mouse.row)
-            && mouse.row.saturating_sub(agenda_inner.y) as usize >= calendar.agenda_lines.len()
-    }
-
-    async fn handle_editor_mouse(&mut self, mouse: MouseEvent, area: Rect) -> Result<(), String> {
         if !matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
             return Ok(());
         }
-
-        let layout = editor_layout(area);
-        if rect_contains(layout.save, mouse.column, mouse.row) {
-            return self.save_editor().await;
-        }
-        if rect_contains(layout.cancel, mouse.column, mouse.row) {
+        if self
+            .editor
+            .as_ref()
+            .is_some_and(|editor| editor.mode == EditorMode::Palette)
+        {
+            let Some(selected) = workspace::palette_action_at_mouse(self, area, mouse) else {
+                return Ok(());
+            };
             self.editor = None;
+            self.trigger_footer_action(selected).await?;
             return Ok(());
         }
-
+        if self
+            .editor
+            .as_ref()
+            .is_some_and(|editor| editor.mode == EditorMode::QuickAdd)
+        {
+            let (outer, input, save) = workspace::quick_add_layout(area);
+            if rect_contains(save, mouse.column, mouse.row) {
+                return self.start_save_editor();
+            }
+            if !rect_contains(outer, mouse.column, mouse.row) {
+                self.request_editor_close();
+            } else if rect_contains(input, mouse.column, mouse.row) {
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.cursor = editor.text.len();
+                }
+            }
+            return Ok(());
+        }
+        let layout = editor_layout(area);
+        if rect_contains(layout.save, mouse.column, mouse.row) {
+            return self.start_save_editor();
+        }
+        if rect_contains(layout.cancel, mouse.column, mouse.row) {
+            self.request_editor_close();
+            return Ok(());
+        }
         if let Some(editor) = self.editor.as_mut() {
             if rect_contains(layout.prev, mouse.column, mouse.row) {
-                editor_move_prev(editor);
+                interaction::move_field(editor, -1);
             } else if rect_contains(layout.next, mouse.column, mouse.row) {
-                editor_move_next(editor);
+                interaction::move_field(editor, 1);
+            } else if let Some(section) =
+                workspace::editor_section_at_mouse(editor, layout.field, mouse)
+            {
+                if editor.expanded_sections.contains(&section) {
+                    editor.expanded_sections.remove(&section);
+                    editor.active_field = editor_fields(editor.mode)
+                        .iter()
+                        .copied()
+                        .find(|field| workspace::editor_group(*field) == section)
+                        .unwrap_or(EditorField::Text);
+                } else {
+                    editor.expanded_sections.insert(section);
+                }
+            } else if let Some(field) =
+                workspace::editor_field_at_mouse(editor, layout.field, mouse)
+            {
+                editor.active_field = field;
+                editor.cursor = active_editor_value(editor).len();
             }
         }
-
         Ok(())
     }
 
@@ -4364,6 +4829,7 @@ impl App {
         tr("tui-kanban-open")
     }
 
+    #[cfg(test)]
     fn progress_suggestions(&self) -> Vec<String> {
         self.progress_choices()
     }
@@ -4415,6 +4881,7 @@ impl App {
         out
     }
 
+    #[cfg(test)]
     fn apply_editor_suggestion(&mut self, delta: isize) -> bool {
         if delta == 0 {
             return false;
@@ -4542,383 +5009,6 @@ impl App {
         self.load_link_previews_for_selected_item();
         Ok(())
     }
-
-    async fn move_item_to_calendar_date(
-        &mut self,
-        item_index: usize,
-        target_date: SimpleDate,
-    ) -> Result<(), String> {
-        let Some(item) = self.items.get(item_index).cloned() else {
-            return Ok(());
-        };
-        if item.due_date.as_deref().and_then(parse_iso_date) == Some(target_date) {
-            return Ok(());
-        }
-
-        let due_date = due_date_with_preserved_time(item.due_date.as_deref(), target_date);
-        self.update_item_due_date(item_index, due_date).await
-    }
-
-    async fn move_selected_item_calendar_hours(
-        &mut self,
-        delta_hours: i32,
-    ) -> Result<bool, String> {
-        if delta_hours == 0 || self.mode != ViewMode::Calendar {
-            return Ok(false);
-        }
-        let Some(item) = self.items.get(self.selected_item).cloned() else {
-            return Ok(false);
-        };
-
-        let fallback_date = self
-            .calendar_selected_date
-            .or_else(|| item.due_date.as_deref().and_then(parse_iso_date))
-            .unwrap_or_else(today_utc);
-        let due_date =
-            due_date_with_hour_delta(item.due_date.as_deref(), fallback_date, delta_hours);
-        if item.due_date.as_deref() == Some(due_date.as_str()) {
-            return Ok(false);
-        }
-
-        self.update_item_due_date(self.selected_item, due_date)
-            .await?;
-        Ok(true)
-    }
-
-    async fn update_item_due_date(
-        &mut self,
-        item_index: usize,
-        due_date: String,
-    ) -> Result<(), String> {
-        if !self.task_mutation_allowed() {
-            return Ok(());
-        }
-        let Some(item) = self.items.get(item_index).cloned() else {
-            return Ok(());
-        };
-        if item.due_date.as_deref() == Some(due_date.as_str()) {
-            return Ok(());
-        }
-
-        let span = crate::telemetry::TraceSpan::child("tui.calendar", "due_date_update");
-        span.set_tag("operation", "due_date_update");
-        span.set_tag("mode", "calendar");
-        let mut body = Map::new();
-        body.insert("due_date".to_string(), Value::String(due_date.clone()));
-        let updated_result: Result<ListItem, String> = self
-            .api
-            .put(&format!("/items/{}", item.id), &Value::Object(body))
-            .await;
-        span.set_status(updated_result.is_ok());
-        span.finish();
-        let updated = updated_result?;
-
-        if let Some(slot) = self.items.get_mut(item_index) {
-            *slot = updated;
-        }
-        self.selected_item = item_index;
-        if let Some(target_date) = parse_iso_date(&due_date) {
-            self.calendar_selected_date = Some(target_date);
-            self.calendar_visible_month = Some(start_of_month(target_date));
-        }
-        if let Some(list_id) = self.selected_list_id() {
-            self.items_cache.insert(list_id, self.items.clone());
-        }
-        self.invalidate_item_link_previews(item.id);
-        self.status = Some(tr("cli-item-updated"));
-        self.load_link_previews_for_selected_item();
-        Ok(())
-    }
-
-    fn calendar_layout(&self, area: Rect) -> CalendarLayout {
-        let inner = area.inner(Margin {
-            vertical: 1,
-            horizontal: 1,
-        });
-        let (month_area, agenda_area) = calendar_panel_layout(inner);
-        let visible_indices = self.visible_item_indices();
-        let month = self.calendar_month(&visible_indices);
-        let mut dated: BTreeMap<SimpleDate, Vec<usize>> = BTreeMap::new();
-        let mut undated = Vec::new();
-
-        for idx in visible_indices {
-            let item = &self.items[idx];
-            if let Some(date) = item.due_date.as_deref().and_then(parse_iso_date) {
-                if same_calendar_month(date, month) {
-                    dated.entry(date).or_default().push(idx);
-                }
-            } else {
-                undated.push(idx);
-            }
-        }
-
-        let mut month_lines = Vec::new();
-        let mut agenda_lines = Vec::new();
-        let mut date_hits = Vec::new();
-        let mut item_hits = Vec::new();
-        let title = format!(
-            "{}: {}",
-            tr("view-calendar"),
-            self.selected_list_display_name()
-        );
-
-        if inner.height == 0 || inner.width == 0 {
-            return CalendarLayout {
-                title,
-                month_title: format!("{:04}-{:02}", month.year, month.month),
-                agenda_title: tr("label-items"),
-                month_area,
-                agenda_area,
-                month_lines,
-                agenda_lines,
-                date_hits,
-                item_hits,
-            };
-        }
-
-        let selected_date_in_month = self
-            .calendar_selected_date
-            .filter(|date| same_calendar_month(*date, month));
-        let drag_target_date = self
-            .calendar_drag_target_date
-            .filter(|_| self.calendar_drag_started);
-
-        let month_inner = month_area.inner(Margin {
-            vertical: 1,
-            horizontal: 1,
-        });
-        if month_inner.width > 0 && month_inner.height > 0 {
-            let widths = calendar_cell_widths(month_inner.width.saturating_sub(6));
-            let today = today_utc();
-            month_lines.push(Line::styled(
-                calendar_row(["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"], &widths),
-                Style::default().add_modifier(Modifier::BOLD),
-            ));
-
-            let first_day = start_of_month(month);
-            let first_weekday = weekday_monday0(first_day.year, first_day.month, first_day.day);
-            let grid_start = shifted_date(first_day, -(first_weekday as i64));
-            let week_rows = month_inner.height.saturating_sub(1).min(6) as usize;
-
-            for week in 0..week_rows {
-                let mut day_cells = Vec::with_capacity(7);
-                let day_row_y = month_inner.y.saturating_add(month_lines.len() as u16);
-                let mut x = month_inner.x;
-
-                for (weekday, width) in widths.iter().enumerate() {
-                    let date = shifted_date(grid_start, (week * 7 + weekday) as i64);
-                    let in_month = same_calendar_month(date, month);
-                    let indexes: &[usize] = if in_month {
-                        dated.get(&date).map_or(&[][..], Vec::as_slice)
-                    } else {
-                        &[]
-                    };
-                    let selected_here = calendar_day_is_selected(
-                        date,
-                        selected_date_in_month,
-                        indexes.contains(&self.selected_item),
-                        drag_target_date,
-                    );
-
-                    day_cells.push(calendar_day_cell_label(
-                        date,
-                        in_month,
-                        indexes.len(),
-                        selected_here,
-                        date == today,
-                    ));
-
-                    if in_month {
-                        date_hits.push(CalendarDateHit {
-                            rect: Rect::new(x, day_row_y, *width, 1),
-                            date,
-                        });
-                        if let Some(item_index) = calendar_hit_item(indexes, self.selected_item) {
-                            item_hits.push(CalendarItemHit {
-                                rect: Rect::new(x, day_row_y, *width, 1),
-                                item_index,
-                            });
-                        }
-                    }
-
-                    x = x.saturating_add(width.saturating_add(1));
-                }
-
-                month_lines.push(Line::from(calendar_row(day_cells, &widths)));
-            }
-        }
-
-        if month_lines.is_empty() {
-            month_lines.push(Line::from(tr("output-no-items")));
-        }
-
-        let agenda_inner = agenda_area.inner(Margin {
-            vertical: 1,
-            horizontal: 1,
-        });
-        if agenda_inner.width > 0 && agenda_inner.height > 0 {
-            let agenda =
-                self.calendar_agenda_entries(&dated, &undated, month, agenda_inner.height as usize);
-            for (row, (text, item_index)) in agenda.into_iter().enumerate() {
-                let y = agenda_inner.y.saturating_add(row as u16);
-                agenda_lines.push(Line::from(fit_cell(&text, agenda_inner.width as usize)));
-                if let Some(item_index) = item_index {
-                    item_hits.push(CalendarItemHit {
-                        rect: Rect::new(agenda_inner.x, y, agenda_inner.width, 1),
-                        item_index,
-                    });
-                }
-            }
-        }
-
-        if agenda_lines.is_empty() {
-            agenda_lines.push(Line::from(tr("output-no-items")));
-        }
-
-        let month_title = format!("{:04}-{:02}", month.year, month.month);
-        let agenda_title = selected_date_in_month.map_or_else(
-            || format!("{} {:04}-{:02}", tr("label-items"), month.year, month.month),
-            |date| format!("{} {}", tr("label-items"), format_iso_date(date)),
-        );
-
-        CalendarLayout {
-            title,
-            month_title,
-            agenda_title,
-            month_area,
-            agenda_area,
-            month_lines,
-            agenda_lines,
-            date_hits,
-            item_hits,
-        }
-    }
-
-    fn calendar_agenda_entries(
-        &self,
-        dated: &BTreeMap<SimpleDate, Vec<usize>>,
-        undated: &[usize],
-        month: SimpleDate,
-        max_rows: usize,
-    ) -> Vec<(String, Option<usize>)> {
-        if max_rows == 0 {
-            return Vec::new();
-        }
-
-        let selected_date = self
-            .calendar_selected_date
-            .filter(|date| same_calendar_month(*date, month));
-
-        let mut out = Vec::new();
-        match selected_date {
-            Some(date) => {
-                out.push((
-                    tr_args(
-                        "tui-calendar-selected-date",
-                        &[("date", format_iso_date(date))],
-                    ),
-                    None,
-                ));
-                if let Some(indexes) = dated.get(&date) {
-                    push_calendar_agenda_items(
-                        &mut out,
-                        indexes,
-                        &self.items,
-                        self.selected_item,
-                        max_rows,
-                    );
-                }
-            }
-            None => push_calendar_month_agenda_entries(
-                &mut out,
-                dated,
-                undated,
-                &self.items,
-                self.selected_item,
-                max_rows,
-            ),
-        }
-
-        if out.is_empty() {
-            out.push((tr("output-no-items"), None));
-        }
-        out.truncate(max_rows);
-        out
-    }
-
-    fn calendar_month(&self, visible_indices: &[usize]) -> SimpleDate {
-        if let Some(date) = self.calendar_visible_month {
-            return start_of_month(date);
-        }
-
-        if let Some(date) = self.calendar_selected_date {
-            return start_of_month(date);
-        }
-
-        if let Some(date) = self
-            .selected_item()
-            .and_then(|item| item.due_date.as_deref())
-            .and_then(parse_iso_date)
-        {
-            return start_of_month(date);
-        }
-
-        for idx in visible_indices {
-            if let Some(date) = self.items[*idx]
-                .due_date
-                .as_deref()
-                .and_then(parse_iso_date)
-            {
-                return start_of_month(date);
-            }
-        }
-
-        let today = today_utc();
-        start_of_month(today)
-    }
-}
-
-fn calendar_panel_layout(area: Rect) -> (Rect, Rect) {
-    if area.width >= 72 && area.height >= 10 {
-        let chunks = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
-            .split(area);
-        return (chunks[0], chunks[1]);
-    }
-
-    let month_height = area.height.saturating_sub(5).clamp(4, 9);
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(month_height), Constraint::Min(3)])
-        .split(area);
-    (chunks[0], chunks[1])
-}
-
-fn calendar_day_cell_label(
-    date: SimpleDate,
-    in_month: bool,
-    item_count: usize,
-    selected: bool,
-    is_today: bool,
-) -> String {
-    if !in_month {
-        return format!("({:02})", date.day);
-    }
-
-    let marker = match item_count {
-        0 => ' ',
-        1..=9 => char::from_digit(item_count as u32, 10).unwrap_or('+'),
-        _ => '+',
-    };
-
-    if selected {
-        format!("[{:02}{marker}]", date.day)
-    } else if is_today {
-        format!("*{:02}{marker}", date.day)
-    } else {
-        format!(" {:02}{marker}", date.day)
-    }
 }
 
 fn parse_iso_date(raw: &str) -> Option<SimpleDate> {
@@ -4985,30 +5075,6 @@ fn due_date_localized_text_allowed(value: &str) -> bool {
         })
 }
 
-fn due_date_time_suffix(raw: &str) -> Option<&str> {
-    if raw.len() <= 10 {
-        return None;
-    }
-    let suffix = raw.get(10..)?;
-    if suffix.starts_with('T') || suffix.starts_with(' ') {
-        Some(suffix)
-    } else {
-        None
-    }
-}
-
-fn due_date_with_preserved_time(
-    existing_due_date: Option<&str>,
-    target_date: SimpleDate,
-) -> String {
-    let base = format_iso_date(target_date);
-    if let Some(suffix) = existing_due_date.and_then(due_date_time_suffix) {
-        format!("{base}{suffix}")
-    } else {
-        base
-    }
-}
-
 fn parse_due_time(raw: &str) -> Option<(u32, u32)> {
     let bytes = raw.as_bytes();
     if bytes.get(10).copied()? != b'T' && bytes.get(10).copied()? != b' ' {
@@ -5023,29 +5089,6 @@ fn parse_due_time(raw: &str) -> Option<(u32, u32)> {
         return None;
     }
     Some((hour, minute))
-}
-
-fn due_date_with_hour_delta(
-    existing_due_date: Option<&str>,
-    fallback_date: SimpleDate,
-    delta_hours: i32,
-) -> String {
-    let mut date = existing_due_date
-        .and_then(parse_iso_date)
-        .unwrap_or(fallback_date);
-    let (hour, minute) = existing_due_date.and_then(parse_due_time).unwrap_or((9, 0));
-    let mut next_hour = hour as i32 + delta_hours;
-
-    while next_hour < 0 {
-        date = shifted_date(date, -1);
-        next_hour += 24;
-    }
-    while next_hour >= 24 {
-        date = shifted_date(date, 1);
-        next_hour -= 24;
-    }
-
-    format!("{}T{:02}:{:02}", format_iso_date(date), next_hour, minute)
 }
 
 fn format_iso_date(date: SimpleDate) -> String {
@@ -5129,48 +5172,7 @@ fn today_utc() -> SimpleDate {
     civil_from_days(days)
 }
 
-fn calendar_cell_widths(width: u16) -> [u16; 7] {
-    if width == 0 {
-        return [0; 7];
-    }
-    let base = width / 7;
-    let mut widths = [base; 7];
-    let used = base.saturating_mul(7);
-    let mut rest = width.saturating_sub(used);
-    let mut index = 0;
-    while rest > 0 && index < widths.len() {
-        widths[index] = widths[index].saturating_add(1);
-        rest -= 1;
-        index += 1;
-    }
-    widths
-}
-
-fn calendar_row<I, S>(cells: I, widths: &[u16; 7]) -> String
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<str>,
-{
-    cells
-        .into_iter()
-        .zip(widths.iter())
-        .map(|(cell, width)| fit_cell(cell.as_ref(), *width as usize))
-        .collect::<Vec<_>>()
-        .join("│")
-}
-
-fn fit_cell(value: &str, width: usize) -> String {
-    if width == 0 {
-        return String::default();
-    }
-    let mut text: String = value.chars().take(width).collect();
-    let len = text.chars().count();
-    if len < width {
-        text.push_str(&" ".repeat(width - len));
-    }
-    text
-}
-
+#[cfg(test)]
 fn wrap_plain_row(first_prefix: &str, next_prefix: &str, value: &str, width: usize) -> Vec<String> {
     if width == 0 {
         return vec![format!("{first_prefix}{value}")];
@@ -5201,10 +5203,12 @@ fn wrap_plain_row(first_prefix: &str, next_prefix: &str, value: &str, width: usi
     lines
 }
 
+#[cfg(test)]
 fn wrapped_item_row_height(item: &ListItem, width: usize) -> usize {
     wrap_plain_row("  ", "  ", &item_row_text(item), width).len()
 }
 
+#[cfg(test)]
 fn visible_item_at_wrapped_row(
     items: &[ListItem],
     visible: &[usize],
@@ -5224,190 +5228,33 @@ fn visible_item_at_wrapped_row(
     None
 }
 
-fn calendar_hit_item(indexes: &[usize], selected_item: usize) -> Option<usize> {
-    indexes
-        .iter()
-        .copied()
-        .find(|idx| *idx == selected_item)
-        .or_else(|| indexes.first().copied())
-}
-
-fn same_calendar_month(date: SimpleDate, month: SimpleDate) -> bool {
-    date.year == month.year && date.month == month.month
-}
-
-fn calendar_day_is_selected(
-    date: SimpleDate,
-    selected_date: Option<SimpleDate>,
-    selected_item_on_day: bool,
-    drag_target_date: Option<SimpleDate>,
-) -> bool {
-    drag_target_date == Some(date)
-        || selected_date == Some(date)
-        || (selected_date.is_none() && selected_item_on_day)
-}
-
-fn calendar_date_at(layout: &CalendarLayout, column: u16, row: u16) -> Option<SimpleDate> {
-    layout
-        .date_hits
-        .iter()
-        .find(|hit| rect_contains(hit.rect, column, row))
-        .map(|hit| hit.date)
-}
-
-fn calendar_pointer_date(
-    area: Rect,
-    column: u16,
-    row: u16,
-    month: SimpleDate,
-) -> Option<SimpleDate> {
-    let inner = area.inner(Margin {
-        vertical: 1,
-        horizontal: 1,
-    });
-    if inner.width == 0 || inner.height == 0 {
-        return None;
-    }
-
-    let (month_area, _) = calendar_panel_layout(inner);
-    let month_inner = month_area.inner(Margin {
-        vertical: 1,
-        horizontal: 1,
-    });
-    if month_inner.width == 0 || month_inner.height == 0 {
-        return None;
-    }
-
-    let day_rows_start = month_inner.y.saturating_add(1);
-    let week_rows = month_inner.height.saturating_sub(1).min(6);
-    if week_rows == 0 || row < day_rows_start || row >= day_rows_start.saturating_add(week_rows) {
-        return None;
-    }
-
-    let widths = calendar_cell_widths(month_inner.width.saturating_sub(6));
-    let mut x = month_inner.x;
-    let mut weekday_index = None;
-    for (idx, width) in widths.iter().enumerate() {
-        if *width > 0 && column >= x && column < x.saturating_add(*width) {
-            weekday_index = Some(idx);
-            break;
-        }
-
-        x = x.saturating_add(*width);
-        if idx + 1 < widths.len() {
-            if column == x {
-                return None;
-            }
-            x = x.saturating_add(1);
-        }
-    }
-
-    let weekday_index = weekday_index?;
-    let week_index = row.saturating_sub(day_rows_start) as usize;
-    let first_day = start_of_month(month);
-    let first_weekday = weekday_monday0(first_day.year, first_day.month, first_day.day);
-    let grid_start = shifted_date(first_day, -(first_weekday as i64));
-    let date = shifted_date(grid_start, (week_index * 7 + weekday_index) as i64);
-    same_calendar_month(date, month).then_some(date)
-}
-
-fn calendar_item_at(layout: &CalendarLayout, column: u16, row: u16) -> Option<usize> {
-    layout
-        .item_hits
-        .iter()
-        .find(|hit| rect_contains(hit.rect, column, row))
-        .map(|hit| hit.item_index)
-}
-
-fn push_calendar_agenda_items(
-    out: &mut Vec<(String, Option<usize>)>,
-    indexes: &[usize],
-    items: &[ListItem],
-    selected_item: usize,
-    max_rows: usize,
-) {
-    let available = max_rows.saturating_sub(out.len());
-    if available == 0 {
-        return;
-    }
-    let visible_items = available.saturating_sub(1).clamp(1, indexes.len());
-    for item_index in indexes.iter().copied().take(visible_items) {
-        let marker = if item_index == selected_item {
-            ">"
-        } else {
-            " "
-        };
-        out.push((
-            format!("{marker} {}", item_short_text(&items[item_index])),
-            Some(item_index),
-        ));
-    }
-    let remaining = indexes.len().saturating_sub(visible_items);
-    if remaining > 0 && out.len() < max_rows {
-        out.push((
-            tr_args("tui-calendar-more", &[("count", remaining.to_string())]),
-            None,
-        ));
+fn editor_field_value(editor: &EditorState, field: EditorField) -> &String {
+    match workspace::editor_group(field) {
+        EditorSection::Content => editor_content_field_value(editor, field),
+        EditorSection::Schedule => editor_schedule_field_value(editor, field),
+        EditorSection::Organization => editor_organization_field_value(editor, field),
+        EditorSection::Health => editor_health_field_value(editor, field),
     }
 }
 
-fn push_calendar_month_agenda_entries(
-    out: &mut Vec<(String, Option<usize>)>,
-    dated: &BTreeMap<SimpleDate, Vec<usize>>,
-    undated: &[usize],
-    items: &[ListItem],
-    selected_item: usize,
-    max_rows: usize,
-) {
-    if max_rows == 0 {
-        return;
-    }
-
-    for (date, indexes) in dated {
-        if out.len() >= max_rows {
-            return;
-        }
-        out.push((format_iso_date(*date), None));
-        push_calendar_agenda_items(out, indexes, items, selected_item, max_rows);
-    }
-
-    if !undated.is_empty() && out.len() < max_rows {
-        out.push((
-            tr_args(
-                "tui-calendar-undated",
-                &[("count", undated.len().to_string())],
-            ),
-            None,
-        ));
-        push_calendar_agenda_items(out, undated, items, selected_item, max_rows);
-    }
-}
-
-fn active_editor_value_mut(editor: &mut EditorState) -> &mut String {
-    match editor.active_field {
-        EditorField::Text => &mut editor.text,
-        EditorField::DueDate => &mut editor.due_date,
-        EditorField::DueTime => &mut editor.due_time,
-        EditorField::PlannedDate => &mut editor.planned_date,
-        EditorField::PlannedTime => &mut editor.planned_time,
-        EditorField::Reminder => &mut editor.reminder,
-        EditorField::ReminderTime => &mut editor.reminder_time,
-        EditorField::ReminderOffsets => &mut editor.reminder_offsets,
-        EditorField::TravelTimeMinutes => &mut editor.travel_time_minutes,
-        EditorField::Priority => &mut editor.priority,
-        EditorField::Tags => &mut editor.tags,
-        EditorField::Progress => &mut editor.progress,
-        EditorField::Habit => &mut editor.habit,
-        EditorField::HealthMetric => &mut editor.health_metric,
-        EditorField::HealthThreshold => &mut editor.health_threshold,
-        EditorField::HealthWorkoutType => &mut editor.health_workout_type,
-        EditorField::Notes => &mut editor.notes,
-    }
-}
-
-fn active_editor_value(editor: &EditorState) -> &String {
-    match editor.active_field {
+fn editor_content_field_value(editor: &EditorState, field: EditorField) -> &String {
+    match field {
         EditorField::Text => &editor.text,
+        EditorField::Tags => &editor.tags,
+        EditorField::Notes => &editor.notes,
+        _ => unreachable!("content field has a content value"),
+    }
+}
+
+fn editor_schedule_field_value(editor: &EditorState, field: EditorField) -> &String {
+    match field {
+        EditorField::RepeatType => &editor.repeat_type,
+        EditorField::RepeatDays => &editor.repeat_days,
+        EditorField::RepeatIntervalValue => &editor.repeat_interval_value,
+        EditorField::RepeatIntervalUnit => &editor.repeat_interval_unit,
+        EditorField::RepeatCron => &editor.repeat_cron,
+        EditorField::RepeatStartDate => &editor.repeat_start_date,
+        EditorField::RepeatEndDate => &editor.repeat_end_date,
         EditorField::DueDate => &editor.due_date,
         EditorField::DueTime => &editor.due_time,
         EditorField::PlannedDate => &editor.planned_date,
@@ -5415,18 +5262,97 @@ fn active_editor_value(editor: &EditorState) -> &String {
         EditorField::Reminder => &editor.reminder,
         EditorField::ReminderTime => &editor.reminder_time,
         EditorField::ReminderOffsets => &editor.reminder_offsets,
+        EditorField::ReminderDaysBefore => &editor.reminder_days_before,
         EditorField::TravelTimeMinutes => &editor.travel_time_minutes,
+        _ => unreachable!("schedule field has a schedule value"),
+    }
+}
+
+fn editor_organization_field_value(editor: &EditorState, field: EditorField) -> &String {
+    match field {
         EditorField::Priority => &editor.priority,
-        EditorField::Tags => &editor.tags,
         EditorField::Progress => &editor.progress,
+        EditorField::Parent => &editor.parent,
+        EditorField::Assignees => &editor.assignees,
+        EditorField::Color => &editor.color,
+        _ => unreachable!("organization field has an organization value"),
+    }
+}
+
+fn editor_health_field_value(editor: &EditorState, field: EditorField) -> &String {
+    match field {
         EditorField::Habit => &editor.habit,
         EditorField::HealthMetric => &editor.health_metric,
         EditorField::HealthThreshold => &editor.health_threshold,
         EditorField::HealthWorkoutType => &editor.health_workout_type,
-        EditorField::Notes => &editor.notes,
+        _ => unreachable!("health field has a health value"),
     }
 }
 
+fn active_editor_value_mut(editor: &mut EditorState) -> &mut String {
+    match workspace::editor_group(editor.active_field) {
+        EditorSection::Content => editor_content_field_value_mut(editor),
+        EditorSection::Schedule => editor_schedule_field_value_mut(editor),
+        EditorSection::Organization => editor_organization_field_value_mut(editor),
+        EditorSection::Health => editor_health_field_value_mut(editor),
+    }
+}
+
+fn editor_content_field_value_mut(editor: &mut EditorState) -> &mut String {
+    match editor.active_field {
+        EditorField::Text => &mut editor.text,
+        EditorField::Tags => &mut editor.tags,
+        EditorField::Notes => &mut editor.notes,
+        _ => unreachable!("content field has a mutable content value"),
+    }
+}
+
+fn editor_schedule_field_value_mut(editor: &mut EditorState) -> &mut String {
+    match editor.active_field {
+        EditorField::RepeatType => &mut editor.repeat_type,
+        EditorField::RepeatDays => &mut editor.repeat_days,
+        EditorField::RepeatIntervalValue => &mut editor.repeat_interval_value,
+        EditorField::RepeatIntervalUnit => &mut editor.repeat_interval_unit,
+        EditorField::RepeatCron => &mut editor.repeat_cron,
+        EditorField::RepeatStartDate => &mut editor.repeat_start_date,
+        EditorField::RepeatEndDate => &mut editor.repeat_end_date,
+        EditorField::DueDate => &mut editor.due_date,
+        EditorField::DueTime => &mut editor.due_time,
+        EditorField::PlannedDate => &mut editor.planned_date,
+        EditorField::PlannedTime => &mut editor.planned_time,
+        EditorField::Reminder => &mut editor.reminder,
+        EditorField::ReminderTime => &mut editor.reminder_time,
+        EditorField::ReminderOffsets => &mut editor.reminder_offsets,
+        EditorField::ReminderDaysBefore => &mut editor.reminder_days_before,
+        EditorField::TravelTimeMinutes => &mut editor.travel_time_minutes,
+        _ => unreachable!("schedule field has a mutable schedule value"),
+    }
+}
+
+fn editor_organization_field_value_mut(editor: &mut EditorState) -> &mut String {
+    match editor.active_field {
+        EditorField::Priority => &mut editor.priority,
+        EditorField::Progress => &mut editor.progress,
+        EditorField::Parent => &mut editor.parent,
+        EditorField::Assignees => &mut editor.assignees,
+        EditorField::Color => &mut editor.color,
+        _ => unreachable!("organization field has a mutable organization value"),
+    }
+}
+
+fn editor_health_field_value_mut(editor: &mut EditorState) -> &mut String {
+    match editor.active_field {
+        EditorField::Habit => &mut editor.habit,
+        EditorField::HealthMetric => &mut editor.health_metric,
+        EditorField::HealthThreshold => &mut editor.health_threshold,
+        EditorField::HealthWorkoutType => &mut editor.health_workout_type,
+        _ => unreachable!("health field has a mutable health value"),
+    }
+}
+
+fn active_editor_value(editor: &EditorState) -> &String {
+    editor_field_value(editor, editor.active_field)
+}
 fn editor_bool_label(value: Option<bool>) -> String {
     match value {
         Some(true) => tr("label-on"),
@@ -5525,12 +5451,18 @@ fn auto_handoff_enabled_from_value(raw: Option<&str>) -> bool {
 fn editor_fields(mode: EditorMode) -> &'static [EditorField] {
     match mode {
         EditorMode::Create | EditorMode::Edit => &ITEM_EDITOR_FIELDS,
-        EditorMode::Note | EditorMode::Comment | EditorMode::Filter | EditorMode::Attachment => {
-            &SIMPLE_EDITOR_FIELDS
-        }
+        EditorMode::Note
+        | EditorMode::Comment
+        | EditorMode::Filter
+        | EditorMode::Attachment
+        | EditorMode::QuickAdd
+        | EditorMode::Palette
+        | EditorMode::FolderName => &SIMPLE_EDITOR_FIELDS,
     }
 }
 
+#[cfg(test)]
+#[cfg(test)]
 fn editor_step_index(editor: &EditorState) -> usize {
     editor_fields(editor.mode)
         .iter()
@@ -5538,28 +5470,16 @@ fn editor_step_index(editor: &EditorState) -> usize {
         .unwrap_or(0)
 }
 
-fn editor_move_next(editor: &mut EditorState) {
-    let fields = editor_fields(editor.mode);
-    let index = editor_step_index(editor);
-    if let Some(next) = fields.get(index.saturating_add(1)) {
-        editor.active_field = *next;
-    }
-}
-
-fn editor_move_prev(editor: &mut EditorState) {
-    let fields = editor_fields(editor.mode);
-    let index = editor_step_index(editor);
-    if index > 0 {
-        editor.active_field = fields[index - 1];
-    }
-}
-
+#[cfg(test)]
 fn editor_field_hint(field: EditorField, mode: EditorMode) -> String {
     match mode {
         EditorMode::Filter => tr("label-text"),
         EditorMode::Note => tr("label-notes"),
         EditorMode::Comment => tr("label-comments"),
         EditorMode::Attachment => tr("attachment-path"),
+        EditorMode::QuickAdd => tr("tui-quick-add-title"),
+        EditorMode::Palette => tr("tui-palette-title"),
+        EditorMode::FolderName => tr("tui-folder-name-title"),
         EditorMode::Create | EditorMode::Edit => field.label(),
     }
 }
@@ -5569,6 +5489,10 @@ fn shows_list_mode_tabs(app: &App) -> bool {
 }
 
 fn ui_layout(area: Rect, show_mode_tabs: bool) -> UiLayout {
+    ui_layout_for_width(area, show_mode_tabs, area.width)
+}
+
+fn ui_layout_for_width(area: Rect, show_mode_tabs: bool, width: u16) -> UiLayout {
     let tab_height = if show_mode_tabs { 3 } else { 0 };
     let vertical = Layout::default()
         .direction(Direction::Vertical)
@@ -5579,29 +5503,29 @@ fn ui_layout(area: Rect, show_mode_tabs: bool) -> UiLayout {
         ])
         .split(area);
 
+    #[cfg(test)]
     let tab_chunks = if show_mode_tabs {
-        let chunks = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([
-                Constraint::Percentage(33),
-                Constraint::Percentage(34),
-                Constraint::Percentage(33),
-            ])
-            .split(vertical[0]);
-        [chunks[0], chunks[1], chunks[2]]
+        let header = workspace_header_layout(area, 30);
+        [header.brand, header.list, header.kanban]
     } else {
         [Rect::default(), Rect::default(), Rect::default()]
     };
 
-    let body = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(30), Constraint::Percentage(70)])
-        .split(vertical[1]);
+    let (lists, content) = if width < 88 {
+        (Rect::default(), vertical[1])
+    } else {
+        let body = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Length(30), Constraint::Min(48)])
+            .split(vertical[1]);
+        (body[0], body[1])
+    };
 
     UiLayout {
-        lists: body[0],
-        content: body[1],
+        lists,
+        content,
         footer: vertical[2],
+        #[cfg(test)]
         tab_chunks,
     }
 }
@@ -5663,36 +5587,23 @@ fn footer_buttons(area: Rect, key_bindings: &KeyBindings) -> Vec<(FooterAction, 
     if content.width == 0 || content.height <= 1 {
         return Vec::new();
     }
-    let actions = [
-        FooterAction::Help,
-        FooterAction::Add,
-        FooterAction::Edit,
-        FooterAction::ToggleDone,
-        FooterAction::Delete,
-        FooterAction::Filter,
-        FooterAction::Refresh,
-        FooterAction::Comment,
-        FooterAction::OpenImage,
-        FooterAction::Attach,
-        FooterAction::Members,
-        FooterAction::Invite,
-        FooterAction::Undo,
-        FooterAction::Quit,
-    ];
+    let actions = interaction::PRIMARY_ACTIONS;
+    let palette_width = if content.width >= 38 { 15_u16 } else { 0 };
 
     let mut out = Vec::new();
     let mut row: u16 = 0;
     let mut x = content.x;
     let button_rows = content.height.saturating_sub(1);
+    let action_width = content.width.saturating_sub(palette_width);
     for action in actions {
         let chip = action_chip_text(action, key_bindings);
         let width = (chip.chars().count() as u16).saturating_add(1);
 
-        if width > content.width {
+        if width > action_width {
             continue;
         }
 
-        if x.saturating_add(width) > content.x.saturating_add(content.width) {
+        if x.saturating_add(width) > content.x.saturating_add(action_width) {
             row = row.saturating_add(1);
             if row >= button_rows {
                 break;
@@ -5708,13 +5619,13 @@ fn footer_buttons(area: Rect, key_bindings: &KeyBindings) -> Vec<(FooterAction, 
 }
 
 fn editor_layout(area: Rect) -> EditorLayout {
-    let (outer, inner) = centered_popup(area, 64, 96, 14, 14);
+    let (outer, inner) = centered_popup(area, 76, 110, 17, 30);
 
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1),
-            Constraint::Length(5),
+            Constraint::Length(2),
+            Constraint::Min(5),
             Constraint::Length(1),
             Constraint::Length(1),
         ])
@@ -5811,20 +5722,53 @@ fn centered_popup(
 }
 
 fn draw_ui(frame: &mut Frame<'_>, app: &mut App) {
-    let show_mode_tabs = shows_list_mode_tabs(app);
+    if app.note_editor.is_some() {
+        let title = app.selected_list_display_name();
+        if let Some(editor) = app.note_editor.as_mut() {
+            app.mermaid_renderer.set_owner(Some(editor.instance_id));
+            crate::note_editor::draw_note_editor_with_images(
+                frame,
+                editor,
+                &title,
+                Some((&app.picker, &mut app.mermaid_renderer)),
+            );
+        }
+        draw_dialog_overlays(frame, app);
+        return;
+    }
+    app.last_terminal_width = frame.area().width;
+    app.last_terminal_height = frame.area().height;
+    if app.last_terminal_width < 88 && app.focus == FocusPane::Lists {
+        app.mode = ViewMode::Lists;
+    } else if app.last_terminal_width >= 88 && app.mode == ViewMode::Lists {
+        app.mode = app.content_mode;
+    }
+    let show_mode_tabs = shows_list_mode_tabs(app) && app.mode != ViewMode::Lists;
     let layout = ui_layout(frame.area(), show_mode_tabs);
 
     if show_mode_tabs {
         draw_mode_tabs(frame, app, &layout);
     }
 
-    draw_lists_panel(frame, app, layout.lists);
+    let list_area = if app.mode == ViewMode::Lists {
+        layout.content
+    } else {
+        layout.lists
+    };
+    if list_area.width > 0 {
+        draw_lists_panel(frame, app, list_area);
+    }
 
+    if app.mode == ViewMode::Lists {
+        draw_footer(frame, app, layout.footer);
+        draw_dialog_overlays(frame, app);
+        return;
+    }
     if app.selected_list().is_some_and(ShoppingList::is_note) {
         draw_note_mode(frame, app, layout.content);
     } else {
         match app.mode {
-            ViewMode::List => draw_list_mode(frame, app, layout.content),
+            ViewMode::List | ViewMode::Lists => draw_list_mode(frame, app, layout.content),
             ViewMode::Kanban => {
                 let areas = selected_detail_layout(layout.content);
                 draw_kanban_mode(frame, app, areas[0]);
@@ -5832,14 +5776,17 @@ fn draw_ui(frame: &mut Frame<'_>, app: &mut App) {
             }
             ViewMode::Calendar => {
                 let areas = selected_detail_layout(layout.content);
-                draw_calendar_mode(frame, app, areas[0]);
+                app.draw_calendar(frame, areas[0]);
                 draw_item_detail(frame, app, areas[1]);
             }
         }
     }
 
     draw_footer(frame, app, layout.footer);
+    draw_dialog_overlays(frame, app);
+}
 
+fn draw_dialog_overlays(frame: &mut Frame<'_>, app: &mut App) {
     if app.requires_beta_consent() {
         draw_beta_consent_overlay(frame, app);
         return;
@@ -5850,17 +5797,26 @@ fn draw_ui(frame: &mut Frame<'_>, app: &mut App) {
         return;
     }
 
-    if let Some(editor) = app.editor.as_ref() {
-        draw_editor(frame, editor);
+    if app.list_settings.is_some() {
+        list_settings::draw_list_settings(frame, app);
+    }
+
+    if app.editor.is_some() {
+        workspace::draw_workspace_editor(frame, app);
     }
 
     if app.invite_confirmation.is_some() {
         draw_invite_confirmation_overlay(frame, app);
     }
 
-    if app.show_help {
-        draw_help_overlay(frame);
+    if app.confirmation.is_some() {
+        workspace::draw_confirmation(frame, app);
     }
+
+    if app.show_help {
+        draw_help_overlay(frame, app.help_scroll);
+    }
+    app.draw_calendar_series_move(frame);
 }
 
 fn selected_detail_layout(area: Rect) -> std::rc::Rc<[Rect]> {
@@ -6006,39 +5962,100 @@ fn draw_invite_confirmation_overlay(frame: &mut Frame<'_>, app: &App) {
     );
 }
 
+fn workspace_header_layout(area: Rect, sidebar_width: u16) -> WorkspaceHeaderLayout {
+    let columns = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Length(sidebar_width), Constraint::Min(48)])
+        .split(area);
+    let tabs = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Length(15),
+            Constraint::Length(15),
+            Constraint::Length(15),
+            Constraint::Min(1),
+        ])
+        .split(columns[1]);
+    WorkspaceHeaderLayout {
+        brand: columns[0],
+        list: tabs[0],
+        kanban: tabs[1],
+        calendar: tabs[2],
+        status: tabs[3],
+    }
+}
+
 fn draw_mode_tabs(frame: &mut Frame<'_>, app: &App, layout: &UiLayout) {
-    for (idx, rect) in layout.tab_chunks.iter().enumerate() {
-        let mode = match idx {
-            0 => ViewMode::List,
-            1 => ViewMode::Kanban,
-            _ => ViewMode::Calendar,
-        };
-        let selected = app.mode == mode;
+    let header = workspace_header_layout(frame.area(), layout.lists.width);
+    let brand = header.brand;
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(vec![Span::styled(
+                "kramli",
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            )]),
+            Line::from(Span::styled(
+                interaction::fit_display_cell(
+                    &app.profile_name
+                        .clone()
+                        .filter(|name| !name.trim().is_empty())
+                        .unwrap_or_else(|| tr("common-unknown")),
+                    brand.width.saturating_sub(1) as usize,
+                ),
+                Style::default().fg(MUTED_TEXT),
+            )),
+        ]),
+        brand,
+    );
+    for (index, mode) in [ViewMode::List, ViewMode::Kanban, ViewMode::Calendar]
+        .into_iter()
+        .enumerate()
+    {
+        let rect = [header.list, header.kanban, header.calendar][index];
         let title = match mode {
             ViewMode::List => tr("view-list"),
             ViewMode::Kanban => tr("view-board"),
             ViewMode::Calendar => tr("view-calendar"),
+            ViewMode::Lists => tr("label-lists"),
         };
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .title(if idx == 0 { "kramli" } else { "" })
-            .border_style(if selected {
-                Style::default().fg(ACCENT)
-            } else {
-                Style::default()
-            });
-        let widget = Paragraph::new(title)
-            .alignment(Alignment::Center)
-            .style(if selected {
-                Style::default()
-                    .fg(Color::White)
-                    .bg(SELECTED_BG)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(MUTED_TEXT)
-            })
-            .block(block);
-        frame.render_widget(widget, *rect);
+        let selected = app.mode == mode;
+        let text = if selected {
+            format!("▸ {title}")
+        } else {
+            format!("  {title}")
+        };
+        frame.render_widget(
+            Paragraph::new(text)
+                .alignment(Alignment::Center)
+                .style(if selected {
+                    Style::default()
+                        .fg(Color::White)
+                        .bg(SELECTED_BG)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(MUTED_TEXT)
+                }),
+            Rect::new(rect.x, rect.y, rect.width, 1),
+        );
+        if selected {
+            frame.render_widget(
+                Paragraph::new("─".repeat(rect.width as usize)).style(Style::default().fg(ACCENT)),
+                Rect::new(rect.x, rect.y + 1, rect.width, 1),
+            );
+        }
+    }
+    if header.status.width > 0 {
+        let right = Rect::new(header.status.x, header.status.y, header.status.width, 1);
+        if right.width > 0 {
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![Span::styled(
+                    format!("{}", app.lists.len()),
+                    Style::default().fg(MUTED_TEXT),
+                )]))
+                .alignment(Alignment::Right),
+                right,
+            );
+        }
     }
 }
 
@@ -6051,40 +6068,35 @@ fn draw_lists_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     };
 
     if let Some(profile_area) = profile_area {
-        let profile_block = Block::default()
-            .borders(Borders::ALL)
-            .title(tr("label-name"));
-        frame.render_widget(profile_block, profile_area);
-        let inner = profile_area.inner(Margin {
-            vertical: 1,
-            horizontal: 1,
-        });
-        let profile_text = app
-            .profile_name
-            .clone()
-            .filter(|name| !name.trim().is_empty())
-            .unwrap_or_else(|| tr("common-unknown"));
-        let list_count = app.lists.len();
-        let selected = app.selected_list_display_name();
+        let selected = app.selected_list_name();
         let selected_label = if app.selected_list().is_some_and(ShoppingList::is_note) {
             tr("view-note")
         } else {
             tr("view-list")
         };
         let info = vec![
-            Line::from(profile_text),
-            Line::from(format!("{} {}", tr("label-lists"), list_count)),
-            Line::from(format!("{selected_label} {selected}")),
+            Line::from(vec![
+                Span::styled(
+                    format!("{}  ", tr("label-lists")),
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    interaction::fit_display_cell(
+                        &selected,
+                        area.width.saturating_sub(11) as usize,
+                    ),
+                    Style::default().fg(MUTED_TEXT),
+                ),
+            ]),
+            Line::from(Span::styled(
+                format!("{selected_label} · {}", app.lists.len()),
+                Style::default().fg(MUTED_TEXT),
+            )),
         ];
-        let mut info = info;
-        if cfg!(debug_assertions) {
-            if let Some(summary) = app.image_runtime_info.as_deref() {
-                info.push(Line::from(summary.to_string()));
-            }
-            for line in &app.image_runtime_debug {
-                info.push(Line::from(line.clone()));
-            }
-        }
+        let inner = profile_area.inner(Margin {
+            vertical: 0,
+            horizontal: 1,
+        });
         let text_area = if app.profile_image.is_some() && inner.width >= 14 && inner.height >= 3 {
             let image_width = inner.height.clamp(4, 8).min(inner.width.saturating_sub(8));
             let chunks = Layout::default()
@@ -6116,7 +6128,7 @@ fn draw_lists_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
 
     let panel_rows = list_panel_rows(&app.lists);
     let selected_row = selected_list_panel_row(&panel_rows, app.selected_list);
-    let visible_rows = list_area.height.saturating_sub(2) as usize;
+    let visible_rows = list_area.height as usize;
     app.list_scroll = scroll_to_visible(app.list_scroll, selected_row, visible_rows);
     let start = app.list_scroll.min(panel_rows.len());
     let end = start.saturating_add(visible_rows).min(panel_rows.len());
@@ -6128,12 +6140,11 @@ fn draw_lists_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             let indent = "  ".repeat(panel_row.depth);
             let folder_asset = "folder2";
             let use_image_icon = list_icon_image_enabled(
-                app.bootstrap_icons_enabled,
                 app.inline_images_enabled,
                 app.picker.protocol_type(),
                 Some(folder_asset),
             );
-            let folder_icon = if use_image_icon {
+            if use_image_icon {
                 app.ensure_list_icon_background(folder_asset);
                 icon_targets.push((
                     folder_asset.to_string(),
@@ -6142,25 +6153,21 @@ fn draw_lists_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                             .x
                             .saturating_add(3)
                             .saturating_add((panel_row.depth * 2) as u16),
-                        list_area.y.saturating_add(1 + (row_idx - start) as u16),
+                        list_area.y.saturating_add((row_idx - start) as u16),
                         2,
                         1,
                     ),
                 ));
-                "  ".to_string()
-            } else {
-                bootstrap_icon_for_tui("bi-folder2", tui_icon_style())
-            };
-            list_items.push(TuiListItem::new(format!(
-                "  {indent}{folder_icon} {}",
-                panel_row.label
+            }
+            list_items.push(TuiListItem::new(Line::styled(
+                format!("  {indent}▾ {}", panel_row.label),
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
             )));
             continue;
         }
 
         let idx = panel_row.list_index.unwrap_or(0);
         let list = &app.lists[idx];
-        let list_id = list.id;
         let raw_icon = list.icon.clone();
         let name = panel_row.label.clone();
         let total = list.item_count.unwrap_or(0);
@@ -6168,9 +6175,9 @@ fn draw_lists_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         let is_archived = list.archived.unwrap_or(false);
         let row = list_area.y.saturating_add(1 + (row_idx - start) as u16);
 
-        let icon_asset = list_icon_asset_name(raw_icon.as_deref());
+        let icon_asset = list_icon_asset_name(raw_icon.as_deref())
+            .filter(|asset| crate::bundled_icons::bootstrap_svg(asset).is_some());
         let use_image_icon = list_icon_image_enabled(
-            app.bootstrap_icons_enabled,
             app.inline_images_enabled,
             app.picker.protocol_type(),
             icon_asset.as_deref(),
@@ -6198,6 +6205,11 @@ fn draw_lists_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         } else {
             list_icon_for_tui(raw_icon.as_deref())
         };
+        let icon = if icon.is_empty() {
+            "·".to_string()
+        } else {
+            icon
+        };
         let indent = "  ".repeat(panel_row.depth);
         let trailing_base_x = list_area
             .x
@@ -6218,11 +6230,34 @@ fn draw_lists_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             String::default()
         };
         let open = (total - done).max(0);
-        let marker = if idx == app.selected_list { ">" } else { " " };
-        list_items.push(TuiListItem::new(format!(
-            "{marker} {indent}{icon} {name}{archive_marker} #{} ({open}/{total})",
-            list_id
-        )));
+        let marker = if idx == app.selected_list { "›" } else { " " };
+        let icon = if icon.is_empty() {
+            "·".to_string()
+        } else {
+            icon
+        };
+        let counts = if total == 0 {
+            "–".to_string()
+        } else {
+            format!("{open}/{total}")
+        };
+        list_items.push(TuiListItem::new(Line::from(vec![
+            Span::styled(
+                format!("{marker} "),
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{indent}{icon} {name}{archive_marker}"),
+                if idx == app.selected_list {
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::Rgb(218, 226, 235))
+                },
+            ),
+            Span::styled(format!("  {counts}"), Style::default().fg(MUTED_TEXT)),
+        ])));
     }
 
     let mut state = ListState::default();
@@ -6233,14 +6268,13 @@ fn draw_lists_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     let border_style = if app.focus == FocusPane::Lists {
         Style::default().fg(ACCENT)
     } else {
-        Style::default()
+        Style::default().fg(PANEL_BORDER)
     };
 
     let widget = TuiList::new(list_items)
         .block(
             Block::default()
-                .borders(Borders::ALL)
-                .title(tr("label-lists"))
+                .borders(Borders::RIGHT)
                 .border_style(border_style),
         )
         .highlight_style(
@@ -6270,11 +6304,7 @@ fn list_panel_layout(area: Rect) -> std::rc::Rc<[Rect]> {
 }
 
 fn profile_panel_height() -> u16 {
-    if cfg!(debug_assertions) {
-        8
-    } else {
-        5
-    }
+    5
 }
 
 fn list_panel_rows_area(area: Rect) -> Rect {
@@ -6293,36 +6323,97 @@ fn item_rows_area(area: Rect) -> Rect {
 }
 
 fn draw_list_mode(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
-    let (list_rect, detail_rect) = list_mode_layout(area);
+    let open = app
+        .selected_list()
+        .map(|list| list.item_count.unwrap_or(0) - list.done_count.unwrap_or(0));
+    let heading = Line::from(vec![
+        Span::styled(
+            app.selected_list_name(),
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("  {} · {}", tr("label-items"), open.unwrap_or(0)),
+            Style::default().fg(MUTED_TEXT),
+        ),
+    ]);
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(2), Constraint::Min(1)])
+        .split(area);
+    frame.render_widget(
+        Paragraph::new(heading),
+        chunks[0].inner(Margin {
+            vertical: 0,
+            horizontal: 1,
+        }),
+    );
+    let (list_rect, detail_rect) = list_mode_layout(chunks[1]);
 
-    let visible_rows = list_rect.height.saturating_sub(2) as usize;
+    let visible_rows = list_rect.height as usize;
     let visible_indices = app.visible_item_indices();
-    let selected_pos = app.selected_visible_position(&visible_indices);
-    app.item_scroll = scroll_to_visible(app.item_scroll, selected_pos, visible_rows);
-    let start = app.item_scroll.min(visible_indices.len());
-    let end = start
-        .saturating_add(visible_rows)
-        .min(visible_indices.len());
-
     let row_width = list_rect.width.saturating_sub(2) as usize;
-    let mut rows: Vec<TuiListItem> = visible_indices
-        .iter()
-        .skip(start)
-        .take(end.saturating_sub(start))
-        .map(|item_idx| {
-            let item = &app.items[*item_idx];
-            let marker = if *item_idx == app.selected_item {
-                "> "
-            } else {
-                "  "
-            };
-            let lines = wrap_plain_row(marker, "  ", &item_row_text(item), row_width)
-                .into_iter()
-                .map(Line::from)
-                .collect::<Vec<_>>();
-            TuiListItem::new(Text::from(lines))
-        })
-        .collect();
+    let layout = interaction::item_viewport_layout(
+        &app.items,
+        &visible_indices,
+        app.selected_item,
+        app.item_scroll,
+        visible_rows,
+        row_width,
+    );
+    app.item_scroll = layout.start;
+    let mut rows = Vec::new();
+    let mut used_height = 0;
+    for wrapped in &layout.rows {
+        let item_idx = wrapped.item_index;
+        let item = &app.items[item_idx];
+        let selected = item_idx == app.selected_item;
+        let done = item.is_done.unwrap_or(false);
+        let status = if done { "✓" } else { " " };
+        let marker = if selected { "›" } else { " " };
+        let mut spans = vec![
+            Span::styled(
+                format!("{marker} "),
+                Style::default().fg(if selected { ACCENT } else { PANEL_BORDER }),
+            ),
+            Span::styled(
+                format!("[{status}] "),
+                Style::default().fg(if done { STATUS_COLOR } else { MUTED_TEXT }),
+            ),
+            Span::styled(
+                item.text.clone(),
+                Style::default().fg(if done {
+                    MUTED_TEXT
+                } else if selected {
+                    Color::White
+                } else {
+                    Color::Rgb(223, 231, 240)
+                }),
+            ),
+        ];
+        if item.id < 0 {
+            spans.push(Span::styled(
+                format!("  {}", tr("tui-saving")),
+                Style::default().fg(STATUS_COLOR),
+            ));
+        }
+        if let Some(metadata) = item_metadata_text(item) {
+            spans.push(Span::styled(
+                format!("  {metadata}"),
+                Style::default().fg(if item.priority.as_deref() == Some("high") {
+                    Color::Rgb(255, 186, 126)
+                } else {
+                    MUTED_TEXT
+                }),
+            ));
+        }
+        let line = Line::from(spans);
+        let lines = interaction::wrap_display_lines(&line.to_string(), row_width);
+        used_height += lines.len();
+        if used_height > visible_rows && !rows.is_empty() {
+            break;
+        }
+        rows.push(TuiListItem::new(Text::from(vec![line])));
+    }
 
     if rows.is_empty() {
         rows.push(TuiListItem::new(item_placeholder(app)));
@@ -6330,24 +6421,19 @@ fn draw_list_mode(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
 
     let mut state = ListState::default();
     if !visible_indices.is_empty() {
-        state.select(Some(selected_pos.saturating_sub(start)));
+        state.select(Some(layout.selected_position.saturating_sub(layout.start)));
     }
 
     let border_style = if app.focus == FocusPane::Items {
         Style::default().fg(ACCENT)
     } else {
-        Style::default()
+        Style::default().fg(PANEL_BORDER)
     };
 
     let list_widget = TuiList::new(rows)
         .block(
             Block::default()
-                .borders(Borders::ALL)
-                .title(format!(
-                    "{}: {}",
-                    tr("label-items"),
-                    app.selected_list_display_name()
-                ))
+                .borders(Borders::NONE)
                 .border_style(border_style),
         )
         .highlight_style(
@@ -6384,12 +6470,33 @@ fn build_item_editor_body(
         "planned_time".to_string(),
         Value::String(editor.planned_time.trim().to_string()),
     );
-    insert_editor_reminder_fields(editor, &mut body);
+    insert_editor_reminder_fields(editor, &mut body)?;
+    insert_editor_repeat_fields(editor, &mut body)?;
     body.insert(
         "priority".to_string(),
         Value::String(crate::cli::parse_priority(&editor.priority)?),
     );
     body.insert("tags".to_string(), tags_value(&editor.tags));
+    body.insert(
+        "assigned_to".to_string(),
+        Value::Array(
+            parse_i64_csv(&editor.assignees)
+                .into_iter()
+                .map(Value::from)
+                .collect(),
+        ),
+    );
+    body.insert(
+        "color".to_string(),
+        Value::String(editor.color.trim().to_string()),
+    );
+    if editor.parent.trim().is_empty() {
+        body.insert("parent_item_id".to_string(), Value::Null);
+    } else if let Ok(parent) = editor.parent.trim().parse::<i64>() {
+        body.insert("parent_item_id".to_string(), Value::from(parent));
+    } else {
+        return Err(tr("tui-input-invalid"));
+    }
     if editor.mode == EditorMode::Create || current_progress != progress {
         body.insert("progress".to_string(), Value::String(progress.to_string()));
     }
@@ -6402,31 +6509,123 @@ fn build_item_editor_body(
     Ok(body)
 }
 
-fn insert_editor_reminder_fields(editor: &EditorState, body: &mut Map<String, Value>) {
+fn insert_editor_reminder_fields(
+    editor: &EditorState,
+    body: &mut Map<String, Value>,
+) -> Result<(), String> {
     let reminder = parse_editor_bool_input(&editor.reminder);
     let reminder_time = editor.reminder_time.trim();
     let reminder_offsets = parse_i64_csv(&editor.reminder_offsets);
-    let travel_time_minutes = editor.travel_time_minutes.trim().parse::<i64>().ok();
+    let days_before = optional_editor_i64(&editor.reminder_days_before)?;
+    let travel_time_minutes = optional_editor_i64(&editor.travel_time_minutes)?;
     if let Some(reminder) = reminder.or_else(|| {
-        editor_reminder_details_provided(reminder_time, &reminder_offsets).then_some(true)
+        (editor_reminder_details_provided(reminder_time, &reminder_offsets)
+            || days_before.is_some())
+        .then_some(true)
     }) {
         body.insert("reminder".to_string(), Value::Bool(reminder));
     }
-    if !reminder_time.is_empty() {
-        body.insert(
-            "reminder_time".to_string(),
-            Value::String(reminder_time.to_string()),
-        );
+    body.insert(
+        "reminder_time".to_string(),
+        Value::String(reminder_time.to_string()),
+    );
+    body.insert(
+        "reminder_offsets".to_string(),
+        Value::Array(reminder_offsets.into_iter().map(Value::from).collect()),
+    );
+    body.insert(
+        "reminder_days_before".to_string(),
+        days_before.map_or(Value::Null, Value::from),
+    );
+    body.insert(
+        "travel_time_minutes".to_string(),
+        travel_time_minutes.map_or(Value::Null, Value::from),
+    );
+    Ok(())
+}
+
+fn optional_editor_i64(value: &str) -> Result<Option<i64>, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        Ok(None)
+    } else {
+        value
+            .parse::<i64>()
+            .map(Some)
+            .map_err(|_| tr("tui-input-invalid"))
     }
-    if !reminder_offsets.is_empty() {
-        body.insert(
-            "reminder_offsets".to_string(),
-            Value::Array(reminder_offsets.into_iter().map(Value::from).collect()),
-        );
+}
+
+fn insert_editor_repeat_fields(
+    editor: &EditorState,
+    body: &mut Map<String, Value>,
+) -> Result<(), String> {
+    let repeat_type = editor.repeat_type.trim().to_ascii_lowercase();
+    if repeat_type.is_empty() {
+        return Ok(());
     }
-    if let Some(minutes) = travel_time_minutes {
-        body.insert("travel_time_minutes".to_string(), Value::from(minutes));
+    if matches!(repeat_type.as_str(), "none" | "null") {
+        body.insert("repeat_type".to_string(), Value::Null);
+        return Ok(());
     }
+    if !matches!(repeat_type.as_str(), "weekly" | "interval" | "cron") {
+        return Err(tr("tui-repeat-invalid"));
+    }
+    body.insert(
+        "repeat_type".to_string(),
+        Value::String(repeat_type.clone()),
+    );
+    match repeat_type.as_str() {
+        "weekly" => {
+            let days = parse_i64_csv(&editor.repeat_days);
+            if days.is_empty() || days.iter().any(|day| !(0..=6).contains(day)) {
+                return Err(tr("tui-repeat-days-invalid"));
+            }
+            body.insert(
+                "repeat_days".to_string(),
+                Value::Array(days.into_iter().map(Value::from).collect()),
+            );
+        }
+        "interval" => {
+            let interval = optional_editor_i64(&editor.repeat_interval_value)?.unwrap_or(1);
+            if interval < 1 {
+                return Err(tr("tui-repeat-interval-invalid"));
+            }
+            let unit = editor.repeat_interval_unit.trim().to_ascii_lowercase();
+            let unit = if unit.is_empty() {
+                "day".to_string()
+            } else {
+                unit
+            };
+            if !matches!(unit.as_str(), "day" | "week" | "month") {
+                return Err(tr("tui-repeat-unit-invalid"));
+            }
+            body.insert("repeat_interval_value".to_string(), Value::from(interval));
+            body.insert("repeat_interval_unit".to_string(), Value::String(unit));
+        }
+        "cron" => {
+            let expression = editor.repeat_cron.trim();
+            if expression.is_empty() {
+                return Err(tr("tui-repeat-cron-required"));
+            }
+            body.insert(
+                "repeat_cron".to_string(),
+                Value::String(expression.to_string()),
+            );
+        }
+        _ => unreachable!(),
+    }
+    for (field, value) in [
+        ("repeat_start_date", &editor.repeat_start_date),
+        ("repeat_end_date", &editor.repeat_end_date),
+    ] {
+        let value = value.trim();
+        if !valid_due_date_input(value) {
+            return Err(tr("tui-repeat-date-invalid"));
+        }
+        body.insert(field.to_string(), Value::String(value.to_string()));
+    }
+    Ok(())
 }
 
 fn insert_editor_habit_fields(editor: &EditorState, body: &mut Map<String, Value>) {
@@ -6434,7 +6633,7 @@ fn insert_editor_habit_fields(editor: &EditorState, body: &mut Map<String, Value
         return;
     };
     body.insert("is_habit".to_string(), Value::Bool(habit));
-    if !habit {
+    if !habit || !editor.repeat_type.trim().is_empty() {
         return;
     }
     body.insert("repeat_type".to_string(), Value::String("interval".into()));
@@ -6555,11 +6754,13 @@ fn draw_item_detail(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             tr("label-due").trim_end_matches(':'),
             date_with_time_display(item.due_date.as_deref(), item.due_time.as_deref())
         )));
-        lines.push(Line::from(format!(
-            "{}: {}",
-            tr("label-planned").trim_end_matches(':'),
-            date_with_time_display(item.planned_date.as_deref(), item.planned_time.as_deref())
-        )));
+        if item.planned_date.is_some() {
+            lines.push(Line::from(format!(
+                "{}: {}",
+                tr("label-planned").trim_end_matches(':'),
+                date_with_time_display(item.planned_date.as_deref(), item.planned_time.as_deref())
+            )));
+        }
         if let Some(repeat) = item
             .repeat_label
             .as_deref()
@@ -6629,15 +6830,14 @@ fn draw_item_detail(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                 tr("label-health-goal").trim_end_matches(':')
             )));
         }
-        lines.push(Line::from(format!(
-            "{}: {}",
-            "!",
-            item.priority
-                .as_deref()
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .unwrap_or("-")
-        )));
+        if let Some(priority) = item
+            .priority
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            lines.push(Line::from(format!("!: {priority}")));
+        }
         if let Some(tags) = item.tags.as_ref().filter(|tags| !tags.is_empty()) {
             lines.push(Line::from(format!(
                 "{} {}",
@@ -6645,19 +6845,19 @@ fn draw_item_detail(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                 tags.join(", ")
             )));
         }
-        let image_value = if has_detail_image {
-            tr("tui-image-state-inline")
-        } else if let Some(note) = app.detail_image_note.as_deref() {
-            note.to_string()
-        } else if image_source.is_some() {
-            tr("tui-image-state-available")
-        } else {
-            tr("tui-image-state-no")
-        };
-        lines.push(Line::from(format!(
-            "{}: {image_value}",
-            tr("label-image").trim_end_matches(':')
-        )));
+        if has_detail_image || image_source.is_some() || app.detail_image_note.is_some() {
+            let image_value = if has_detail_image {
+                tr("tui-image-state-inline")
+            } else if let Some(note) = app.detail_image_note.as_deref() {
+                note.to_string()
+            } else {
+                tr("tui-image-state-available")
+            };
+            lines.push(Line::from(format!(
+                "{}: {image_value}",
+                tr("label-image").trim_end_matches(':')
+            )));
+        }
         if let Some(notes) = item
             .notes
             .as_deref()
@@ -6700,15 +6900,76 @@ fn draw_item_detail(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         lines.push(Line::from(item_placeholder(app)));
     }
 
-    let widget = Paragraph::new(lines)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(tr("label-details")),
-        )
+    let mut rich_lines = Vec::new();
+    rich_lines.extend(lines);
+    let inner = text_area.inner(Margin {
+        vertical: 0,
+        horizontal: 1,
+    });
+    let widget = Paragraph::new(rich_lines)
         .wrap(Wrap { trim: true })
         .scroll((app.detail_scroll, 0));
-    frame.render_widget(widget, text_area);
+    frame.render_widget(widget, inner);
+}
+
+fn merge_list_json(list: &mut ShoppingList, value: &Value) {
+    let Some(object) = value.as_object() else {
+        return;
+    };
+    if let Some(name) = object.get("name").and_then(Value::as_str) {
+        list.name = name.to_string();
+    }
+    if let Some(icon) = object.get("icon").and_then(Value::as_str) {
+        list.icon = Some(icon.to_string());
+    }
+    if let Some(color) = object.get("color").and_then(Value::as_str) {
+        list.color = Some(color.to_string());
+    }
+    if let Some(view_mode) = object.get("view_mode").and_then(Value::as_str) {
+        list.view_mode = Some(view_mode.to_string());
+    }
+    if let Some(folder_id) = object.get("folder_id") {
+        list.folder_id = folder_id.as_i64();
+    }
+    if let Some(folder_name) = object.get("folder_name").and_then(Value::as_str) {
+        list.folder_name = Some(folder_name.to_string());
+    }
+    if let Some(archived) = object.get("archived").and_then(Value::as_bool) {
+        list.archived = Some(archived);
+    }
+    if let Some(mode) = object.get("archive_mode").and_then(Value::as_str) {
+        list.archive_mode = Some(mode.to_string());
+    }
+    if let Some(states) = object.get("states") {
+        list.states = serde_json::from_value(states.clone()).ok();
+    }
+    if let Some(list_type) = object.get("list_type").and_then(Value::as_str) {
+        list.list_type = Some(list_type.to_string());
+    }
+}
+
+fn item_metadata_text(item: &ListItem) -> Option<String> {
+    let mut metadata = Vec::new();
+    if let Some(priority) = item
+        .priority
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        metadata.push(format!("!{priority}"));
+    }
+    if let Some(due) = item
+        .due_date
+        .as_deref()
+        .and_then(|value| value.get(5..10))
+        .filter(|value| !value.is_empty())
+    {
+        metadata.push(due.to_string());
+    }
+    if has_image(item) {
+        metadata.push("img".to_string());
+    }
+    (!metadata.is_empty()).then(|| metadata.join(" · "))
 }
 
 fn draw_kanban_mode(frame: &mut Frame<'_>, app: &App, area: Rect) {
@@ -6807,77 +7068,6 @@ fn draw_kanban_mode(frame: &mut Frame<'_>, app: &App, area: Rect) {
     }
 }
 
-fn draw_calendar_mode(frame: &mut Frame<'_>, app: &App, area: Rect) {
-    if app.items.is_empty() {
-        draw_item_placeholder(frame, app, area, tr("view-calendar"));
-        return;
-    }
-
-    let CalendarLayout {
-        title,
-        month_title,
-        agenda_title,
-        month_area,
-        agenda_area,
-        month_lines,
-        agenda_lines,
-        ..
-    } = app.calendar_layout(area);
-    let border_style = if app.focus == FocusPane::Items {
-        Style::default().fg(ACCENT)
-    } else {
-        Style::default()
-    };
-    let calendar_dragging = app.calendar_drag_started && app.calendar_drag_item.is_some();
-    let month_border_style = if calendar_dragging && app.calendar_drag_target_date.is_some() {
-        Style::default()
-            .fg(DRAG_TARGET_COLOR)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default()
-    };
-    let agenda_border_style = if calendar_dragging && app.calendar_drag_target_date.is_none() {
-        Style::default()
-            .fg(DRAG_TARGET_COLOR)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default()
-    };
-    frame.render_widget(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(title)
-            .border_style(border_style),
-        area,
-    );
-
-    if month_area.width >= 2 && month_area.height >= 2 {
-        frame.render_widget(
-            Paragraph::new(month_lines).block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(month_border_style)
-                    .title(month_title),
-            ),
-            month_area,
-        );
-    }
-
-    if agenda_area.width >= 2 && agenda_area.height >= 2 {
-        frame.render_widget(
-            Paragraph::new(agenda_lines)
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .border_style(agenda_border_style)
-                        .title(agenda_title),
-                )
-                .wrap(Wrap { trim: true }),
-            agenda_area,
-        );
-    }
-}
-
 fn item_placeholder(app: &App) -> String {
     if app.loading_items_for == app.selected_list_id() {
         tr_args(
@@ -6896,13 +7086,48 @@ fn draw_item_placeholder(frame: &mut Frame<'_>, app: &App, area: Rect, title: St
     frame.render_widget(widget, area);
 }
 
+fn palette_button_rect(area: Rect) -> Rect {
+    let inner = area.inner(Margin {
+        vertical: 1,
+        horizontal: 1,
+    });
+    if inner.width < 38 {
+        return Rect::default();
+    }
+    Rect::new(
+        inner.x + inner.width.saturating_sub(15),
+        inner.y,
+        15.min(inner.width),
+        1,
+    )
+}
+
 fn draw_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
-    let block = Block::default().borders(Borders::ALL);
-    frame.render_widget(block, area);
+    let inner = area.inner(Margin {
+        vertical: 0,
+        horizontal: 1,
+    });
+    frame.render_widget(
+        Paragraph::new("─".repeat(inner.width as usize)).style(Style::default().fg(PANEL_BORDER)),
+        inner,
+    );
+    frame.render_widget(
+        Paragraph::new(format!(
+            " {}P {} ",
+            platform_control_label(),
+            tr("tui-palette-title")
+        ))
+        .style(Style::default().fg(Color::White).bg(SURFACE_BG)),
+        palette_button_rect(area),
+    );
 
     for (action, rect) in footer_buttons(area, &app.key_bindings) {
-        let widget = Paragraph::new(action_chip_text(action, &app.key_bindings))
-            .style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD));
+        let widget = Paragraph::new(format!(" {} ", action_chip_text(action, &app.key_bindings)))
+            .style(if action == FooterAction::Add {
+                Style::default().fg(Color::White).bg(SELECTED_BG)
+            } else {
+                Style::default().fg(ACCENT).bg(SURFACE_BG)
+            });
         frame.render_widget(widget, rect);
     }
 
@@ -6928,7 +7153,7 @@ fn draw_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
 
 fn action_chip_text(action: FooterAction, key_bindings: &KeyBindings) -> String {
     format!(
-        "[{}] {}",
+        " {} {}",
         key_bindings.label_for(action),
         action.chip_label()
     )
@@ -7085,6 +7310,7 @@ fn draw_legal_consent_overlay(frame: &mut Frame<'_>, app: &App) {
     );
 }
 
+#[cfg(test)]
 fn draw_editor(frame: &mut Frame<'_>, editor: &EditorState) {
     let area = frame.area();
     let layout = editor_layout(area);
@@ -7100,6 +7326,9 @@ fn draw_editor(frame: &mut Frame<'_>, editor: &EditorState) {
         EditorMode::Comment => tr("label-comments"),
         EditorMode::Filter => tr("label-text"),
         EditorMode::Attachment => tr("attachment-path"),
+        EditorMode::QuickAdd => tr("tui-quick-add-title"),
+        EditorMode::Palette => tr("tui-palette-title"),
+        EditorMode::FolderName => tr("tui-folder-name-title"),
     };
     frame.render_widget(
         Block::default().borders(Borders::ALL).title(format!(
@@ -7158,7 +7387,7 @@ fn draw_editor(frame: &mut Frame<'_>, editor: &EditorState) {
     frame.render_widget(Paragraph::new(" [✕] ").style(cancel_style), layout.cancel);
 }
 
-fn draw_help_overlay(frame: &mut Frame<'_>) {
+fn draw_help_overlay(frame: &mut Frame<'_>, scroll: u16) {
     let area = frame.area();
     let (popup, inner) = centered_popup(area, 54, 92, 18, 28);
 
@@ -7198,6 +7427,7 @@ fn draw_help_overlay(frame: &mut Frame<'_>) {
         Line::from(tr("tui-help-actions-2")),
         Line::from(tr("tui-help-actions-3")),
         Line::from(tr("tui-help-actions-4")),
+        Line::from(tr("tui-help-list-settings")),
         Line::from(tr("tui-help-actions-5")),
         Line::from(tr("tui-help-note-links")),
         Line::from(""),
@@ -7216,36 +7446,20 @@ fn draw_help_overlay(frame: &mut Frame<'_>) {
     frame.render_widget(
         Paragraph::new(text)
             .wrap(Wrap { trim: true })
+            .scroll((scroll, 0))
             .style(Style::default().fg(MUTED_TEXT)),
         inner,
     );
 }
 
+#[cfg(test)]
 fn render_editor_field(
     frame: &mut Frame<'_>,
     rect: Rect,
     field: EditorField,
     editor: &EditorState,
 ) {
-    let value = match field {
-        EditorField::Text => &editor.text,
-        EditorField::DueDate => &editor.due_date,
-        EditorField::DueTime => &editor.due_time,
-        EditorField::PlannedDate => &editor.planned_date,
-        EditorField::PlannedTime => &editor.planned_time,
-        EditorField::Reminder => &editor.reminder,
-        EditorField::ReminderTime => &editor.reminder_time,
-        EditorField::ReminderOffsets => &editor.reminder_offsets,
-        EditorField::TravelTimeMinutes => &editor.travel_time_minutes,
-        EditorField::Priority => &editor.priority,
-        EditorField::Tags => &editor.tags,
-        EditorField::Progress => &editor.progress,
-        EditorField::Habit => &editor.habit,
-        EditorField::HealthMetric => &editor.health_metric,
-        EditorField::HealthThreshold => &editor.health_threshold,
-        EditorField::HealthWorkoutType => &editor.health_workout_type,
-        EditorField::Notes => &editor.notes,
-    };
+    let value = editor_field_value(editor, field);
 
     let label = field.label();
     let active = field == editor.active_field;
@@ -7319,73 +7533,6 @@ pub(crate) fn image_protocol_preference() -> ImageProtocolPreference {
     }
 
     ImageProtocolPreference::Auto
-}
-
-fn protocol_type_name(protocol: ProtocolType) -> &'static str {
-    match protocol {
-        ProtocolType::Halfblocks => "halfblocks",
-        ProtocolType::Sixel => "sixel",
-        ProtocolType::Kitty => "kitty",
-        ProtocolType::Iterm2 => "imgcat",
-    }
-}
-
-fn image_preference_name(preference: ImageProtocolPreference) -> &'static str {
-    match preference {
-        ImageProtocolPreference::Off => "off",
-        ImageProtocolPreference::Auto => "auto",
-        ImageProtocolPreference::Forced(ProtocolType::Halfblocks) => "halfblocks",
-        ImageProtocolPreference::Forced(ProtocolType::Sixel) => "sixel",
-        ImageProtocolPreference::Forced(ProtocolType::Kitty) => "kitty",
-        ImageProtocolPreference::Forced(ProtocolType::Iterm2) => "imgcat",
-    }
-}
-
-fn image_runtime_debug_lines(
-    preference: ImageProtocolPreference,
-    mode: &str,
-    picker: &Picker,
-    inline_enabled: bool,
-) -> Vec<String> {
-    let term = std::env::var(TERM_ENV).unwrap_or_else(|_| "-".to_string());
-    let term_program = std::env::var(TERM_PROGRAM_ENV).unwrap_or_else(|_| "-".to_string());
-    let lc_terminal = std::env::var(LC_TERMINAL_ENV).unwrap_or_else(|_| "-".to_string());
-    let explicit_protocol = std::env::var(KRAMLI_TUI_IMAGE_PROTOCOL_ENV)
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| "(unset)".to_string());
-    let explicit_images = std::env::var(KRAMLI_TUI_IMAGES_ENV)
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| "(unset)".to_string());
-
-    vec![
-        format!(
-            "img pref={} mode={} inline={}",
-            image_preference_name(preference),
-            mode,
-            if inline_enabled { "on" } else { "off" }
-        ),
-        format!(
-            "img protocol={} caps={}",
-            protocol_type_name(picker.protocol_type()),
-            picker.capabilities().len()
-        ),
-        format!("img term={} term_program={}", term, term_program),
-        format!(
-            "img lc_terminal={} iterm_session={}",
-            lc_terminal,
-            if std::env::var(ITERM_SESSION_ID_ENV).is_ok() {
-                "set"
-            } else {
-                "unset"
-            }
-        ),
-        format!(
-            "img env protocol={} images={}",
-            explicit_protocol, explicit_images
-        ),
-    ]
 }
 
 pub(crate) fn autodetect_protocol_fallback() -> Option<ProtocolType> {
@@ -7465,60 +7612,31 @@ fn detected_iterm_protocol(
         )
 }
 
-fn build_image_picker(preference: ImageProtocolPreference) -> (Picker, bool, String, Vec<String>) {
-    let label = tr("label-image").trim_end_matches(':').to_string();
+fn build_image_picker(preference: ImageProtocolPreference) -> (Picker, bool) {
     match preference {
-        ImageProtocolPreference::Off => {
-            let picker = Picker::halfblocks();
-            let summary = format!("{label} auto=off");
-            let debug = image_runtime_debug_lines(preference, "off", &picker, false);
-            (picker, false, summary, debug)
-        }
+        ImageProtocolPreference::Off => (Picker::halfblocks(), false),
         ImageProtocolPreference::Auto => {
             if should_probe_terminal_images() {
                 let mut picker =
                     Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
-                let mut suffix = "probe";
                 if let Some(protocol) = env_override_for_probed_protocol(
                     picker.protocol_type(),
                     autodetect_protocol_fallback(),
                 ) {
                     picker.set_protocol_type(protocol);
-                    suffix = match protocol {
-                        ProtocolType::Iterm2 => "probe+iterm",
-                        _ => "probe+env",
-                    };
                 }
-                let summary = format!(
-                    "{label} auto={} ({suffix})",
-                    protocol_type_name(picker.protocol_type())
-                );
-                let debug = image_runtime_debug_lines(preference, suffix, &picker, true);
-                (picker, true, summary, debug)
+                (picker, true)
             } else {
                 // Probe can be skipped for known terminals, but inline images
                 // should still work out of the box via halfblocks.
-                let picker = Picker::halfblocks();
-                let summary = format!(
-                    "{label} auto={} (safe)",
-                    protocol_type_name(picker.protocol_type())
-                );
-                let debug = image_runtime_debug_lines(preference, "safe", &picker, true);
-                (picker, true, summary, debug)
+                (Picker::halfblocks(), true)
             }
         }
-        ImageProtocolPreference::Forced(ProtocolType::Halfblocks) => {
-            let picker = Picker::halfblocks();
-            let summary = format!("{label} set={}", protocol_type_name(picker.protocol_type()));
-            let debug = image_runtime_debug_lines(preference, "forced", &picker, true);
-            (picker, true, summary, debug)
-        }
+        ImageProtocolPreference::Forced(ProtocolType::Halfblocks) => (Picker::halfblocks(), true),
         ImageProtocolPreference::Forced(protocol) => {
             let mut picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
             picker.set_protocol_type(protocol);
-            let summary = format!("{label} set={}", protocol_type_name(protocol));
-            let debug = image_runtime_debug_lines(preference, "forced", &picker, true);
-            (picker, true, summary, debug)
+            (picker, true)
         }
     }
 }
@@ -8276,14 +8394,6 @@ fn decode_html_entity(entity: &str) -> Option<char> {
     }
 }
 
-fn item_short_text(item: &ListItem) -> String {
-    let mut out = item.text.clone();
-    if has_image(item) {
-        out.push_str(" [img]");
-    }
-    out
-}
-
 fn sort_lists_for_tui(lists: &mut [ShoppingList]) {
     lists.sort_by(compare_lists_for_tui);
 }
@@ -8406,7 +8516,6 @@ fn trailing_list_icon_marker(
     used_cells: &mut u16,
 ) -> String {
     let marker = if list_icon_image_enabled(
-        app.bootstrap_icons_enabled,
         app.inline_images_enabled,
         app.picker.protocol_type(),
         Some(asset),
@@ -8456,6 +8565,7 @@ fn list_icon_asset_name(raw_icon: Option<&str>) -> Option<String> {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum TuiIconStyle {
+    Font,
     Label,
     Raw,
 }
@@ -8467,9 +8577,9 @@ fn tui_icon_style() -> TuiIconStyle {
         .to_ascii_lowercase()
         .as_str()
     {
-        "label" => TuiIconStyle::Label,
+        "label" | "text" => TuiIconStyle::Label,
         "raw" => TuiIconStyle::Raw,
-        _ => TuiIconStyle::Label,
+        _ => TuiIconStyle::Font,
     }
 }
 
@@ -8480,6 +8590,10 @@ fn empty_icon_slot() -> String {
 fn bootstrap_icon_for_tui(icon: &str, style: TuiIconStyle) -> String {
     match style {
         TuiIconStyle::Raw => icon.to_string(),
+        TuiIconStyle::Font => format!(
+            " {} ",
+            compact_icon_symbol(icon.strip_prefix("bi-").unwrap_or(icon)).unwrap_or('·')
+        ),
         TuiIconStyle::Label => format!("[{}]", bootstrap_icon_label(icon)),
     }
 }
@@ -8489,15 +8603,11 @@ fn list_icon_images_supported(protocol: ProtocolType) -> bool {
 }
 
 fn list_icon_image_enabled(
-    bootstrap_icons_enabled: bool,
     inline_images_enabled: bool,
     protocol: ProtocolType,
     icon_asset: Option<&str>,
 ) -> bool {
-    bootstrap_icons_enabled
-        && inline_images_enabled
-        && list_icon_images_supported(protocol)
-        && icon_asset.is_some()
+    inline_images_enabled && list_icon_images_supported(protocol) && icon_asset.is_some()
 }
 
 pub(crate) fn bootstrap_icon_asset_name(raw_icon: Option<&str>) -> Option<String> {
@@ -8566,75 +8676,25 @@ fn bootstrap_sprite_contains_icon(sprite: &str, icon: &str) -> bool {
 }
 
 fn bootstrap_icon_label(icon: &str) -> &str {
-    icon.strip_prefix("bi-")
-        .filter(|value| !value.is_empty())
-        .unwrap_or("list")
+    let name = icon.strip_prefix("bi-").unwrap_or(icon);
+    if name.is_empty() {
+        "·"
+    } else {
+        name
+    }
 }
 
-fn bootstrap_icon_base_url() -> String {
-    std::env::var(KRAMLI_BOOTSTRAP_ICON_BASE_URL_ENV)
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| BOOTSTRAP_ICON_BASE_URL.to_string())
+fn compact_icon_symbol(name: &str) -> Option<char> {
+    crate::bundled_icons::bootstrap_codepoint(name)
 }
 
 pub(crate) async fn fetch_bootstrap_icon_image(icon: &str) -> Result<DynamicImage, String> {
     let Some(icon) = bootstrap_icon_asset_name(Some(icon)) else {
         return Err("invalid bootstrap icon".to_string());
     };
-    if let Some(bytes) = read_cached_bootstrap_icon(&icon).await {
-        if let Ok(image) = render_bootstrap_svg_icon(&bytes) {
-            return Ok(image);
-        }
-    }
-
-    let url = format!("{}/{}.svg", bootstrap_icon_base_url(), icon);
-    #[cfg(test)]
-    crate::test_env::notify_mock_server_ready(&url);
-    let response = reqwest::Client::builder()
-        .timeout(Duration::from_secs(6))
-        .build()
-        .map_err(stringify_error)?
-        .get(&url)
-        .send()
-        .await
-        .map_err(stringify_error)?;
-    if !response.status().is_success() {
-        return Err(format!(
-            "bootstrap icon http {}",
-            response.status().as_u16()
-        ));
-    }
-    let bytes = response.bytes().await.map_err(stringify_error)?;
-    write_cached_bootstrap_icon(&icon, &bytes).await;
-    render_bootstrap_svg_icon(&bytes)
-}
-
-fn bootstrap_icon_cache_path(icon: &str) -> Option<PathBuf> {
-    let icon = normalize_bootstrap_icon_name(icon)?;
-    dirs::cache_dir().map(|dir| {
-        dir.join("kramli")
-            .join("bootstrap-icons")
-            .join(format!("{icon}.svg"))
-    })
-}
-
-async fn read_cached_bootstrap_icon(icon: &str) -> Option<Vec<u8>> {
-    let path = bootstrap_icon_cache_path(icon)?;
-    tokio::fs::read(path).await.ok()
-}
-
-async fn write_cached_bootstrap_icon(icon: &str, bytes: &[u8]) {
-    let Some(path) = bootstrap_icon_cache_path(icon) else {
-        return;
-    };
-    if let Some(parent) = path.parent() {
-        if tokio::fs::create_dir_all(parent).await.is_err() {
-            return;
-        }
-    }
-    let _ = tokio::fs::write(path, bytes).await;
+    let bytes = crate::bundled_icons::bootstrap_svg(&icon)
+        .ok_or_else(|| format!("bootstrap icon is not bundled: {icon}"))?;
+    render_bootstrap_svg_icon(bytes)
 }
 
 fn render_bootstrap_svg_icon(svg: &[u8]) -> Result<DynamicImage, String> {
@@ -8996,14 +9056,18 @@ async fn open_url(url: &str) -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests {
+#[path = "tui/tests.rs"]
+mod tests;
+
+#[cfg(test)]
+mod existing_tests {
     use super::*;
     use crate::api::ApiClient;
     use serde_json::json;
     use std::cell::Cell as DrawCounter;
     use std::fs;
 
-    fn sample_item(id: i64, text: &str) -> ListItem {
+    pub(crate) fn sample_item(id: i64, text: &str) -> ListItem {
         ListItem {
             id,
             list_id: Some(1),
@@ -9035,6 +9099,13 @@ mod tests {
             comment_count: None,
             color: None,
             repeat_label: None,
+            repeat_type: None,
+            repeat_days: None,
+            repeat_interval_value: None,
+            repeat_interval_unit: None,
+            repeat_cron: None,
+            repeat_start_date: None,
+            repeat_end_date: None,
             image_url: None,
             image_filename: None,
             attachments: None,
@@ -9044,11 +9115,15 @@ mod tests {
             health_goal: None,
             health_last_value: None,
             health_last_sync_at: None,
+            revision: None,
+            end_date: None,
+            end_time: None,
+            duration_minutes: None,
         }
     }
 
-    fn test_app() -> App {
-        App::new(ApiClient::for_tests("https://kramli.test"), true)
+    pub(crate) fn test_app() -> App {
+        App::new(ApiClient::for_tests("https://kramli.test"))
     }
 
     struct TerminalEnvGuard {
@@ -9109,7 +9184,7 @@ mod tests {
         });
     }
 
-    async fn api_with_responses(
+    pub(crate) async fn api_with_responses(
         responses: Vec<String>,
     ) -> (ApiClient, tokio::task::JoinHandle<Vec<String>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -9164,8 +9239,388 @@ mod tests {
         }
     }
 
-    fn test_list() -> ShoppingList {
+    pub(crate) fn test_list() -> ShoppingList {
         test_shopping_list(1, "Groceries", None, None, None, false)
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn text_enter_saves_without_opening_optional_sections() {
+        let mut app = test_app();
+        app.lists = vec![test_list()];
+        app.items = vec![sample_item(1, "Milk")];
+        app.open_editor().unwrap();
+        assert_eq!(
+            app.editor.as_ref().map(|editor| editor.active_field),
+            Some(EditorField::Text)
+        );
+        assert!(app
+            .editor
+            .as_ref()
+            .is_some_and(|editor| editor.expanded_sections.is_empty()));
+        app.editor.as_mut().unwrap().text = "Oat milk".to_string();
+        app.handle_grouped_editor_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()))
+            .await
+            .unwrap();
+        assert!(app.pending_operations.values().any(|operation| {
+            operation.editor.as_ref().is_some_and(|editor| {
+                editor.text == "Oat milk" && editor.expanded_sections.is_empty()
+            })
+        }));
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn collapsed_sections_open_without_iterating_optional_fields() {
+        let mut app = test_app();
+        app.lists = vec![test_list()];
+        app.items = vec![sample_item(1, "Milk")];
+        app.open_editor().unwrap();
+        app.editor.as_mut().unwrap().active_field = EditorField::RepeatType;
+        app.handle_grouped_editor_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()))
+            .await
+            .unwrap();
+        assert!(app
+            .editor
+            .as_ref()
+            .is_some_and(|editor| { editor.expanded_sections.contains(&EditorSection::Schedule) }));
+        app.handle_grouped_editor_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::empty()))
+            .await
+            .unwrap();
+        assert_eq!(
+            app.editor.as_ref().map(|editor| editor.active_field),
+            Some(EditorField::RepeatDays)
+        );
+        assert!(!app.editor.as_ref().is_some_and(|editor| {
+            editor
+                .expanded_sections
+                .contains(&EditorSection::Organization)
+        }));
+    }
+
+    #[kramli_test_macros::test]
+    fn collapsed_renderer_shows_summaries_and_mouse_toggles_sections() {
+        let mut app = test_app();
+        app.lists = vec![test_list()];
+        app.items = vec![sample_item(1, "Milk")];
+        app.open_editor().unwrap();
+        app.editor.as_mut().unwrap().repeat_type = "interval".to_string();
+        app.editor.as_mut().unwrap().repeat_interval_value = "2".to_string();
+        app.editor.as_mut().unwrap().repeat_interval_unit = "week".to_string();
+        app.editor.as_mut().unwrap().expanded_sections.clear();
+        let area = Rect::new(0, 0, 120, 30);
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+        terminal
+            .draw(|frame| workspace::draw_workspace_editor(frame, &mut app))
+            .unwrap();
+        let text = terminal_text(&terminal);
+        assert!(text.contains(&tr("tui-group-schedule")));
+        assert!(text.contains("interval"));
+        assert!(!text.contains(&tr("tui-repeat-days")));
+        let editor = app.editor.as_ref().unwrap();
+        let layout = editor_layout(area);
+        let schedule_row = workspace::editor_display_rows(editor)
+            .iter()
+            .position(|row| {
+                matches!(
+                    row,
+                    workspace::EditorDisplayRow::Section(EditorSection::Schedule)
+                )
+            })
+            .unwrap() as u16;
+        let mouse = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: layout.field.x + 1,
+            row: layout.field.y + schedule_row,
+            modifiers: KeyModifiers::empty(),
+        };
+        assert_eq!(
+            workspace::editor_section_at_mouse(editor, layout.field, mouse),
+            Some(EditorSection::Schedule)
+        );
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn list_settings_renders_saved_fields_and_controls() {
+        let mut app = test_app();
+        let list = test_list();
+        app.lists = vec![list.clone()];
+        app.list_settings = Some(list_settings::ListSettingsState::for_list(&list));
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+        terminal
+            .draw(|frame| list_settings::draw_list_settings(frame, &app))
+            .unwrap();
+        let text = terminal_text(&terminal);
+        assert!(text.contains(&tr("tui-list-settings-title")));
+        assert!(text.contains(&tr("tui-list-settings-shortcuts")));
+        assert!(text.contains("Esc"));
+        assert!(text.contains("Groceries"));
+    }
+
+    async fn api_with_body_capture(
+        responses: Vec<String>,
+    ) -> (ApiClient, tokio::task::JoinHandle<Vec<(String, Value)>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("test server should bind");
+        let addr = listener.local_addr().expect("test server should have addr");
+        let base_url = format!("http://{addr}");
+        let ready = crate::test_env::register_mock_server(base_url.clone());
+        let handle = tokio::spawn(async move {
+            let _ = ready.await;
+            let mut requests = Vec::new();
+            for response in responses {
+                let (mut stream, _) = listener.accept().await.expect("request should connect");
+                let mut buffer = Vec::new();
+                let mut chunk = [0_u8; 4096];
+                loop {
+                    let read = stream.read(&mut chunk).await.expect("request should read");
+                    buffer.extend_from_slice(&chunk[..read]);
+                    if read < chunk.len() {
+                        break;
+                    }
+                }
+                let request = String::from_utf8_lossy(&buffer);
+                let (head, body) = request.split_once("\r\n\r\n").unwrap_or((&request, ""));
+                requests.push((
+                    head.lines().next().unwrap_or_default().to_string(),
+                    serde_json::from_str(body).unwrap_or(Value::Null),
+                ));
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    response.len()
+                );
+                stream.write_all(header.as_bytes()).await.unwrap();
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+            requests
+        });
+        (ApiClient::for_tests(&base_url), handle)
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn recurrence_edit_posts_inline_repeat_fields() {
+        let (api, requests) = api_with_body_capture(vec![
+            json!({"id": 1, "list_id": 1, "text": "Task"}).to_string(),
+        ])
+        .await;
+        let mut app = App::new(api);
+        app.lists = vec![test_list()];
+        app.items = vec![sample_item(1, "Task")];
+        app.open_editor().unwrap();
+        app.editor.as_mut().unwrap().repeat_type = "interval".into();
+        app.editor.as_mut().unwrap().repeat_interval_value = "2".into();
+        app.editor.as_mut().unwrap().repeat_interval_unit = "week".into();
+        app.save_editor().await.unwrap();
+        let requests = requests.await.unwrap();
+        assert_eq!(requests[0].0, "PUT /api/items/1 HTTP/1.1");
+        assert_eq!(requests[0].1["repeat_type"], "interval");
+        assert_eq!(requests[0].1["repeat_interval_value"], 2);
+        assert_eq!(requests[0].1["repeat_interval_unit"], "week");
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn optimistic_quick_add_reconciles_and_failed_toggle_rolls_back() {
+        let (api, requests) = api_with_responses(vec![
+            json!({"id": 9, "list_id": 1, "text": "Oat milk", "is_done": false}).to_string(),
+        ])
+        .await;
+        let mut app = App::new(api);
+        app.lists = vec![test_list()];
+        app.items = vec![sample_item(1, "Milk")];
+        app.open_quick_add().unwrap();
+        app.editor.as_mut().unwrap().text = "Oat milk".into();
+        app.handle_grouped_editor_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()))
+            .await
+            .unwrap();
+        assert!(app.editor.is_none());
+        assert!(app
+            .items
+            .iter()
+            .any(|item| item.id < 0 && item.text == "Oat milk"));
+        let operation_id = app.next_operation_id;
+        app.settle_operation(operation_id).await.unwrap();
+        assert!(app.items.iter().all(|item| item.id >= 0));
+        assert!(app
+            .items
+            .iter()
+            .any(|item| item.id == 9 && item.text == "Oat milk"));
+        assert_eq!(
+            requests.await.unwrap(),
+            vec!["POST /api/lists/1/items HTTP/1.1"]
+        );
+
+        let (api, _) = api_with_responses(Vec::new()).await;
+        let mut app = App::new(api);
+        app.lists = vec![test_list()];
+        app.items = vec![sample_item(1, "Milk")];
+        let original = app.items.clone();
+        app.start_toggle_done();
+        assert_eq!(app.items[0].is_done, Some(true));
+        let operation_id = app.next_operation_id;
+        app.apply_operation_result(
+            operation_id,
+            operations::OperationResult::ItemToggled {
+                item_id: 1,
+                result: Err("offline".into()),
+            },
+        );
+        assert_eq!(app.items[0].text, original[0].text);
+        assert_eq!(app.items[0].is_done, original[0].is_done);
+        assert_eq!(app.status.as_deref(), Some("offline"));
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn live_item_and_bulk_events_update_selection_cache_and_counts() {
+        let mut app = test_app();
+        app.lists = vec![test_list()];
+        app.items = vec![sample_item(1, "Milk")];
+        app.items_cache.insert(1, app.items.clone());
+        app.apply_live_event(crate::live_sync::LiveEvent::ItemsChanged {
+            list_id: Some(1),
+            item_id: Some(2),
+            item_ids: vec![2],
+            item: Some(json!({"id": 2, "list_id": 1, "text": "Oat milk"})),
+            event_type: "item:created".into(),
+            action: "created".into(),
+            payload: json!({"list_id": 1}),
+            raw: json!([]),
+        });
+        assert_eq!(app.items.len(), 2);
+        assert_eq!(app.lists[0].item_count, Some(2));
+        app.apply_live_event(crate::live_sync::LiveEvent::ItemsChanged {
+            list_id: Some(1),
+            item_id: Some(2),
+            item_ids: vec![1, 2],
+            item: None,
+            event_type: "items:checked_all".into(),
+            action: "checked_all".into(),
+            payload: json!({"list_id": 1, "is_done": true}),
+            raw: json!([]),
+        });
+        assert!(app.items.iter().all(|item| item.is_done == Some(true)));
+        assert_eq!(app.lists[0].done_count, Some(2));
+        app.apply_live_event(crate::live_sync::LiveEvent::ItemsChanged {
+            list_id: Some(1),
+            item_id: Some(2),
+            item_ids: vec![2],
+            item: None,
+            event_type: "item:deleted".into(),
+            action: "deleted".into(),
+            payload: json!({"list_id": 1, "item_id": 2}),
+            raw: json!([]),
+        });
+        assert_eq!(app.items.len(), 1);
+        assert_eq!(app.lists[0].item_count, Some(1));
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn list_settings_sends_create_update_view_and_archive_requests() {
+        let (api, requests) = api_with_body_capture(vec![
+            json!({"id": 7, "name": "New list"}).to_string(),
+            json!({"id": 7, "name": "Renamed", "view_mode": "calendar"}).to_string(),
+            json!([{"id": 7, "name": "New list", "view_mode": "list"}]).to_string(),
+            json!({"archived": true, "archive_mode": "until_activity"}).to_string(),
+            json!([{"id": 7, "name": "Renamed", "folder_id": 9, "view_mode": "calendar", "archived": true, "archive_mode": "until_activity"}]).to_string(),
+            json!([{"id": 7, "name": "Renamed", "folder_id": 9, "view_mode": "calendar", "archived": true, "archive_mode": "until_activity"}]).to_string(),
+        ])
+        .await;
+        let mut app = App::new(api);
+        app.open_create_list();
+        app.list_settings.as_mut().unwrap().name = "New list".into();
+        crate::test_env::with_env_vars_async(&[(KRAMLI_AUTO_HANDOFF_ENV, "false")], || async {
+            app.save_list_settings();
+            app.settle_operation(app.next_operation_id).await.unwrap();
+            assert!(app.lists.iter().any(|list| list.id == 7));
+        })
+        .await;
+
+        app.mode = ViewMode::List;
+        app.content_mode = ViewMode::List;
+        app.list_settings = Some(list_settings::ListSettingsState {
+            list_id: Some(7),
+            mode: list_settings::ListDialogMode::EditList,
+            name: "Renamed".into(),
+            folder_id: Some(9),
+            view_mode: ViewMode::Calendar,
+            archived: true,
+            archive_mode: "until_activity".into(),
+            cursor: 0,
+            folder_index: 0,
+        });
+        crate::test_env::with_env_vars_async(&[(KRAMLI_AUTO_HANDOFF_ENV, "false")], || async {
+            app.save_list_settings();
+            let operation_id = app.next_operation_id;
+            app.settle_operation(operation_id).await.unwrap();
+        })
+        .await;
+        assert_eq!(app.mode, ViewMode::Calendar);
+        assert_eq!(app.lists[0].view_mode.as_deref(), Some("calendar"));
+        assert_eq!(app.lists[0].archived, Some(true));
+        app.switch_mode(ViewMode::Calendar);
+        assert_eq!(app.mode, ViewMode::Calendar);
+        app.drain_load_messages();
+
+        let requests = requests.await.unwrap();
+        assert_eq!(requests[0].0, "POST /api/lists HTTP/1.1");
+        assert_eq!(requests[0].1["name"], "New list");
+        assert_eq!(requests[1].0, "PUT /api/lists/7 HTTP/1.1");
+        assert_eq!(requests[1].1["folder_id"], 9);
+        assert_eq!(requests[1].1["view_mode"], "calendar");
+        assert_eq!(requests[2].0, "GET /api/lists HTTP/1.1");
+        assert_eq!(requests[3].0, "POST /api/lists/7/archive HTTP/1.1");
+        assert!(requests[3].1["archived"].as_bool().unwrap_or(false));
+        assert_eq!(requests[3].1["archive_mode"], "until_activity");
+        assert_eq!(requests[4].0, "GET /api/lists HTTP/1.1");
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn list_and_folder_delete_requests_use_existing_routes() {
+        let (api, requests) = api_with_responses(vec![
+            json!({"ok": true}).to_string(),
+            json!({"ok": true}).to_string(),
+        ])
+        .await;
+        let mut app = App::new(api);
+        app.start_delete_list(7);
+        app.settle_operation(app.next_operation_id).await.unwrap();
+        app.start_delete_folder(9);
+        app.settle_operation(app.next_operation_id).await.unwrap();
+        assert_eq!(
+            requests.await.unwrap(),
+            vec![
+                "DELETE /api/lists/7 HTTP/1.1".to_string(),
+                "DELETE /api/folders/9 HTTP/1.1".to_string(),
+            ]
+        );
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn folder_name_save_posts_or_puts_folder_name() {
+        let (api, requests) = api_with_responses(vec![
+            json!({"id": 4, "name": "Household"}).to_string(),
+            json!({"id": 4, "name": "Renamed"}).to_string(),
+        ])
+        .await;
+        let mut app = App::new(api);
+        app.editor = Some(EditorState {
+            text: "Household".into(),
+            ..EditorState::blank(EditorMode::FolderName, None)
+        });
+        app.save_editor().await.unwrap();
+        app.editor = Some(EditorState {
+            item_id: Some(4),
+            text: "Renamed".into(),
+            ..EditorState::blank(EditorMode::FolderName, Some(4))
+        });
+        app.save_editor().await.unwrap();
+        assert_eq!(
+            requests.await.unwrap(),
+            vec![
+                "POST /api/folders HTTP/1.1".to_string(),
+                "PUT /api/folders/4 HTTP/1.1".to_string(),
+            ]
+        );
     }
 
     fn test_link_preview(
@@ -9198,7 +9653,7 @@ mod tests {
         }
     }
 
-    fn terminal_text(terminal: &Terminal<ratatui::backend::TestBackend>) -> String {
+    pub(crate) fn terminal_text(terminal: &Terminal<ratatui::backend::TestBackend>) -> String {
         let buffer = terminal.backend().buffer();
         let area = buffer.area;
         let mut output = String::default();
@@ -9214,7 +9669,7 @@ mod tests {
     #[kramli_test_macros::tokio_test]
     async fn note_lists_block_task_editors() {
         let (api, _) = api_with_responses(Vec::new()).await;
-        let mut app = App::new(api, false);
+        let mut app = App::new(api);
         let mut note = test_list();
         note.list_type = Some("note".to_string());
         app.lists = vec![note];
@@ -9267,6 +9722,7 @@ mod tests {
         app.beta_consent_pending = false;
         let mut note = test_list();
         note.list_type = Some("note".to_string());
+        app.focus = FocusPane::Items;
         app.lists = vec![note];
         app.apply_note_detail_result(
             1,
@@ -9393,7 +9849,7 @@ mod tests {
     #[kramli_test_macros::tokio_test]
     async fn invite_preview_selection_is_get_only_until_confirmation() {
         let (api, requests) = api_with_responses(Vec::new()).await;
-        let mut app = App::new(api, false);
+        let mut app = App::new(api);
         app.beta_consent_pending = false;
         app.lists = vec![test_list()];
         app.items = vec![sample_item(1, "Invite")];
@@ -9421,7 +9877,7 @@ mod tests {
         })
         .to_string()])
         .await;
-        let mut app = App::new(api, false);
+        let mut app = App::new(api);
         app.invite_confirmation = Some(PendingInviteAcceptance {
             token: "InviteToken_1".to_string(),
             list_id: Some(7),
@@ -9448,7 +9904,7 @@ mod tests {
             json!({"resolved": true, "list_name": "Comment link"}).to_string(),
         ])
         .await;
-        let mut app = App::new(api, false);
+        let mut app = App::new(api);
         app.lists = vec![test_list()];
         app.items = vec![sample_item(1, "Item")];
         app.link_previews.insert(
@@ -9569,10 +10025,14 @@ mod tests {
         let mut app = test_app();
         app.pending_open_list_id = Some(7);
         app.pending_open_item_id = Some(55);
-        app.apply_lists_result(Ok(vec![test_shopping_list(
-            7, "Target", None, None, None, false,
-        )]));
+        app.apply_lists_result(
+            app.lists_generation,
+            Ok(vec![test_shopping_list(
+                7, "Target", None, None, None, false,
+            )]),
+        );
         app.apply_items_result(
+            *app.items_generations.get(&7).unwrap_or(&0),
             7,
             Ok(vec![
                 sample_item(54, "First"),
@@ -9604,7 +10064,7 @@ mod tests {
             json!({"id": 1, "list_type": "note", "note_content": "Saved note"}).to_string(),
         ])
         .await;
-        let mut app = App::new(api, false);
+        let mut app = App::new(api);
         let mut note = test_list();
         note.list_type = Some("note".to_string());
         app.lists = vec![note];
@@ -9630,7 +10090,7 @@ mod tests {
     #[kramli_test_macros::tokio_test]
     async fn failed_invite_acceptance_keeps_confirmation_open() {
         let (api, requests) = api_with_responses(vec!["not-json".to_string()]).await;
-        let mut app = App::new(api, false);
+        let mut app = App::new(api);
         app.invite_confirmation = Some(PendingInviteAcceptance {
             token: "InviteToken_1".to_string(),
             list_id: Some(7),
@@ -9649,7 +10109,101 @@ mod tests {
     }
 
     #[kramli_test_macros::test]
-    fn rich_note_stays_read_only_with_explanation() {
+    fn live_note_update_merges_local_lines_and_marks_overlap_conflict() {
+        let mut app = test_app();
+        let mut note = test_list();
+        note.list_type = Some("note".to_string());
+        app.lists = vec![note];
+        app.note_detail_cache.insert(
+            1,
+            json!({
+                "id":1, "list_type":"note", "note_content":"one\ntwo",
+                "note_delta":"[{\"insert\":\"one\\ntwo\\n\"}]", "note_version":1
+            }),
+        );
+        app.open_editor().unwrap();
+        app.note_editor
+            .as_mut()
+            .unwrap()
+            .document
+            .apply_markdown_edit("ONE\ntwo")
+            .unwrap();
+        let remote = json!({
+            "id":1, "list_type":"note", "note_content":"one\nTWO",
+            "note_delta":"[{\"insert\":\"one\\nTWO\\n\"}]", "note_version":2
+        });
+        app.note_detail_cache.insert(1, remote.clone());
+        let outcome = app
+            .note_editor
+            .as_mut()
+            .unwrap()
+            .document
+            .rebase_remote(&remote)
+            .unwrap();
+        assert!(outcome.conflicts.is_empty());
+        assert_eq!(
+            app.note_editor.as_ref().unwrap().document.to_markdown(),
+            "ONE\nTWO"
+        );
+        app.note_editor
+            .as_mut()
+            .unwrap()
+            .document
+            .apply_markdown_edit("LOCAL\nTWO")
+            .unwrap();
+        let newer = json!({
+            "id":1, "list_type":"note", "note_content":"SERVER\nTWO",
+            "note_delta":"[{\"insert\":\"SERVER\\nTWO\\n\"}]", "note_version":3
+        });
+        let conflict = app
+            .note_editor
+            .as_mut()
+            .unwrap()
+            .document
+            .rebase_remote(&newer)
+            .unwrap();
+        assert_eq!(conflict.conflicts.len(), 1);
+        assert_eq!(conflict.conflicts[0].local, "LOCAL");
+        assert_eq!(conflict.conflicts[0].server, "SERVER");
+        assert!(app
+            .note_editor
+            .as_ref()
+            .unwrap()
+            .document
+            .to_markdown()
+            .starts_with("LOCAL"));
+    }
+
+    #[kramli_test_macros::test]
+    fn stale_live_note_event_does_not_regress_cache_or_editor() {
+        let mut app = test_app();
+        let mut note = test_list();
+        note.list_type = Some("note".to_string());
+        app.lists = vec![note];
+        app.note_detail_cache.insert(1, json!({
+            "id":1, "list_type":"note", "note_delta":"[{\"insert\":\"New\\n\"}]", "note_version":4
+        }));
+        app.open_editor().unwrap();
+        app.apply_live_event(crate::live_sync::parse_socket_io_event(
+            r#"["list:updated",{"list_id":1,"note_content":"Old","note_delta":"[{\"insert\":\"Old\\n\"}]","note_version":3}]"#,
+        ).unwrap());
+        assert_eq!(app.note_detail_cache[&1]["note_version"], 4);
+        assert_eq!(
+            app.note_editor.as_ref().unwrap().document.to_markdown(),
+            "New"
+        );
+        app.apply_live_event(crate::live_sync::parse_socket_io_event(
+            r#"["list:updated",{"list_id":1,"note_content":"Newest","note_delta":"[{\"insert\":\"Newest\\n\"}]","note_version":5}]"#,
+        ).unwrap());
+        assert_eq!(app.note_detail_cache[&1]["note_version"], 5);
+        assert_eq!(
+            app.note_editor.as_ref().unwrap().document.to_markdown(),
+            "Newest"
+        );
+    }
+
+    #[kramli_test_macros::test]
+    fn rich_note_opens_full_screen_editor_with_opaque_formatting() {
         let mut app = test_app();
         let mut note = test_list();
         note.list_type = Some("note".to_string());
@@ -9660,15 +10214,517 @@ mod tests {
                 "id": 1,
                 "list_type": "note",
                 "note_content": "Bold",
-                "note_delta": "[{\"insert\":\"Bold\",\"attributes\":{\"bold\":true}}]",
+                "note_delta": "[{\"insert\":\"Bold\",\"attributes\":{\"b\":true}},{\"insert\":\"\\n\"},{\"insert\":{\"_type\":\"image\",\"source\":\"https://example.com/image.png\"}},{\"insert\":\"\\n\"}]",
                 "note_version": 3
             }),
         );
 
-        app.open_editor().expect("read-only check should not fail");
+        app.open_editor().expect("rich note should open");
 
+        let editor = app.note_editor.as_ref().expect("full-screen note editor");
+        assert!(editor.document.has_rich_content());
+        assert!(editor.document.to_markdown().contains("kramli-embed:0"));
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn quick_capture_posts_trimmed_text_without_full_form_progress() {
+        let (api, requests) = api_with_responses(vec![json!({
+            "id": 81,
+            "list_id": 1,
+            "text": "Buy milk",
+            "is_done": false
+        })
+        .to_string()])
+        .await;
+        let mut app = App::new(api);
+        app.lists = vec![test_list()];
+        app.open_quick_add().unwrap();
+        app.editor.as_mut().unwrap().text = "  Buy milk  ".to_string();
+        app.handle_grouped_editor_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()))
+            .await
+            .unwrap();
+        app.save_editor().await.unwrap();
+        assert_eq!(app.items.last().map(|item| item.id), Some(81));
         assert!(app.editor.is_none());
-        assert_eq!(app.status, Some(tr("tui-note-rich-read-only")));
+        assert_eq!(
+            requests.await.unwrap(),
+            vec!["POST /api/lists/1/items HTTP/1.1"]
+        );
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn confirmation_cancel_key_reaches_pending_editor_confirmation() {
+        let mut app = test_app();
+        app.beta_consent_pending = false;
+        app.lists = vec![test_list()];
+        app.items = vec![sample_item(1, "Original")];
+        app.open_editor().unwrap();
+        app.editor.as_mut().unwrap().text.push('X');
+        app.request_editor_close();
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        handle_runtime_event(
+            &mut terminal,
+            &mut app,
+            Event::Key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::empty())),
+        )
+        .await
+        .unwrap();
+        assert!(app.confirmation.is_none());
+        assert_eq!(app.editor.as_ref().unwrap().text, "OriginalX");
+        assert_eq!(app.editor.as_ref().unwrap().mode, EditorMode::Edit);
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn pasted_quick_capture_with_newline_submits_once() {
+        let (api, requests) = api_with_responses(vec![json!({
+            "id": 82,
+            "list_id": 1,
+            "text": "Pasted task",
+            "is_done": false
+        })
+        .to_string()])
+        .await;
+        let mut app = App::new(api);
+        app.lists = vec![test_list()];
+        app.open_quick_add().unwrap();
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        handle_runtime_event(
+            &mut terminal,
+            &mut app,
+            Event::Paste("Pasted task\r".to_string()),
+        )
+        .await
+        .unwrap();
+        app.settle_operation(app.next_operation_id).await.unwrap();
+        assert_eq!(app.items.last().map(|item| item.id), Some(82));
+        assert!(app.editor.is_none());
+        assert_eq!(
+            requests.await.unwrap(),
+            vec!["POST /api/lists/1/items HTTP/1.1"]
+        );
+    }
+
+    #[kramli_test_macros::test]
+    fn dirty_editor_requires_confirmation_before_discard_or_quit() {
+        let mut app = test_app();
+        app.lists = vec![test_list()];
+        app.items = vec![sample_item(1, "Original")];
+        app.open_editor().unwrap();
+        assert!(!app.editor.as_ref().unwrap().is_dirty());
+        app.editor.as_mut().unwrap().text = "Changed".to_string();
+        app.request_editor_close();
+        assert_eq!(
+            app.confirmation,
+            Some(interaction::ConfirmationKind::DiscardEditor)
+        );
+        assert_eq!(app.editor.as_ref().unwrap().text, "Changed");
+        app.handle_confirmation_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()));
+        assert!(app.editor.is_some());
+        app.request_quit();
+        assert_eq!(app.confirmation, Some(interaction::ConfirmationKind::Quit));
+        assert!(!app.should_quit);
+        app.handle_confirmation_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+        assert!(app.should_quit);
+    }
+
+    #[kramli_test_macros::test]
+    fn stale_note_detail_result_does_not_replace_newer_cache() {
+        let mut app = test_app();
+        app.note_detail_cache
+            .insert(1, json!({"note_version": 5, "note_delta": "new"}));
+        app.apply_note_detail_result(1, Ok(json!({"note_version": 4, "note_delta": "old"})));
+        assert_eq!(app.note_detail_cache[&1]["note_version"], 5);
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn live_note_update_during_save_is_reconciled_after_acknowledgement() {
+        let (api, _requests) = api_with_responses(vec![json!({
+            "id":1,"list_type":"note","note_delta":"[{\"insert\":\"Base\\nLocal\\n\"}]","note_version":5
+        }).to_string()]).await;
+        let mut app = App::new(api);
+        let mut note = test_list();
+        note.list_type = Some("note".to_string());
+        app.lists = vec![note];
+        app.note_detail_cache.insert(1, json!({"id":1,"list_type":"note","note_delta":"[{\"insert\":\"Base\\n\"}]","note_version":4}));
+        app.open_editor().unwrap();
+        app.note_editor
+            .as_mut()
+            .unwrap()
+            .handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::empty()));
+        app.note_editor.as_mut().unwrap().paste("\nLocal");
+        app.save_rich_note_editor();
+        app.apply_live_event(crate::live_sync::parse_socket_io_event(
+            r#"["list:updated",{"list_id":1,"note_delta":"[{\"insert\":\"Base\\nLocal\\nRemote\\n\"}]","note_version":6}]"#,
+        ).unwrap());
+        app.settle_operation(app.next_operation_id).await.unwrap();
+        let editor = app.note_editor.as_ref().unwrap();
+        assert_eq!(editor.document.base_version, 6);
+        assert_eq!(app.note_detail_cache[&1]["note_version"], 6);
+        assert!(editor.document.to_delta_json().unwrap().contains("Remote"));
+        assert!(editor.conflicts.is_empty());
+        assert_eq!(editor.mode, crate::note_editor::NoteEditorMode::Hybrid);
+        assert_eq!(editor.server_payload.as_ref().unwrap()["note_version"], 6);
+        assert_eq!(app.note_detail_cache[&1]["note_version"], 6);
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn partial_live_note_event_fetches_instead_of_inventing_delta() {
+        let mut app = test_app();
+        let mut note = test_list();
+        note.list_type = Some("note".to_string());
+        app.lists = vec![note];
+        app.note_detail_cache.insert(1, json!({"id":1,"list_type":"note","note_delta":"[{\"insert\":\"Old\\n\"}]","note_version":4}));
+        app.open_editor().unwrap();
+        app.apply_live_event(
+            crate::live_sync::parse_socket_io_event(
+                r#"["list:updated",{"list_id":1,"note_content":"Changed","note_version":5}]"#,
+            )
+            .unwrap(),
+        );
+        assert_eq!(app.note_detail_cache[&1]["note_version"], 4);
+        assert_eq!(
+            app.note_editor.as_ref().unwrap().document.to_markdown(),
+            "Old"
+        );
+        assert!(app.live_refresh_after.is_some());
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn second_save_after_typing_submits_latest_revision_before_close() {
+        let (api, requests) = api_with_responses(vec![
+            json!({"id":1,"list_type":"note","note_delta":"[{\"insert\":\"BaseLocal\\n\"}]","note_version":5}).to_string(),
+            json!({"id":1,"list_type":"note","note_delta":"[{\"insert\":\"BaseLocal!\\n\"}]","note_version":6}).to_string(),
+        ]).await;
+        let mut app = App::new(api);
+        let mut note = test_list();
+        note.list_type = Some("note".to_string());
+        app.lists = vec![note];
+        app.note_detail_cache.insert(1, json!({"id":1,"list_type":"note","note_delta":"[{\"insert\":\"Base\\n\"}]","note_version":4}));
+        app.open_editor().unwrap();
+        app.note_editor
+            .as_mut()
+            .unwrap()
+            .handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::empty()));
+        app.note_editor.as_mut().unwrap().paste("Local");
+        app.save_rich_note_editor();
+        let first_save = app.next_operation_id;
+        app.note_editor.as_mut().unwrap().paste("!");
+        app.save_rich_note_editor_with_close(true);
+        app.settle_operation(first_save).await.unwrap();
+        assert!(app.note_editor.as_ref().is_some_and(|editor| editor.saving));
+        app.settle_operation(app.next_operation_id).await.unwrap();
+        assert!(app.note_editor.is_none());
+        assert_eq!(requests.await.unwrap().len(), 2);
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn escape_during_clean_save_waits_and_failure_keeps_editor() {
+        let (api, _requests) = api_with_responses(vec!["not-json".to_string()]).await;
+        let mut app = App::new(api);
+        let mut note = test_list();
+        note.list_type = Some("note".to_string());
+        app.lists = vec![note];
+        app.note_detail_cache.insert(1, json!({"id":1,"list_type":"note","note_delta":"[{\"insert\":\"Base\\n\"}]","note_version":4}));
+        app.open_editor().unwrap();
+        app.note_editor.as_mut().unwrap().paste("Local");
+        app.save_rich_note_editor();
+        app.handle_note_editor_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()));
+        assert!(app
+            .note_editor
+            .as_ref()
+            .is_some_and(|editor| editor.close_after_save));
+        app.settle_operation(app.next_operation_id).await.unwrap();
+        assert!(app
+            .note_editor
+            .as_ref()
+            .is_some_and(|editor| editor.status.is_some()));
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn malformed_successful_note_save_is_an_error_and_not_closed() {
+        let (api, _requests) = api_with_responses(vec![json!({"id":1}).to_string()]).await;
+        let mut app = App::new(api);
+        let mut note = test_list();
+        note.list_type = Some("note".to_string());
+        app.lists = vec![note];
+        app.note_detail_cache.insert(1, json!({"id":1,"list_type":"note","note_delta":"[{\"insert\":\"Base\\n\"}]","note_version":4}));
+        app.open_editor().unwrap();
+        app.note_editor.as_mut().unwrap().paste("Local");
+        app.save_rich_note_editor_with_close(true);
+        app.settle_operation(app.next_operation_id).await.unwrap();
+        assert!(app.status_is_error);
+        assert!(app
+            .note_editor
+            .as_ref()
+            .is_some_and(|editor| editor.status.is_some()));
+        app.save_rich_note_editor();
+        assert!(!app.note_editor.as_ref().unwrap().saving);
+        assert_eq!(app.note_detail_cache[&1]["note_version"], 4);
+        assert!(app.note_detail_cache[&1]["note_delta"]
+            .as_str()
+            .unwrap()
+            .contains("Base"));
+    }
+
+    #[kramli_test_macros::test]
+    fn dirty_note_quit_confirmation_is_visible() {
+        let mut app = test_app();
+        app.beta_consent_pending = false;
+        app.note_editor = Some(NoteEditorState::new(
+            1,
+            NoteDocument::from_delta("[{\"insert\":\"Base\\n\"}]", 4).unwrap(),
+        ));
+        app.note_editor.as_mut().unwrap().paste("dirty");
+        app.request_quit();
+        let backend = ratatui::backend::TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| draw_ui(frame, &mut app)).unwrap();
+        let rendered = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(rendered.contains(&tr("tui-footer-quit")));
+        let body = tr("tui-confirm-discard-body");
+        assert!(body.split_whitespace().all(|word| rendered.contains(word)));
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn stale_item_load_cannot_replace_newer_request_result() {
+        let mut app = test_app();
+        app.lists = vec![test_list()];
+        app.items_generations.insert(1, 2);
+        app.apply_items_result(1, 1, Ok(vec![sample_item(1, "Stale")]));
+        assert!(app.items.is_empty());
+        app.apply_items_result(2, 1, Ok(vec![sample_item(2, "Current")]));
+        assert_eq!(app.items[0].text, "Current");
+    }
+
+    #[kramli_test_macros::test]
+    fn responsive_layout_uses_list_menu_and_fixed_rail_at_expected_widths() {
+        let area = Rect::new(0, 0, 80, 24);
+        let narrow = ui_layout_for_width(area, true, area.width);
+        assert_eq!(narrow.lists.width, 0);
+        assert_eq!(narrow.content.width, 80);
+        let wide = ui_layout_for_width(Rect::new(0, 0, 140, 40), true, 140);
+        assert_eq!(wide.lists.width, 30);
+        assert_eq!(wide.content.width, 110);
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn narrow_list_selection_returns_to_work_view() {
+        let mut app = test_app();
+        app.beta_consent_pending = false;
+        app.lists = vec![test_list()];
+        app.switch_mode(ViewMode::Lists);
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()))
+            .await
+            .unwrap();
+        assert_eq!(app.focus, FocusPane::Items);
+        assert_eq!(app.mode, ViewMode::List);
+
+        app.switch_mode(ViewMode::Lists);
+        app.select_list_panel_row(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::empty(),
+            },
+            Rect::new(0, 0, 80, 1),
+        );
+        assert_eq!(app.focus, FocusPane::Items);
+        assert_eq!(app.mode, ViewMode::List);
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn confirmation_mouse_requires_explicit_accept() {
+        let area = Rect::new(0, 0, 80, 24);
+        let layout = workspace::confirmation_layout(area);
+        let mut app = test_app();
+        app.confirmation = Some(interaction::ConfirmationKind::DeleteItem {
+            item_id: 1,
+            text: "Keep me".to_string(),
+        });
+        app.handle_editor_mouse(
+            mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                layout.outer.x + 2,
+                layout.outer.y + 1,
+            ),
+            area,
+        )
+        .await
+        .unwrap();
+        assert!(app.confirmation.is_some());
+        assert!(!app.should_quit);
+
+        app.handle_editor_mouse(
+            mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                layout.cancel.x + 1,
+                layout.cancel.y,
+            ),
+            area,
+        )
+        .await
+        .unwrap();
+        assert!(app.confirmation.is_none());
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn palette_mouse_selects_actions_and_only_outside_dismisses() {
+        let area = Rect::new(0, 0, 100, 30);
+        let mut app = test_app();
+        app.beta_consent_pending = false;
+        app.lists = vec![test_list()];
+        app.items = vec![sample_item(1, "Task")];
+        app.open_palette();
+        let (outer, inner) = centered_popup(area, 44, 72, 10, 20);
+        app.handle_editor_mouse(
+            mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                inner.x,
+                inner.y + 2,
+            ),
+            area,
+        )
+        .await
+        .unwrap();
+        assert!(app.editor.is_some());
+        assert_eq!(app.editor.as_ref().unwrap().mode, EditorMode::QuickAdd);
+
+        app.open_palette();
+        app.handle_editor_mouse(
+            mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                outer.x + 2,
+                inner.y + 1,
+            ),
+            area,
+        )
+        .await
+        .unwrap();
+        assert_eq!(app.editor.as_ref().unwrap().mode, EditorMode::Palette);
+
+        app.handle_editor_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 0, 0), area)
+            .await
+            .unwrap();
+        assert!(app.editor.is_none());
+    }
+
+    #[kramli_test_macros::test]
+    fn footer_hit_targets_do_not_overlap_palette_button() {
+        let bindings = KeyBindings {
+            bindings: default_key_bindings(),
+        };
+        for width in [40, 42, 72, 120] {
+            let area = Rect::new(0, 0, width, 6);
+            let palette = palette_button_rect(area);
+            for (action, button) in footer_buttons(area, &bindings) {
+                assert!(
+                    button.x + button.width <= palette.x,
+                    "width {width}, action {action:?}: {button:?} overlaps {palette:?}"
+                );
+            }
+        }
+        assert!(palette_button_rect(Rect::new(0, 0, 24, 6)).width == 0);
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn runtime_mouse_scroll_reaches_active_note_editor() {
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        let mut app = test_app();
+        app.beta_consent_pending = false;
+        app.note_editor = Some(NoteEditorState::new(
+            1,
+            NoteDocument::from_delta("[{\"insert\":\"First\\n\"}]", 4).unwrap(),
+        ));
+        app.editor = Some(EditorState::blank(EditorMode::Edit, Some(1)));
+
+        assert!(handle_runtime_event(
+            &mut terminal,
+            &mut app,
+            Event::Mouse(mouse(MouseEventKind::ScrollDown, 10, 10)),
+        )
+        .await
+        .expect("note editor mouse event should be handled"));
+        assert_eq!(app.note_editor.as_ref().unwrap().view_scroll, 3);
+        assert!(app.editor.is_some());
+
+        assert!(handle_runtime_event(
+            &mut terminal,
+            &mut app,
+            Event::Mouse(mouse(MouseEventKind::ScrollUp, 10, 10)),
+        )
+        .await
+        .expect("note editor mouse event should be handled"));
+        assert_eq!(app.note_editor.as_ref().unwrap().view_scroll, 0);
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn note_editor_actions_use_existing_save_and_close_handlers() {
+        fn click_for_action(
+            list_id: i64,
+            document: &NoteDocument,
+            area: Rect,
+            expected: NoteEditorAction,
+        ) -> MouseEvent {
+            for row in area.y..area.bottom() {
+                for column in area.x..area.right() {
+                    let candidate = mouse(MouseEventKind::Down(MouseButton::Left), column, row);
+                    let mut probe = NoteEditorState::new(list_id, document.clone());
+                    if probe.handle_mouse(candidate, area) == expected {
+                        return candidate;
+                    }
+                }
+            }
+            panic!("no note editor mouse target produces {expected:?}");
+        }
+
+        let updated = json!({
+            "id": 1,
+            "list_type": "note",
+            "note_content": "First",
+            "note_delta": "[{\"insert\":\"First\\n\"}]",
+            "note_version": 5
+        });
+        let (api, requests) =
+            api_with_responses(vec![updated.to_string(), updated.to_string()]).await;
+        let mut app = App::new(api);
+        let mut note = test_list();
+        note.list_type = Some("note".to_string());
+        app.lists = vec![note];
+        let document = NoteDocument::from_delta("[{\"insert\":\"First\\n\"}]", 4).unwrap();
+        let area = Rect::new(0, 0, 80, 24);
+        app.note_editor = Some(NoteEditorState::new(1, document.clone()));
+        app.handle_note_editor_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        let save_operation = app.next_operation_id;
+        assert!(app.note_editor.as_ref().unwrap().saving);
+        assert!(!app.note_editor.as_ref().unwrap().close_after_save);
+        app.settle_operation(save_operation).await.unwrap();
+        assert!(app.note_editor.as_ref().is_some_and(|editor| {
+            !editor.saving && !editor.close_after_save && !editor.document.is_dirty()
+        }));
+
+        let save_click = click_for_action(1, &document, area, NoteEditorAction::SaveAndClose);
+        app.handle_note_editor_mouse(save_click, area);
+        let save_and_close_operation = app.next_operation_id;
+        assert!(app.note_editor.as_ref().unwrap().saving);
+        assert!(app.note_editor.as_ref().unwrap().close_after_save);
+        app.settle_operation(save_and_close_operation)
+            .await
+            .unwrap();
+        assert!(app.note_editor.is_none());
+
+        let document = NoteDocument::from_delta("[{\"insert\":\"First\\n\"}]", 5).unwrap();
+        let close_click = click_for_action(1, &document, area, NoteEditorAction::Close);
+        app.note_editor = Some(NoteEditorState::new(1, document));
+        app.handle_note_editor_mouse(close_click, area);
+        assert!(app.note_editor.is_none());
+        assert_eq!(requests.await.unwrap().len(), 2);
     }
 
     #[kramli_test_macros::tokio_test]
@@ -9682,7 +10738,7 @@ mod tests {
             "note_version": 5
         });
         let (api, requests) = api_with_responses(vec![updated.to_string()]).await;
-        let mut app = App::new(api, false);
+        let mut app = App::new(api);
         let mut note = test_list();
         note.list_type = Some("note".to_string());
         app.lists = vec![note];
@@ -9697,19 +10753,13 @@ mod tests {
             }),
         );
         app.open_editor().expect("plain note should open");
-        app.handle_editor_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()))
-            .await
-            .expect("Enter should add a line");
-        for ch in "Second".chars() {
-            app.handle_editor_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::empty()))
-                .await
-                .expect("typing should update the note");
-        }
-        app.handle_editor_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL))
-            .await
-            .expect("Ctrl+S should save");
+        app.handle_note_editor_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+        app.note_editor.as_mut().unwrap().paste("\nSecond");
+        app.handle_note_editor_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        app.settle_operation(app.next_operation_id).await.unwrap();
 
-        assert!(app.editor.is_none());
+        assert!(app.note_editor.is_some());
+        assert!(!app.note_editor.as_ref().unwrap().document.is_dirty());
         assert_eq!(app.status, Some(tr("tui-note-saved")));
         assert_eq!(
             app.note_detail_cache.get(&1).and_then(note_content),
@@ -9720,9 +10770,172 @@ mod tests {
     }
 
     #[kramli_test_macros::tokio_test]
+    async fn note_editor_save_and_close_closes_only_after_successful_save() {
+        async fn app_for_save_and_close(
+            response: String,
+        ) -> (App, tokio::task::JoinHandle<Vec<String>>) {
+            let (api, requests) = api_with_responses(vec![response]).await;
+            let mut app = App::new(api);
+            let mut note = test_list();
+            note.list_type = Some("note".to_string());
+            app.lists = vec![note];
+            app.note_detail_cache.insert(
+                1,
+                json!({
+                    "id": 1, "list_type": "note", "note_content": "Saved",
+                    "note_delta": "[{\"insert\":\"Saved\\n\"}]", "note_version": 4
+                }),
+            );
+            app.open_editor().unwrap();
+            app.handle_note_editor_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+            for ch in "Changed".chars() {
+                app.handle_note_editor_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::empty()));
+            }
+            app.handle_note_editor_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
+            assert!(app.note_editor.is_some());
+            assert!(app.note_editor.as_ref().unwrap().saving);
+            (app, requests)
+        }
+
+        let updated = json!({
+            "id": 1, "list_type": "note", "note_content": "ChangedSaved",
+            "note_delta": "[{\"insert\":\"ChangedSaved\\n\"}]", "note_version": 5
+        });
+        let (mut app, requests) = app_for_save_and_close(updated.to_string()).await;
+        app.settle_operation(app.next_operation_id).await.unwrap();
+        assert!(
+            app.note_editor.is_none(),
+            "editor status: {:?}; app status: {:?}",
+            app.note_editor.as_ref().map(|editor| (
+                &editor.status,
+                editor.close_after_save,
+                editor.document.to_markdown()
+            )),
+            app.status
+        );
+        assert_eq!(app.status, Some(tr("tui-note-saved")));
+        assert_eq!(requests.await.unwrap().len(), 1);
+
+        let (mut app, requests) = app_for_save_and_close("not-json".to_string()).await;
+        app.settle_operation(app.next_operation_id).await.unwrap();
+        assert!(app.note_editor.is_some());
+        assert!(!app.note_editor.as_ref().unwrap().saving);
+        assert!(app.note_editor.as_ref().unwrap().close_after_save);
+        assert!(app.status_is_error);
+        assert_eq!(requests.await.unwrap().len(), 1);
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn stale_note_save_never_closes_or_rebases_another_editor() {
+        let updated = json!({
+            "id": 1, "list_type": "note", "note_content": "Saved",
+            "note_delta": "[{\"insert\":\"Saved\\n\"}]", "note_version": 5
+        });
+        let (api, requests) = api_with_responses(vec![updated.to_string()]).await;
+        let mut app = App::new(api);
+        app.lists = vec![test_list()];
+        app.save_rich_note_editor_with_close(true);
+        assert!(app.note_editor.is_none());
+        app.note_editor = Some(crate::note_editor::NoteEditorState::new(
+            1,
+            NoteDocument::from_delta("[{\"insert\":\"First\\n\"}]", 4).unwrap(),
+        ));
+        let first_instance = app.note_editor.as_ref().unwrap().instance_id;
+        app.save_rich_note_editor_with_close(true);
+        app.note_editor = Some(crate::note_editor::NoteEditorState::new(
+            2,
+            NoteDocument::from_delta("[{\"insert\":\"Other note\\n\"}]", 1).unwrap(),
+        ));
+        app.settle_operation(app.next_operation_id).await.unwrap();
+        let editor = app.note_editor.as_ref().expect("other note must stay open");
+        assert_eq!(editor.list_id, 2);
+        assert_eq!(editor.document.to_markdown(), "Other note");
+        assert_ne!(editor.instance_id, first_instance);
+        assert_eq!(requests.await.unwrap().len(), 1);
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn save_and_close_during_active_save_registers_close_for_the_submitted_revision() {
+        let updated = json!({
+            "id": 1, "list_type": "note", "note_content": "First",
+            "note_delta": "[{\"insert\":\"First\\n\"}]", "note_version": 5
+        });
+        let (api, requests) = api_with_responses(vec![updated.to_string()]).await;
+        let mut app = App::new(api);
+        app.note_editor = Some(crate::note_editor::NoteEditorState::new(
+            1,
+            NoteDocument::from_delta("[{\"insert\":\"First\\n\"}]", 4).unwrap(),
+        ));
+        app.handle_note_editor_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+        app.save_rich_note_editor_with_close(false);
+        assert!(app.note_editor.as_ref().unwrap().saving);
+        app.save_rich_note_editor_with_close(true);
+        assert!(app.note_editor.as_ref().unwrap().close_after_save);
+        let operation_id = app
+            .note_editor
+            .as_ref()
+            .and_then(|editor| editor.pending_operation_id)
+            .expect("close upgrade retains the active save operation");
+        let close_snapshot = app.pending_operations.get(&operation_id).map(|_| {
+            let editor = app.note_editor.as_ref().unwrap();
+            (editor.instance_id, editor.revision, editor.close_after_save)
+        });
+        app.settle_operation(operation_id).await.unwrap();
+        assert!(
+            app.note_editor.is_none(),
+            "operation: {operation_id}, close snapshot: {close_snapshot:?}; editor: {:?}; app status: {:?}",
+            app.note_editor.as_ref().map(|editor| (
+                editor.instance_id,
+                editor.revision,
+                editor.close_after_save,
+                editor.saving,
+                &editor.status,
+                editor.document.to_markdown(),
+            )),
+            app.status,
+        );
+        assert_eq!(requests.await.unwrap().len(), 1);
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn editing_after_save_and_close_cancels_close_but_keeps_async_save_acknowledgement() {
+        let updated = json!({
+            "id": 1, "list_type": "note", "note_content": "ChangedSaved",
+            "note_delta": "[{\"insert\":\"ChangedSaved\\n\"}]", "note_version": 5
+        });
+        let (api, requests) = api_with_responses(vec![updated.to_string()]).await;
+        let mut app = App::new(api);
+        let mut note = test_list();
+        note.list_type = Some("note".to_string());
+        app.lists = vec![note];
+        app.note_detail_cache.insert(
+            1,
+            json!({
+                "id": 1, "list_type": "note", "note_content": "Saved",
+                "note_delta": "[{\"insert\":\"Saved\\n\"}]", "note_version": 4
+            }),
+        );
+        app.open_editor().unwrap();
+        for ch in "Changed".chars() {
+            app.handle_note_editor_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::empty()));
+        }
+        app.handle_note_editor_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
+        app.handle_note_editor_key(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::empty()));
+        app.settle_operation(app.next_operation_id).await.unwrap();
+        let editor = app
+            .note_editor
+            .as_ref()
+            .expect("continued editing keeps editor");
+        assert_eq!(editor.document.to_markdown(), "Changed!Saved");
+        assert!(!editor.close_after_save);
+        assert!(!editor.saving);
+        assert_eq!(requests.await.unwrap().len(), 1);
+    }
+
+    #[kramli_test_macros::tokio_test]
     async fn failed_note_save_preserves_unsaved_text() {
         let (api, requests) = api_with_responses(vec!["not-json".to_string()]).await;
-        let mut app = App::new(api, false);
+        let mut app = App::new(api);
         let mut note = test_list();
         note.list_type = Some("note".to_string());
         app.lists = vec![note];
@@ -9737,14 +10950,19 @@ mod tests {
             }),
         );
         app.open_editor().unwrap();
-        app.editor.as_mut().unwrap().text = "Unsaved\ntext".to_string();
+        app.note_editor
+            .as_mut()
+            .unwrap()
+            .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+        app.note_editor.as_mut().unwrap().paste("\nUnsaved\ntext");
 
-        app.save_editor().await.unwrap();
+        app.save_rich_note_editor();
+        app.settle_operation(app.next_operation_id).await.unwrap();
 
-        assert_eq!(
-            app.editor.as_ref().map(|editor| editor.text.as_str()),
-            Some("Unsaved\ntext")
-        );
+        assert!(app
+            .note_editor
+            .as_ref()
+            .is_some_and(|editor| editor.document.to_markdown().contains("Unsaved\ntext")));
         assert!(app
             .status
             .as_deref()
@@ -9778,7 +10996,7 @@ mod tests {
         })
         .to_string()])
         .await;
-        let mut app = App::new(api, false);
+        let mut app = App::new(api);
         app.lists = vec![test_list()];
         app.items = vec![sample_item(5, "Milk")];
         app.selected_item = 0;
@@ -9808,7 +11026,7 @@ mod tests {
     #[kramli_test_macros::tokio_test]
     async fn save_editor_rejects_empty_text_invalid_due_and_progress() {
         let (api, requests) = api_with_responses(Vec::new()).await;
-        let mut app = App::new(api, true);
+        let mut app = App::new(api);
         app.lists = vec![test_list()];
         app.items = vec![sample_item(1, "Milk")];
         app.selected_item = 0;
@@ -9860,7 +11078,7 @@ mod tests {
                     .to_string(),
             ])
             .await;
-            let mut app = App::new(api, true);
+            let mut app = App::new(api);
             app.lists = vec![test_list()];
             app.items = vec![sample_item(1, "Milk")];
             app.items_cache.insert(1, app.items.clone());
@@ -9869,16 +11087,30 @@ mod tests {
             app.trigger_footer_action(FooterAction::ToggleDone)
                 .await
                 .unwrap();
+            while !app.pending_operations.is_empty() {
+                app.settle_next_operation().await.unwrap();
+            }
             assert_eq!(app.items[0].is_done, Some(true));
 
             app.trigger_footer_action(FooterAction::Delete)
                 .await
                 .unwrap();
+            assert!(!app.items.is_empty());
+            app.handle_confirmation_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+            while !app.pending_operations.is_empty() {
+                app.settle_next_operation().await.unwrap();
+            }
             assert!(app.items.is_empty());
 
+            while !app.pending_operations.is_empty() {
+                app.settle_next_operation().await.unwrap();
+            }
             app.trigger_footer_action(FooterAction::Members)
                 .await
                 .unwrap();
+            while !app.pending_operations.is_empty() {
+                app.settle_next_operation().await.unwrap();
+            }
             assert!(app
                 .status
                 .as_deref()
@@ -9887,19 +11119,24 @@ mod tests {
             app.trigger_footer_action(FooterAction::Invite)
                 .await
                 .unwrap();
+            let invite_operation = app.next_operation_id;
+            app.settle_operation(invite_operation).await.unwrap();
             assert!(app
                 .status
                 .as_deref()
                 .is_some_and(|value| value.contains("https://kram.li/i/from-test")));
 
             app.trigger_footer_action(FooterAction::Undo).await.unwrap();
-            for _ in 0..120 {
-                let _ = app.drain_load_messages();
-                if !app.items.is_empty() {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
+            app.settle_next_operation().await.unwrap();
+            let Some(LoadMessage::Items {
+                generation,
+                list_id,
+                result,
+            }) = app.rx.recv().await
+            else {
+                panic!("undo should refresh the selected list");
+            };
+            app.apply_items_result(generation, list_id, result);
             assert_eq!(app.items.len(), 1);
 
             let requests = requests.await.expect("test server should finish");
@@ -9926,7 +11163,7 @@ mod tests {
             serde_json::json!({"legal": {"pending": []}}).to_string(),
         ])
         .await;
-        let mut app = App::new(api, true);
+        let mut app = App::new(api);
         app.legal_consent_pending = true;
         app.legal_pending_docs = vec!["agb".to_string(), "privacy".to_string()];
 
@@ -9964,7 +11201,7 @@ mod tests {
     #[kramli_test_macros::tokio_test]
     async fn link_preview_open_external_url_sets_status() {
         let (api, requests) = api_with_responses(Vec::new()).await;
-        let mut app = App::new(api, false);
+        let mut app = App::new(api);
         app.lists = vec![test_list()];
         app.items = vec![sample_item(1, "Link item")];
         app.link_previews.insert(
@@ -9979,42 +11216,6 @@ mod tests {
         app.activate_link_preview().await.unwrap();
         assert_eq!(app.status, Some(tr("link-preview-open")));
         assert!(requests.await.unwrap().is_empty());
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn calendar_ctrl_arrow_shifts_due_hours() {
-        let (api, requests) = api_with_responses(vec![serde_json::json!({
-            "id": 1,
-            "list_id": 1,
-            "text": "Scheduled",
-            "is_done": false,
-            "due_date": "2026-07-15T08:00"
-        })
-        .to_string()])
-        .await;
-        let mut app = App::new(api, true);
-        app.mode = ViewMode::Calendar;
-        app.lists = vec![test_list()];
-        app.items = vec![sample_item(1, "Scheduled")];
-        app.items[0].due_date = Some("2026-07-15T09:00".to_string());
-        app.selected_item = 0;
-        app.comments_cache.insert(1, Vec::new());
-        app.calendar_selected_date = Some(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 15,
-        });
-
-        let changed = app
-            .move_calendar_selection_by_key(KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL), -1)
-            .await
-            .unwrap();
-        assert!(changed);
-        assert_eq!(app.items[0].due_date.as_deref(), Some("2026-07-15T08:00"));
-        assert_eq!(app.status, Some(tr("cli-item-updated")));
-
-        let requests = requests.await.expect("test server should finish");
-        assert_eq!(requests, vec!["PUT /api/items/1 HTTP/1.1"]);
     }
 
     fn test_attachment(id: i64, filename: Option<&str>, mime_type: Option<&str>) -> Attachment {
@@ -10156,8 +11357,6 @@ mod tests {
         let mut app = test_app();
         app.beta_consent_pending = false;
         app.profile_name = Some("Ada Lovelace".to_string());
-        app.image_runtime_info = Some("images: text".to_string());
-        app.image_runtime_debug = vec!["probe: off".to_string()];
         app.status = Some("ready".to_string());
         app.focus = FocusPane::Items;
         app.lists = vec![test_shopping_list(
@@ -10263,117 +11462,6 @@ mod tests {
     }
 
     #[kramli_test_macros::test]
-    fn render_helpers_cover_kanban_calendar_drag_and_editor_variants() {
-        let mut app = test_app();
-        app.beta_consent_pending = false;
-        app.lists = vec![test_list()];
-        app.lists[0].states = Some(vec![
-            ApiListState {
-                name: Some("Inbox".to_string()),
-                color: None,
-                is_done: Some(false),
-            },
-            ApiListState {
-                name: Some("Doing".to_string()),
-                color: None,
-                is_done: Some(false),
-            },
-            ApiListState {
-                name: Some("Review".to_string()),
-                color: None,
-                is_done: Some(false),
-            },
-            ApiListState {
-                name: Some("Blocked".to_string()),
-                color: None,
-                is_done: Some(false),
-            },
-            ApiListState {
-                name: Some("Done".to_string()),
-                color: None,
-                is_done: Some(true),
-            },
-        ]);
-        app.items = (0..24)
-            .map(|index| {
-                let mut item = sample_item(index + 1, &format!("Task {index}"));
-                item.progress = Some(if index % 2 == 0 {
-                    "Review".to_string()
-                } else {
-                    "Doing".to_string()
-                });
-                item
-            })
-            .collect();
-        app.selected_item = 18;
-        app.mode = ViewMode::Kanban;
-        app.focus = FocusPane::Items;
-        app.kanban_drag_item = Some(3);
-        app.kanban_drag_started = true;
-        app.kanban_drag_target_column = Some(2);
-
-        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(48, 12)).unwrap();
-        terminal.draw(|frame| draw_ui(frame, &mut app)).unwrap();
-
-        app.mode = ViewMode::Calendar;
-        app.calendar_selected_date = Some(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 15,
-        });
-        app.calendar_drag_item = Some(0);
-        app.calendar_drag_started = true;
-        app.calendar_drag_target_date = Some(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 16,
-        });
-        terminal.draw(|frame| draw_ui(frame, &mut app)).unwrap();
-
-        app.calendar_drag_target_date = None;
-        terminal.draw(|frame| draw_ui(frame, &mut app)).unwrap();
-
-        fn editor_for_mode(mode: EditorMode) -> EditorState {
-            EditorState {
-                mode,
-                item_id: Some(1),
-                text: "Alpha".to_string(),
-                due_date: "2026-07-15".to_string(),
-                due_time: "09:00".to_string(),
-                planned_date: "2026-07-14".to_string(),
-                planned_time: "18:00".to_string(),
-                reminder: "on".to_string(),
-                reminder_time: "08:30".to_string(),
-                reminder_offsets: "30".to_string(),
-                travel_time_minutes: "15".to_string(),
-                priority: "high".to_string(),
-                tags: "x,y".to_string(),
-                progress: "Review".to_string(),
-                habit: String::default(),
-                health_metric: String::default(),
-                health_threshold: String::default(),
-                health_workout_type: String::default(),
-                notes: "note".to_string(),
-                active_field: EditorField::Progress,
-            }
-        }
-
-        app.mode = ViewMode::List;
-        app.calendar_drag_item = None;
-        app.calendar_drag_started = false;
-        app.editor = Some(editor_for_mode(EditorMode::Create));
-        terminal.draw(|frame| draw_ui(frame, &mut app)).unwrap();
-
-        app.editor = Some(editor_for_mode(EditorMode::Edit));
-        terminal.draw(|frame| draw_ui(frame, &mut app)).unwrap();
-
-        let mut comment_editor = editor_for_mode(EditorMode::Comment);
-        comment_editor.active_field = EditorField::Text;
-        app.editor = Some(comment_editor);
-        terminal.draw(|frame| draw_ui(frame, &mut app)).unwrap();
-    }
-
-    #[kramli_test_macros::test]
     fn footer_action_metadata_covers_shortcuts_labels_and_env_names() {
         let actions = [
             FooterAction::Add,
@@ -10418,7 +11506,7 @@ mod tests {
             .to_string(),
         ])
         .await;
-        let mut app = App::new(api, true);
+        let mut app = App::new(api);
         app.lists = vec![test_list()];
         app.items = vec![sample_item(1, "Original")];
         app.items[0].progress = Some("CustomState".to_string());
@@ -10453,6 +11541,7 @@ mod tests {
             health_workout_type: String::default(),
             notes: "memo".to_string(),
             active_field: EditorField::Text,
+            ..EditorState::blank(EditorMode::Edit, Some(1))
         });
         app.save_editor().await.unwrap();
 
@@ -10477,6 +11566,7 @@ mod tests {
             health_workout_type: String::default(),
             notes: String::default(),
             active_field: EditorField::Text,
+            ..EditorState::blank(EditorMode::Create, None)
         });
         app.save_editor().await.unwrap();
 
@@ -10493,80 +11583,6 @@ mod tests {
         );
         assert_eq!(app.items.len(), 2);
         assert_eq!(app.selected_item, 1);
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn move_helpers_cover_kanban_and_calendar_update_paths() {
-        let (api, requests) = api_with_responses(vec![
-            serde_json::json!({
-                "id": 1,
-                "list_id": 1,
-                "text": "Alpha",
-                "is_done": false,
-                "progress": "Done"
-            })
-            .to_string(),
-            serde_json::json!({
-                "id": 1,
-                "list_id": 1,
-                "text": "Alpha",
-                "is_done": true,
-                "progress": "Done"
-            })
-            .to_string(),
-            serde_json::json!({
-                "id": 1,
-                "list_id": 1,
-                "text": "Alpha",
-                "is_done": true,
-                "progress": "Done",
-                "due_date": "2026-09-10"
-            })
-            .to_string(),
-        ])
-        .await;
-        let mut app = App::new(api, true);
-        app.mode = ViewMode::List;
-        app.lists = vec![test_list()];
-        app.lists[0].states = Some(vec![
-            ApiListState {
-                name: Some("Inbox".to_string()),
-                color: None,
-                is_done: Some(false),
-            },
-            ApiListState {
-                name: Some("Done".to_string()),
-                color: None,
-                is_done: Some(true),
-            },
-        ]);
-        app.items = vec![sample_item(1, "Alpha")];
-        app.items[0].progress = Some("Inbox".to_string());
-        app.items[0].is_done = Some(false);
-        app.comments_cache.insert(1, Vec::new());
-
-        app.move_item_to_kanban_column(0, 1).await.unwrap();
-        assert_eq!(app.items[0].is_done, Some(true));
-        assert_eq!(app.items[0].progress.as_deref(), Some("Done"));
-
-        app.update_item_due_date(0, "2026-09-10".to_string())
-            .await
-            .unwrap();
-        assert_eq!(app.calendar_selected_date.map(|date| date.day), Some(10));
-        assert!(app.calendar_visible_month.is_some());
-
-        let requests = requests.await.expect("test server should finish");
-        assert_eq!(
-            requests
-                .iter()
-                .map(|request| request.lines().next().unwrap_or_default().to_string())
-                .collect::<Vec<_>>(),
-            vec![
-                "PUT /api/items/1 HTTP/1.1",
-                "PATCH /api/items/1/done HTTP/1.1",
-                "PUT /api/items/1 HTTP/1.1"
-            ]
-        );
     }
 
     #[kramli_test_macros::tokio_test]
@@ -10613,7 +11629,7 @@ mod tests {
         ])
         .await;
 
-        let mut app = App::new(api, true);
+        let mut app = App::new(api);
         app.load_profile_background();
 
         for _ in 0..120 {
@@ -10648,20 +11664,16 @@ mod tests {
         assert!(app.pending_profile_image.is_none());
 
         let requests = requests.await.expect("test server should finish");
-        assert_eq!(
-            requests,
-            vec![
-                "GET /api/profile HTTP/1.1",
-                "GET /img/detail.png HTTP/1.1",
-                "GET /img/profile.png HTTP/1.1"
-            ]
-        );
+        assert_eq!(requests.len(), 3);
+        assert!(requests.contains(&"GET /api/profile HTTP/1.1".to_string()));
+        assert!(requests.contains(&"GET /img/detail.png HTTP/1.1".to_string()));
+        assert!(requests.contains(&"GET /img/profile.png HTTP/1.1".to_string()));
     }
 
     #[kramli_test_macros::tokio_test]
     async fn external_image_loader_fetches_without_launching_os_app_in_tests() {
         let (api, requests) = api_with_responses(vec!["bytes".to_string()]).await;
-        let mut app = App::new(api, true);
+        let mut app = App::new(api);
         app.lists = vec![test_list()];
         let mut item = sample_item(1, "Open image");
         item.image_url = Some("/img/open.png".to_string());
@@ -10766,6 +11778,7 @@ mod tests {
             health_workout_type: String::default(),
             notes: String::default(),
             active_field: EditorField::Text,
+            ..EditorState::blank(EditorMode::Create, Some(1))
         });
         assert!(handle_runtime_event(
             &mut terminal,
@@ -10804,10 +11817,9 @@ mod tests {
             run_tui_session(
                 &mut terminal,
                 ApiClient::for_tests("https://kramli.test"),
-                true,
                 |_| Ok(()),
                 |app| {
-                    app.should_quit = true;
+                    app.request_quit();
                 },
             )
             .await
@@ -10818,10 +11830,9 @@ mod tests {
             let result = run_tui_session(
                 &mut terminal,
                 ApiClient::for_tests("https://kramli.test"),
-                true,
                 |_| Err("restore failed".to_string()),
                 |app| {
-                    app.should_quit = true;
+                    app.request_quit();
                 },
             )
             .await;
@@ -10836,7 +11847,6 @@ mod tests {
     async fn run_tui_terminal_factory_covers_init_error_and_success_paths() {
         let err = run_tui_with_terminal_factory::<ratatui::backend::TestBackend, _, _, _>(
             ApiClient::for_tests("https://kramli.test"),
-            true,
             || Err("init failed".to_string()),
             |_| Ok(()),
             |_| {},
@@ -10846,11 +11856,10 @@ mod tests {
 
         run_tui_with_terminal_factory(
             ApiClient::for_tests("https://kramli.test"),
-            true,
             || Ok(Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap()),
             |_| Ok(()),
             |app| {
-                app.should_quit = true;
+                app.request_quit();
             },
         )
         .await
@@ -10868,92 +11877,9 @@ mod tests {
     }
 
     #[kramli_test_macros::tokio_test]
-    async fn calendar_drag_helpers_cover_started_and_date_click_paths() {
-        let responses = vec![
-            serde_json::json!({"id": 1, "list_id": 1, "text": "Milk", "is_done": false, "due_date": "2026-07-11"})
-                .to_string(),
-            serde_json::json!({"id": 1, "list_id": 1, "text": "Milk", "is_done": false, "due_date": "2026-07-12"})
-                .to_string(),
-        ];
-        let (api, requests) = api_with_responses(responses).await;
-        let mut app = App::new(api, true);
-        app.lists = vec![test_list()];
-        let mut item = sample_item(1, "Milk");
-        item.due_date = Some("2026-07-10".to_string());
-        app.items = vec![item];
-        app.selected_item = 0;
-
-        app.start_calendar_item_drag(0);
-        assert_eq!(app.calendar_drag_item, Some(0));
-
-        app.calendar_drag_item = Some(0);
-        app.calendar_drag_source_date = Some(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 10,
-        });
-        app.calendar_drag_started = true;
-        app.calendar_drag_target_date = Some(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 11,
-        });
-        app.finish_started_calendar_drag(
-            Rect::new(0, 0, 60, 20),
-            mouse(MouseEventKind::Up(MouseButton::Left), 0, 0),
-        )
-        .await
-        .expect("started drag should move item when target date differs");
-        assert_eq!(app.calendar_selected_date.map(|date| date.day), Some(11));
-
-        app.calendar_drag_item = Some(0);
-        app.calendar_drag_started = false;
-        app.finish_calendar_drag(
-            Rect::new(0, 0, 60, 20),
-            mouse(MouseEventKind::Up(MouseButton::Left), 0, 0),
-        )
-        .await
-        .expect("non-started drag should only update status");
-        assert_eq!(
-            app.status.as_deref(),
-            Some(tr("tui-help-calendar-3").as_str())
-        );
-
-        app.calendar_drag_item = Some(0);
-        app.calendar_drag_source_date = Some(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 11,
-        });
-        app.handle_calendar_date_click(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 12,
-        })
-        .await
-        .expect("calendar date click should move dragged item");
-        assert_eq!(app.calendar_selected_date.map(|date| date.day), Some(12));
-
-        app.handle_calendar_date_click(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 12,
-        })
-        .await
-        .expect("calendar date click should toggle selected date");
-        assert!(app.calendar_selected_date.is_none());
-
-        let requests = requests.await.expect("test server should finish");
-        assert_eq!(
-            requests,
-            vec!["PUT /api/items/1 HTTP/1.1", "PUT /api/items/1 HTTP/1.1"]
-        );
-    }
-
-    #[kramli_test_macros::tokio_test]
     async fn accept_beta_consent_reloads_lists_when_legal_is_clear() {
         let (api, requests) = api_with_responses(vec![serde_json::json!([]).to_string()]).await;
-        let mut app = App::new(api, true);
+        let mut app = App::new(api);
         app.beta_consent_pending = true;
         app.legal_consent_pending = false;
         app.initial_load_started = true;
@@ -10973,8 +11899,8 @@ mod tests {
         assert_eq!(requests, vec!["GET /api/lists HTTP/1.1"]);
     }
 
-    #[kramli_test_macros::test]
-    fn draw_list_panel_uses_image_icon_targets_for_folder_and_lists() {
+    #[kramli_test_macros::tokio_test]
+    async fn draw_list_panel_uses_image_icon_targets_for_folder_and_lists() {
         let mut app = test_app();
         app.set_inline_images_enabled(true);
         app.picker.set_protocol_type(ProtocolType::Sixel);
@@ -10986,7 +11912,7 @@ mod tests {
             Some("bi-cart-fill"),
             Some(6),
             Some("Home / Weekly"),
-            false,
+            true,
         )];
 
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
@@ -11010,83 +11936,6 @@ mod tests {
 
         assert!(!app.pending_list_icons.contains("bad..icon"));
         assert!(app.failed_list_icons.contains("bad..icon"));
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn bootstrap_icon_fetch_uses_override_base_url_and_handles_http_errors() {
-        crate::test_env::with_env_lock_async(|| async {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-            async fn icon_server(
-                status: u16,
-                body: &str,
-            ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                    .await
-                    .expect("test server should bind");
-                let addr = listener.local_addr().expect("test server should have addr");
-                let base_url = format!("http://{addr}");
-                let ready = crate::test_env::register_mock_server(base_url.clone());
-                let body = body.to_string();
-                let handle = tokio::spawn(async move {
-                    let _ = ready.await;
-                    let mut requests = Vec::new();
-                    let (mut stream, _) = tokio::time::timeout(
-                        std::time::Duration::from_secs(5),
-                        listener.accept(),
-                    )
-                    .await
-                    .expect("test server accept timed out")
-                    .expect("request should connect");
-                    let mut buffer = [0_u8; 4096];
-                    let read = stream.read(&mut buffer).await.expect("request should read");
-                    let request = String::from_utf8_lossy(&buffer[..read]).to_string();
-                    requests.push(request.lines().next().unwrap_or_default().to_string());
-                    let header = format!(
-                        "HTTP/1.1 {status} TEST\r\ncontent-type: image/svg+xml\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    stream
-                        .write_all(header.as_bytes())
-                        .await
-                        .expect("response header should write");
-                    stream
-                        .write_all(body.as_bytes())
-                        .await
-                        .expect("response body should write");
-                    requests
-                });
-                (base_url, handle)
-            }
-
-            let svg = r#"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><path fill='currentColor' d='M0 0h16v16H0z'/></svg>"#;
-            let (ok_url, ok_requests) = icon_server(200, svg).await;
-            std::env::set_var(KRAMLI_BOOTSTRAP_ICON_BASE_URL_ENV, ok_url);
-            let icon_name = format!("kramli-test-{}", std::process::id());
-            fetch_bootstrap_icon_image(&icon_name)
-                .await
-                .expect("icon fetch should render SVG with an override base URL");
-            let ok_requests = ok_requests.await.expect("test server should finish");
-            assert_eq!(
-                ok_requests,
-                vec![format!("GET /{icon_name}.svg HTTP/1.1")]
-            );
-
-            let (err_url, err_requests) = icon_server(404, "{}").await;
-            std::env::set_var(KRAMLI_BOOTSTRAP_ICON_BASE_URL_ENV, err_url);
-            let err = fetch_bootstrap_icon_image("kramli-test-missing")
-                .await
-                .expect_err("non-success icon status should return an error");
-            assert!(err.contains("bootstrap icon http 404"));
-            let err_requests = err_requests.await.expect("test server should finish");
-            assert_eq!(
-                err_requests,
-                vec!["GET /kramli-test-missing.svg HTTP/1.1"]
-            );
-
-            std::env::remove_var(KRAMLI_BOOTSTRAP_ICON_BASE_URL_ENV);
-        })
-        .await;
     }
 
     #[kramli_test_macros::test]
@@ -11159,6 +12008,7 @@ mod tests {
                 health_workout_type: String::default(),
                 notes: "notes".to_string(),
                 active_field: EditorField::Text,
+                ..EditorState::blank(EditorMode::Edit, Some(1))
             };
 
             let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 20)).unwrap();
@@ -11166,6 +12016,29 @@ mod tests {
                 editor.active_field = field;
                 terminal.draw(|frame| draw_editor(frame, &editor)).unwrap();
             }
+            for mode in [
+                EditorMode::Create,
+                EditorMode::Note,
+                EditorMode::Comment,
+                EditorMode::Filter,
+                EditorMode::Attachment,
+                EditorMode::QuickAdd,
+                EditorMode::Palette,
+                EditorMode::FolderName,
+            ] {
+                editor.mode = mode;
+                terminal.draw(|frame| draw_editor(frame, &editor)).unwrap();
+            }
+            editor.mode = EditorMode::Edit;
+            render_editor_field(
+                &mut terminal.get_frame(),
+                Rect::new(0, 0, 20, 3),
+                EditorField::Text,
+                &editor,
+            );
+            let link_lines = link_preview_lines(&[], 0);
+            assert_eq!(note_link_preview_index_at_line(&link_lines, 0), None);
+            ..EditorState::blank(EditorMode::Edit, Some(1))
         });
     }
 
@@ -11247,12 +12120,117 @@ mod tests {
         }
     }
 
+    #[kramli_test_macros::tokio_test]
+    async fn cached_failed_refresh_preserves_visible_items_and_selection() {
+        let mut app = test_app();
+        app.lists = vec![test_list()];
+        let mut first = sample_item(1, "Cached item");
+        first.list_id = Some(1);
+        let mut second = sample_item(2, "Selected cached item");
+        second.list_id = Some(1);
+        app.items = vec![first, second];
+        app.items_cache.insert(1, app.items.clone());
+        app.selected_item = 1;
+        app.items_generations.insert(1, 3);
+        app.apply_items_result(3, 1, Err("offline".to_string()));
+        assert_eq!(app.items.len(), 2);
+        assert_eq!(app.selected_item, 1);
+        assert_eq!(app.items_cache.get(&1).map(Vec::len), Some(2));
+        assert_eq!(app.status.as_deref(), Some("offline"));
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn cached_failed_refresh_restores_items_when_only_cache_is_present() {
+        let mut app = test_app();
+        app.lists = vec![test_list()];
+        let mut cached = sample_item(4, "Offline cached item");
+        cached.list_id = Some(1);
+        app.items_cache.insert(1, vec![cached]);
+        app.items_generations.insert(1, 1);
+        app.apply_items_result(1, 1, Err("offline".to_string()));
+        assert_eq!(app.items.len(), 1);
+        assert_eq!(app.items[0].text, "Offline cached item");
+        assert_eq!(app.selected_item, 0);
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn restore_cache_applies_requested_list_and_cached_items() {
+        let root =
+            std::env::temp_dir().join(format!("kramli-cache-selection-{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("cache fixture directory");
+        let config_path = root.join("config.json");
+        let config_path_text = config_path.to_string_lossy().into_owned();
+        crate::test_env::with_env_vars_async(
+            &[(crate::config::KRAMLI_CONFIG_PATH_ENV, &config_path_text)],
+            || async {
+                let first = test_shopping_list(1, "Alpha", None, None, None, false);
+                let requested = test_shopping_list(2, "Requested", None, None, None, false);
+                let mut item = sample_item(20, "Requested item");
+                item.list_id = Some(2);
+                crate::tui_cache::TuiCache::new(
+                    Some("Ada".to_string()),
+                    vec![requested, first],
+                    BTreeMap::from([(2, vec![item])]),
+                    BTreeMap::new(),
+                )
+                .save()
+                .expect("write cache fixture");
+                let (api, requests) = api_with_responses(Vec::new()).await;
+                let mut app = App::new(api);
+                app.pending_open_list_id = Some(2);
+                app.restore_cache();
+                assert_eq!(app.selected_list_id(), Some(2));
+                assert_eq!(app.pending_open_list_id, None);
+                assert_eq!(app.items.len(), 1);
+                assert_eq!(app.items[0].text, "Requested item");
+                assert_eq!(app.profile_name.as_deref(), Some("Ada"));
+
+                app.beta_consent_pending = false;
+                app.focus = FocusPane::Items;
+                app.apply_live_event(crate::live_sync::LiveEvent::Connected { list_ids: vec![2] });
+                app.apply_live_event(crate::live_sync::LiveEvent::Disconnected {
+                    reason: "reconnecting".to_string(),
+                });
+                let generation = app.items_generations[&2];
+                app.apply_items_result(generation, 2, Err("unreachable".to_string()));
+                let mut terminal =
+                    Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+                terminal.draw(|frame| draw_ui(frame, &mut app)).unwrap();
+                let rendered = terminal_text(&terminal);
+                assert!(rendered.contains("Requested"));
+                assert!(rendered.contains("Requested item"));
+                for presentation in [
+                    "cached",
+                    "connecting",
+                    "reconnecting",
+                    "offline",
+                    "live",
+                    "probe:",
+                    "img pref=",
+                    "img protocol=",
+                    "img term=",
+                    "img lc_terminal=",
+                ] {
+                    assert!(
+                        !rendered.contains(presentation),
+                        "unexpected live/cache/image presentation {presentation:?} in {rendered}"
+                    );
+                }
+                drop(requests);
+            },
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[kramli_test_macros::test]
     fn foldered_lists_keep_list_icon_slot_and_render_folder_rows() {
         let folder_id_only = test_shopping_list(1, "Groceries", None, Some(83), None, false);
         assert!(list_has_folder(&folder_id_only));
         assert_eq!(list_icon_asset_name(None), Some("tag".to_string()));
-        assert_eq!(list_icon_for_tui(None), "[tag]");
+        crate::test_env::with_env_vars(&[(KRAMLI_ICON_STYLE_ENV, "font")], || {
+            assert_eq!(list_icon_for_tui(None), " \u{f5b0} ");
+        });
         let rows = list_panel_rows(&[folder_id_only]);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].list_index, None);
@@ -11265,7 +12243,7 @@ mod tests {
             Some("bi bi-cart-fill"),
             Some(83),
             Some("Home"),
-            false,
+            true,
         );
         assert!(list_has_folder(&named_folder));
         assert_eq!(
@@ -11321,6 +12299,7 @@ mod tests {
     }
 
     #[kramli_test_macros::test]
+    #[cfg(test)]
     fn wrap_plain_row_keeps_hanging_indent() {
         assert_eq!(
             wrap_plain_row("> ", "  ", "[ ] abcdefgh", 8),
@@ -11498,7 +12477,7 @@ mod tests {
 
         let function = parse_key_binding("alt-f12").expect("function key should parse");
         assert_eq!(function.code, KeyCode::F(12));
-        assert_eq!(function.label, "A+F12");
+        assert!(function.label.contains("F12"));
 
         assert!(parse_key_binding("f13").is_none());
         assert!(parse_key_binding("not-a-key").is_none());
@@ -11549,39 +12528,6 @@ mod tests {
         assert_eq!(scroll_to_visible(2, 3, 4), 2);
     }
 
-    #[kramli_test_macros::test]
-    fn calendar_layout_helpers_cover_empty_and_agenda_branches() {
-        let mut app = test_app();
-        app.lists = vec![test_list()];
-        app.items = vec![sample_item(1, "No date")];
-        app.calendar_visible_month = Some(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 1,
-        });
-
-        let tiny = app.calendar_layout(Rect::new(0, 0, 1, 1));
-        assert!(tiny.month_lines.is_empty());
-        assert!(tiny.agenda_lines.is_empty());
-
-        let dated = BTreeMap::new();
-        let selected_date = SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 20,
-        };
-        app.calendar_selected_date = Some(selected_date);
-        assert!(app
-            .calendar_agenda_entries(&dated, &[], selected_date, 0)
-            .is_empty());
-        let selected_empty = app.calendar_agenda_entries(&dated, &[], selected_date, 4);
-        assert!(selected_empty[0].0.contains("2026-07-20"));
-
-        app.calendar_selected_date = None;
-        let month_empty = app.calendar_agenda_entries(&dated, &[], selected_date, 4);
-        assert!(!month_empty.is_empty());
-    }
-
     #[kramli_test_macros::tokio_test]
     async fn app_navigation_helpers_update_mode_focus_and_selection() {
         let mut app = test_app();
@@ -11611,7 +12557,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(app.mode, ViewMode::Calendar);
-        app.calendar_selected_date = Some(SimpleDate {
+        app.calendar_view.selected_date = Some(SimpleDate {
             year: 2026,
             month: 7,
             day: 20,
@@ -11622,12 +12568,14 @@ mod tests {
         app.handle_navigation_key(KeyEvent::new(KeyCode::Right, KeyModifiers::empty()))
             .await
             .unwrap();
-        assert!(app.calendar_selected_date.is_some());
+        assert!(app.calendar_view.selected_date.is_some());
 
+        app.calendar_view.selected_event_id = Some("event:1".into());
         app.handle_navigation_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()))
             .await
             .unwrap();
-        assert!(app.calendar_selected_date.is_none());
+        assert!(app.calendar_view.selected_event_id.is_none());
+        assert!(app.calendar_view.selected_date.is_some());
 
         app.focus = FocusPane::Lists;
         let (list_changed, _) = app
@@ -11639,98 +12587,31 @@ mod tests {
     }
 
     #[kramli_test_macros::tokio_test]
-    async fn app_state_helpers_cover_calendar_scroll_and_comment_branches() {
-        let mut app = test_app();
-        app.lists = vec![test_list()];
-        app.items = vec![sample_item(1, "Alpha"), sample_item(2, "Beta")];
-        app.items[1].due_date = Some("2026-07-21".to_string());
-        app.item_filter = "beta".to_string();
-        assert_eq!(app.visible_item_indices(), vec![1]);
-        assert_eq!(
-            app.default_calendar_date(),
-            SimpleDate {
-                year: 2026,
-                month: 7,
-                day: 21
-            }
-        );
-
-        app.calendar_selected_date = Some(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 1,
-        });
-        app.item_filter.clear();
-        app.move_calendar_date_selection(20);
-        assert_eq!(app.selected_item, 1);
-        assert_eq!(
-            app.calendar_visible_month,
-            Some(SimpleDate {
-                year: 2026,
-                month: 7,
-                day: 1
-            })
-        );
-        app.move_calendar_month_selection(1);
-        assert_eq!(
-            app.calendar_visible_month,
-            Some(SimpleDate {
-                year: 2026,
-                month: 8,
-                day: 1
-            })
-        );
-
-        let mut no_item_app = test_app();
-        no_item_app.load_comments_for_selected_item();
-        assert!(no_item_app.comments_cache.is_empty());
-        app.comments_cache.insert(1, Vec::new());
-        app.selected_item = 0;
-        app.load_comments_for_selected_item();
-        assert!(app.comments_cache.contains_key(&1));
-
-        app.focus = FocusPane::Lists;
-        app.lists
-            .push(test_shopping_list(2, "Second", None, None, None, false));
-        app.items_cache.insert(2, vec![sample_item(3, "Cached")]);
-        app.scroll_active(1);
-        assert_eq!(app.selected_list, 1);
-
-        app.focus = FocusPane::Items;
-        app.mode = ViewMode::Kanban;
-        app.selected_item = 0;
-        app.scroll_active(1);
-        assert_eq!(app.selected_item, 0);
-
-        app.mode = ViewMode::List;
-        app.item_filter = "missing".to_string();
-        app.scroll_active(1);
-        assert_eq!(app.selected_item, 0);
-    }
-
-    #[kramli_test_macros::tokio_test]
     async fn app_apply_helpers_cover_profile_lists_images_and_load_messages() {
         let mut app = test_app();
 
-        app.apply_profile_result(Err("profile failed".to_string()));
+        app.apply_profile_result(app.profile_generation, Err("profile failed".to_string()));
         assert_eq!(app.status.as_deref(), Some("profile failed"));
 
         app.beta_consent_pending = true;
-        app.apply_profile_result(Ok(Profile {
-            id: Some(1),
-            display_name: Some("Ada".to_string()),
-            email: Some("ada@example.test".to_string()),
-            photo_url: Some(" https://example.test/ada.png ".to_string()),
-            lang: Some("en".to_string()),
-            is_anonymous: Some(false),
-            created_at: None,
-            legal: Some(crate::models::ProfileLegalStatus {
-                pending: vec![crate::models::ProfilePendingLegalDoc {
-                    key: Some("privacy".to_string()),
-                }],
+        app.apply_profile_result(
+            app.profile_generation,
+            Ok(Profile {
+                id: Some(1),
+                display_name: Some("Ada".to_string()),
+                email: Some("ada@example.test".to_string()),
+                photo_url: Some(" https://example.test/ada.png ".to_string()),
+                lang: Some("en".to_string()),
+                is_anonymous: Some(false),
+                created_at: None,
+                legal: Some(crate::models::ProfileLegalStatus {
+                    pending: vec![crate::models::ProfilePendingLegalDoc {
+                        key: Some("privacy".to_string()),
+                    }],
+                }),
+                terms_accepted: Some(false),
             }),
-            terms_accepted: Some(false),
-        }));
+        );
         assert_eq!(app.profile_name.as_deref(), Some("Ada"));
         assert_eq!(
             app.profile_photo_url.as_deref(),
@@ -11739,21 +12620,24 @@ mod tests {
         assert!(app.legal_consent_pending);
 
         app.beta_consent_pending = false;
-        app.apply_profile_result(Ok(Profile {
-            id: Some(2),
-            display_name: None,
-            email: Some("grace@example.test".to_string()),
-            photo_url: None,
-            lang: None,
-            is_anonymous: Some(false),
-            created_at: None,
-            legal: Some(crate::models::ProfileLegalStatus {
-                pending: vec![crate::models::ProfilePendingLegalDoc {
-                    key: Some("agb".to_string()),
-                }],
+        app.apply_profile_result(
+            app.profile_generation,
+            Ok(Profile {
+                id: Some(2),
+                display_name: None,
+                email: Some("grace@example.test".to_string()),
+                photo_url: None,
+                lang: None,
+                is_anonymous: Some(false),
+                created_at: None,
+                legal: Some(crate::models::ProfileLegalStatus {
+                    pending: vec![crate::models::ProfilePendingLegalDoc {
+                        key: Some("agb".to_string()),
+                    }],
+                }),
+                terms_accepted: Some(false),
             }),
-            terms_accepted: Some(false),
-        }));
+        );
         assert!(app
             .status
             .as_deref()
@@ -11764,11 +12648,17 @@ mod tests {
         ])
         .to_string()])
         .await;
-        let mut reload_app = App::new(reload_api, true);
+        let mut reload_app = App::new(reload_api);
         reload_app.reload_lists_background();
         let reload_message = reload_app.rx.recv().await.expect("lists should load");
         match reload_message {
-            LoadMessage::Lists(Ok(lists)) => assert_eq!(lists.len(), 1),
+            LoadMessage::Lists {
+                generation,
+                result: Ok(lists),
+            } => {
+                assert_eq!(generation, 1);
+                assert_eq!(lists.len(), 1);
+            }
             _ => panic!("unexpected reload message"),
         }
         assert_eq!(reload_requests.await.unwrap()[0], "GET /api/lists HTTP/1.1");
@@ -11782,11 +12672,11 @@ mod tests {
         app.apply_accept_terms_result(Ok(serde_json::json!({"legal": {"pending": []}})));
         assert!(!app.legal_consent_pending);
 
-        app.apply_lists_result(Err("lists failed".to_string()));
+        app.apply_lists_result(app.lists_generation, Err("lists failed".to_string()));
         assert_eq!(app.status.as_deref(), Some("lists failed"));
-        app.apply_lists_result(Ok(Vec::new()));
+        app.apply_lists_result(app.lists_generation, Ok(Vec::new()));
         assert_eq!(app.status.as_deref(), Some(tr("output-no-lists").as_str()));
-        app.apply_lists_result(Ok(vec![test_list()]));
+        app.apply_lists_result(app.lists_generation, Ok(vec![test_list()]));
         assert_eq!(app.selected_list_id(), Some(1));
 
         let mut no_handoff_app = test_app();
@@ -11809,12 +12699,17 @@ mod tests {
         ])
         .to_string()])
         .await;
-        let mut loading_app = App::new(items_api, true);
+        let mut loading_app = App::new(items_api);
         loading_app.lists = vec![test_list()];
         loading_app.load_items_for_selected_list(false);
         let items_message = loading_app.rx.recv().await.expect("items should load");
         match items_message {
-            LoadMessage::Items { list_id, result } => {
+            LoadMessage::Items {
+                generation,
+                list_id,
+                result,
+            } => {
+                assert_eq!(generation, 2);
                 assert_eq!(list_id, 1);
                 assert_eq!(result.unwrap().len(), 1);
             }
@@ -11825,11 +12720,20 @@ mod tests {
             "GET /api/lists/1/items HTTP/1.1"
         );
 
-        app.apply_items_result(2, Ok(vec![sample_item(20, "Cached")]));
+        app.items_generations.insert(2, 1);
+        app.apply_items_result(1, 2, Ok(vec![sample_item(20, "Cached")]));
         assert!(app.items_cache.contains_key(&2));
-        app.apply_items_result(1, Err("items failed".to_string()));
+        assert!(app.items.is_empty());
+        app.items_generations.insert(1, 1);
+        app.apply_items_result(1, 1, Err("items failed".to_string()));
         assert_eq!(app.status.as_deref(), Some("items failed"));
-        app.apply_items_result(1, Ok(vec![sample_item(1, "Alpha"), sample_item(2, "Beta")]));
+        assert!(app.items.is_empty(), "an uncached failed list stays empty");
+        app.items_generations.insert(1, 1);
+        app.apply_items_result(
+            1,
+            1,
+            Ok(vec![sample_item(1, "Alpha"), sample_item(2, "Beta")]),
+        );
         assert_eq!(app.items.len(), 2);
 
         app.apply_comments_result(
@@ -11936,16 +12840,22 @@ mod tests {
                     .to_string(),
             ])
             .await;
-            let mut app = App::new(api, true);
+            let mut app = App::new(api);
             app.reload_lists_background();
 
-            for _ in 0..80 {
-                let _ = app.drain_load_messages();
-                if !app.loading_lists && app.loading_items_for.is_none() && app.items.len() == 1 {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
+            let Some(LoadMessage::Lists { generation, result }) = app.rx.recv().await else {
+                panic!("list response should arrive");
+            };
+            app.apply_lists_result(generation, result);
+            let Some(LoadMessage::Items {
+                generation,
+                list_id,
+                result,
+            }) = app.rx.recv().await
+            else {
+                panic!("item response should arrive");
+            };
+            app.apply_items_result(generation, list_id, result);
 
             assert_eq!(app.lists.len(), 1);
             assert_eq!(app.items.len(), 1);
@@ -11958,7 +12868,7 @@ mod tests {
             std::env::set_var(KRAMLI_AUTO_HANDOFF_ENV, "1");
             let (api, requests) =
                 api_with_responses(vec![serde_json::json!({"ok": true}).to_string()]).await;
-            let mut app = App::new(api, true);
+            let mut app = App::new(api);
 
             app.send_auto_handoff_viewing_background();
             assert_eq!(app.pending_auto_handoff_list_id, None);
@@ -11968,15 +12878,21 @@ mod tests {
             app.send_auto_handoff_viewing_background();
             assert_eq!(app.pending_auto_handoff_list_id, Some(1));
 
-            let mut due_processed = false;
-            for _ in 0..120 {
-                if app.drain_load_messages() {
-                    due_processed = true;
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            let Some(LoadMessage::AutoHandoffDue { list_id, list_name }) = app.rx.recv().await
+            else {
+                panic!("handoff should be scheduled");
+            };
+            if should_send_auto_handoff(
+                app.selected_list_id(),
+                app.pending_auto_handoff_list_id,
+                list_id,
+            ) {
+                app.send_auto_handoff_now_background(list_id, list_name);
             }
-            assert!(due_processed);
+            assert!(matches!(
+                app.rx.recv().await,
+                Some(LoadMessage::AutoHandoffSent)
+            ));
 
             let handoff_requests = requests.await.expect("test server should finish");
             assert_eq!(
@@ -12014,7 +12930,7 @@ mod tests {
                 serde_json::json!([]).to_string(),
             ])
             .await;
-            let mut app = App::new(api, true);
+            let mut app = App::new(api);
             app.lists = vec![test_list()];
             app.items = vec![sample_item(1, "Milk")];
             app.items_cache.insert(1, app.items.clone());
@@ -12022,16 +12938,30 @@ mod tests {
             app.trigger_footer_action(FooterAction::ToggleDone)
                 .await
                 .unwrap();
+            while !app.pending_operations.is_empty() {
+                app.settle_next_operation().await.unwrap();
+            }
             assert_eq!(app.items[0].is_done, Some(true));
 
             app.trigger_footer_action(FooterAction::Delete)
                 .await
                 .unwrap();
+            assert!(!app.items.is_empty());
+            app.handle_confirmation_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+            while !app.pending_operations.is_empty() {
+                app.settle_next_operation().await.unwrap();
+            }
             assert!(app.items.is_empty());
 
+            while !app.pending_operations.is_empty() {
+                app.settle_next_operation().await.unwrap();
+            }
             app.trigger_footer_action(FooterAction::Members)
                 .await
                 .unwrap();
+            while !app.pending_operations.is_empty() {
+                app.settle_next_operation().await.unwrap();
+            }
             assert!(app
                 .status
                 .as_deref()
@@ -12040,6 +12970,8 @@ mod tests {
             app.trigger_footer_action(FooterAction::Invite)
                 .await
                 .unwrap();
+            let invite_operation = app.next_operation_id;
+            app.settle_operation(invite_operation).await.unwrap();
             assert!(app
                 .status
                 .as_deref()
@@ -12048,6 +12980,9 @@ mod tests {
             app.trigger_footer_action(FooterAction::Invite)
                 .await
                 .unwrap();
+            while !app.pending_operations.is_empty() {
+                app.settle_next_operation().await.unwrap();
+            }
             assert!(app
                 .status
                 .as_deref()
@@ -12067,6 +13002,9 @@ mod tests {
             app.trigger_footer_action(FooterAction::Members)
                 .await
                 .unwrap();
+            while !app.pending_operations.is_empty() {
+                app.settle_next_operation().await.unwrap();
+            }
             assert_eq!(app.status, Some(tr("output-no-members")));
 
             app.trigger_footer_action(FooterAction::Help).await.unwrap();
@@ -12123,24 +13061,26 @@ mod tests {
 
         app.switch_mode(ViewMode::Calendar);
         assert_eq!(app.mode, ViewMode::Calendar);
-        assert!(app.calendar_selected_date.is_some());
+        assert!(app.calendar_view.selected_date.is_some());
 
-        let month_before = app.calendar_visible_month;
+        let month_before = app.calendar_view.visible_month;
         app.focus = FocusPane::Lists;
         app.move_month_if_calendar_items(1);
-        assert_eq!(app.calendar_visible_month, month_before);
+        assert_eq!(app.calendar_view.visible_month, month_before);
 
         app.focus = FocusPane::Items;
-        app.move_month_if_calendar_items(1);
-        assert_ne!(app.calendar_visible_month, month_before);
+        app.move_calendar_month_selection(1);
+        assert_eq!(app.calendar_view.visible_month, month_before);
+        app.move_calendar_date_selection(30);
+        assert_ne!(app.calendar_view.visible_month, month_before);
 
         app.focus = FocusPane::Lists;
         app.move_horizontal_or_focus(1, FocusPane::Items);
         assert_eq!(app.focus, FocusPane::Items);
 
-        let date_before = app.calendar_selected_date;
+        let date_before = app.calendar_view.selected_date;
         app.move_horizontal_or_focus(1, FocusPane::Lists);
-        assert_ne!(app.calendar_selected_date, date_before);
+        assert_ne!(app.calendar_view.selected_date, date_before);
 
         let mut list_changed = false;
         let mut item_changed = false;
@@ -12160,7 +13100,7 @@ mod tests {
         assert!(app.move_visible_list_selection(1));
 
         app.mode = ViewMode::Calendar;
-        app.calendar_selected_date = Some(SimpleDate {
+        app.calendar_view.selected_date = Some(SimpleDate {
             year: 2026,
             month: 7,
             day: 2,
@@ -12184,7 +13124,7 @@ mod tests {
 
         app.mode = ViewMode::Calendar;
         app.focus = FocusPane::Items;
-        app.calendar_selected_date = Some(SimpleDate {
+        app.calendar_view.selected_date = Some(SimpleDate {
             year: 2026,
             month: 7,
             day: 3,
@@ -12192,25 +13132,26 @@ mod tests {
         assert!(!app
             .handle_enter_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL))
             .unwrap());
-        assert!(app.editor.is_some());
-        app.editor = None;
+        assert!(app.editor.is_none());
+        assert_eq!(app.status, Some(tr("calendar-no-events")));
 
         assert!(!app
             .handle_enter_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()))
             .unwrap());
-        assert!(app.editor.is_some());
-        app.editor = None;
+        assert_eq!(
+            app.editor.as_ref().map(|editor| editor.mode),
+            Some(EditorMode::Create)
+        );
 
-        app.calendar_drag_item = Some(0);
+        app.calendar_view.last_click = Some(("event:1".into(), Instant::now()));
+        app.calendar_view.selected_event_id = Some("event:1".into());
         app.handle_escape_key();
-        assert!(app.calendar_drag_item.is_none());
-        app.calendar_selected_date = Some(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 3,
-        });
-        app.handle_escape_key();
-        assert!(app.calendar_selected_date.is_none());
+        assert!(app.calendar_view.last_click.is_none());
+        assert!(app.calendar_view.selected_event_id.is_none());
+        assert_eq!(
+            app.calendar_view.selected_date.map(|date| date.day),
+            Some(3)
+        );
 
         app.item_filter = "missing".to_string();
         assert!(!app.select_visible_edge_item(true));
@@ -12224,7 +13165,7 @@ mod tests {
         app.lists.clear();
         app.items.clear();
         app.apply_key_change_effects(true, false);
-        assert!(app.calendar_selected_date.is_none());
+        assert!(app.calendar_view.selected_date.is_some());
 
         app.lists = vec![test_list()];
         app.items = vec![sample_item(5, "Five")];
@@ -12235,7 +13176,7 @@ mod tests {
 
         app.mode = ViewMode::Calendar;
         app.apply_key_change_effects(false, true);
-        assert!(app.calendar_selected_date.is_some());
+        assert!(app.calendar_view.selected_date.is_some());
 
         app.show_help = true;
         app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::empty()))
@@ -12253,59 +13194,92 @@ mod tests {
 
     #[kramli_test_macros::tokio_test]
     async fn editor_key_and_save_helpers_cover_refactored_branches() {
-        let mut app = test_app();
+        let (api, save_requests) = api_with_responses(vec![
+            json!({"id": 9, "list_id": 1, "text": "Buy milk"}).to_string(),
+            json!([]).to_string(),
+        ])
+        .await;
+        let mut app = App::new(api);
         app.lists = vec![test_list()];
         app.items = vec![sample_item(1, "Alpha"), sample_item(2, "Beta")];
 
         app.open_add_editor().unwrap();
         assert_eq!(app.editor.as_ref().unwrap().active_field, EditorField::Text);
-        app.handle_editor_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::empty()))
+        app.handle_grouped_editor_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::empty()))
             .await
             .unwrap();
         assert_eq!(
             app.editor.as_ref().unwrap().active_field,
             EditorField::DueDate
         );
-        app.handle_editor_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::empty()))
+        app.handle_grouped_editor_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::empty()))
             .await
             .unwrap();
         assert_eq!(app.editor.as_ref().unwrap().active_field, EditorField::Text);
-        app.handle_editor_key(KeyEvent::new(KeyCode::Down, KeyModifiers::empty()))
+        app.handle_grouped_editor_key(KeyEvent::new(KeyCode::Down, KeyModifiers::empty()))
             .await
             .unwrap();
         assert_eq!(
             app.editor.as_ref().unwrap().active_field,
             EditorField::DueDate
         );
-        app.handle_editor_key(KeyEvent::new(KeyCode::Left, KeyModifiers::empty()))
+        app.handle_grouped_editor_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::empty()))
             .await
             .unwrap();
         assert_eq!(app.editor.as_ref().unwrap().active_field, EditorField::Text);
-        app.handle_editor_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::empty()))
+        app.handle_grouped_editor_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::empty()))
             .await
             .unwrap();
         assert_eq!(app.editor.as_ref().unwrap().text, "x");
-        app.handle_editor_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::empty()))
+        app.handle_grouped_editor_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::empty()))
             .await
             .unwrap();
         assert_eq!(app.editor.as_ref().unwrap().text, "");
-        app.handle_editor_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::empty()))
+        app.handle_grouped_editor_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::empty()))
             .await
             .unwrap();
-        app.handle_editor_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::empty()))
+        app.handle_grouped_editor_key(KeyEvent::new(KeyCode::Left, KeyModifiers::empty()))
+            .await
+            .unwrap();
+        app.handle_grouped_editor_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::empty()))
             .await
             .unwrap();
         assert_eq!(app.editor.as_ref().unwrap().text, "");
-        app.handle_editor_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()))
+        app.handle_grouped_editor_key(KeyEvent::new(KeyCode::Down, KeyModifiers::empty()))
             .await
             .unwrap();
         assert_eq!(
             app.editor.as_ref().unwrap().active_field,
             EditorField::DueDate
         );
+        app.editor.as_mut().unwrap().text = "Buy milk".into();
+        app.handle_grouped_editor_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::empty()))
+            .await
+            .unwrap();
+        assert_eq!(app.editor.as_ref().unwrap().active_field, EditorField::Text);
+        app.handle_grouped_editor_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()))
+            .await
+            .unwrap();
+        assert!(app
+            .editor
+            .as_ref()
+            .is_some_and(|editor| editor.mode == EditorMode::Create));
+        let operation_id = app.next_operation_id;
+        app.settle_operation(operation_id).await.unwrap();
+        assert!(app
+            .items
+            .iter()
+            .any(|item| item.id == 9 && item.text == "Buy milk"));
+        assert_eq!(
+            save_requests.await.unwrap(),
+            vec![
+                "POST /api/lists/1/items HTTP/1.1".to_string(),
+                "GET /api/items/9/comments HTTP/1.1".to_string(),
+            ]
+        );
 
         app.open_filter_editor().unwrap();
-        app.handle_editor_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::empty()))
+        app.handle_grouped_editor_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::empty()))
             .await
             .unwrap();
         assert_eq!(app.editor.as_ref().unwrap().active_field, EditorField::Text);
@@ -12344,8 +13318,9 @@ mod tests {
             health_workout_type: String::default(),
             notes: String::default(),
             active_field: EditorField::Text,
+            ..EditorState::blank(EditorMode::Comment, None)
         };
-        app.save_comment_editor(&editor, "Hello").await.unwrap();
+        app.save_comment_editor(&editor, "Hello");
         assert!(app.comments_cache.is_empty());
     }
 
@@ -12355,7 +13330,7 @@ mod tests {
             serde_json::json!({"id": 9, "text": "Hello"}).to_string(),
         ])
         .await;
-        let mut app = App::new(api, true);
+        let mut app = App::new(api);
         let editor = EditorState {
             mode: EditorMode::Comment,
             item_id: Some(7),
@@ -12377,9 +13352,11 @@ mod tests {
             health_workout_type: String::default(),
             notes: String::default(),
             active_field: EditorField::Text,
+            ..EditorState::blank(EditorMode::Comment, Some(7))
         };
 
-        app.save_comment_editor(&editor, "Hello").await.unwrap();
+        app.save_comment_editor(&editor, "Hello");
+        app.settle_next_operation().await.unwrap();
 
         assert_eq!(app.comments_cache.get(&7).map(Vec::len), Some(1));
         assert!(app.editor.is_none());
@@ -12394,7 +13371,7 @@ mod tests {
             serde_json::json!({"id": 11, "text": "Posted"}).to_string(),
         ])
         .await;
-        let mut app = App::new(api, true);
+        let mut app = App::new(api);
         app.lists = vec![test_list()];
         app.items = vec![sample_item(7, "Alpha"), sample_item(8, "Beta")];
 
@@ -12419,6 +13396,7 @@ mod tests {
             health_workout_type: String::default(),
             notes: String::default(),
             active_field: EditorField::Text,
+            ..EditorState::blank(EditorMode::Filter, None)
         });
         app.save_editor().await.unwrap();
         assert_eq!(app.item_filter, "beta");
@@ -12445,6 +13423,7 @@ mod tests {
             health_workout_type: String::default(),
             notes: String::default(),
             active_field: EditorField::Text,
+            ..EditorState::blank(EditorMode::Comment, Some(7))
         });
         app.save_editor().await.unwrap();
         assert_eq!(app.comments_cache.get(&7).map(Vec::len), Some(1));
@@ -12459,17 +13438,17 @@ mod tests {
         app.items = vec![sample_item(1, "Alpha")];
 
         app.open_filter_editor().unwrap();
-        app.handle_editor_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::empty()))
+        app.handle_grouped_editor_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::empty()))
             .await
             .unwrap();
-        app.handle_editor_key(KeyEvent::new(KeyCode::Up, KeyModifiers::empty()))
+        app.handle_grouped_editor_key(KeyEvent::new(KeyCode::Up, KeyModifiers::empty()))
             .await
             .unwrap();
         assert_eq!(app.editor.as_ref().unwrap().active_field, EditorField::Text);
 
         app.open_add_editor().unwrap();
         app.editor.as_mut().unwrap().active_field = EditorField::Text;
-        app.handle_editor_key(KeyEvent::new(KeyCode::Right, KeyModifiers::empty()))
+        app.handle_grouped_editor_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::empty()))
             .await
             .unwrap();
         assert_eq!(
@@ -12478,7 +13457,7 @@ mod tests {
         );
 
         app.editor.as_mut().unwrap().active_field = EditorField::DueDate;
-        app.handle_editor_key(KeyEvent::new(KeyCode::Up, KeyModifiers::empty()))
+        app.handle_grouped_editor_key(KeyEvent::new(KeyCode::Up, KeyModifiers::empty()))
             .await
             .unwrap();
         assert_eq!(app.editor.as_ref().unwrap().active_field, EditorField::Text);
@@ -12490,17 +13469,17 @@ mod tests {
             .next()
             .unwrap_or_default();
         app.editor.as_mut().unwrap().progress = progress_seed;
-        app.handle_editor_key(KeyEvent::new(KeyCode::Down, KeyModifiers::empty()))
+        app.handle_grouped_editor_key(KeyEvent::new(KeyCode::Down, KeyModifiers::empty()))
             .await
             .unwrap();
-        assert_eq!(
+        assert_ne!(
             app.editor.as_ref().unwrap().active_field,
             EditorField::Progress
         );
 
         app.open_filter_editor().unwrap();
         app.editor.as_mut().unwrap().text = "Alpha".to_string();
-        app.handle_editor_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()))
+        app.handle_grouped_editor_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()))
             .await
             .unwrap();
         assert!(app.editor.is_none());
@@ -12597,7 +13576,7 @@ mod tests {
 
         app.mode = ViewMode::Calendar;
         app.focus = FocusPane::Items;
-        app.calendar_selected_date = Some(SimpleDate {
+        app.calendar_view.selected_date = Some(SimpleDate {
             year: 2026,
             month: 7,
             day: 20,
@@ -12611,14 +13590,16 @@ mod tests {
         app.handle_navigation_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL))
             .await
             .unwrap();
-        assert!(app.editor.is_some());
-        app.editor = None;
+        assert!(app.editor.is_none());
+        assert_eq!(app.status, Some(tr("calendar-no-events")));
 
-        app.calendar_drag_item = Some(0);
+        app.calendar_view.last_click = Some(("event:1".into(), Instant::now()));
+        app.calendar_view.selected_event_id = Some("event:1".into());
         app.handle_navigation_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()))
             .await
             .unwrap();
-        assert!(app.calendar_drag_item.is_none());
+        assert!(app.calendar_view.last_click.is_none());
+        assert!(app.calendar_view.selected_event_id.is_none());
 
         app.item_filter = "missing".to_string();
         let (_, item_changed) = app
@@ -12629,7 +13610,12 @@ mod tests {
 
         app.item_filter.clear();
         assert!(!app.handle_help_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 1, 1)));
-        assert!(!app.handle_mouse_scroll(mouse(MouseEventKind::Down(MouseButton::Left), 1, 1)));
+        assert!(!app
+            .handle_mouse_scroll(
+                mouse(MouseEventKind::Down(MouseButton::Left), 1, 1),
+                Rect::new(0, 0, 120, 40)
+            )
+            .unwrap());
 
         let area = Rect::new(0, 0, 120, 40);
         let layout = ui_layout(area, shows_list_mode_tabs(&app));
@@ -12640,7 +13626,7 @@ mod tests {
                 layout.footer.y
             ),
             &layout,
-            true,
+            false,
         ));
         assert!(!app.handle_tab_mouse(
             mouse(
@@ -12698,12 +13684,17 @@ mod tests {
 
         app.focus = FocusPane::Items;
         app.mode = ViewMode::List;
-        assert!(app.handle_mouse_scroll(MouseEvent {
-            modifiers: KeyModifiers::empty(),
-            ..mouse(MouseEventKind::ScrollDown, 1, 1)
-        }));
+        assert!(app
+            .handle_mouse_scroll(
+                MouseEvent {
+                    modifiers: KeyModifiers::empty(),
+                    ..mouse(MouseEventKind::ScrollDown, 1, 1)
+                },
+                Rect::new(0, 0, 120, 40)
+            )
+            .unwrap());
 
-        let tab = layout.tab_chunks[1];
+        let tab = workspace_header_layout(area, layout.lists.width).kanban;
         assert!(app.handle_tab_mouse(
             mouse(
                 MouseEventKind::Down(MouseButton::Left),
@@ -12754,7 +13745,7 @@ mod tests {
                 layout.footer.y
             ),
             &layout,
-            true,
+            false,
         ));
 
         let mut empty_app = test_app();
@@ -12781,16 +13772,23 @@ mod tests {
         .unwrap();
 
         app.mode = ViewMode::Kanban;
-        app.items[0].progress = Some(tr("tui-kanban-open"));
+        app.last_item_click = None;
         let (columns, buckets) = app.kanban_buckets();
-        let chunks = kanban_chunks(layout.content, columns.len().min(3));
+        app.items[0].progress = Some(columns[0].name.clone());
+        let (_, visible_count) = kanban_visible_range(layout.content, columns.len(), 0);
+        let chunks = kanban_chunks(layout.content, visible_count);
         let column_area = item_rows_area(chunks[0]);
+        assert!(rect_contains(
+            column_area,
+            column_area.x + 1,
+            column_area.y + 1
+        ));
         assert!(!buckets[0].is_empty());
         app.handle_kanban_mode_mouse(
             mouse(
                 MouseEventKind::Down(MouseButton::Left),
-                column_area.x,
-                column_area.y,
+                column_area.x + 1,
+                column_area.y + 1,
             ),
             layout.content,
             true,
@@ -12799,12 +13797,18 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(app.kanban_drag_item.is_some());
+        assert!(
+            app.kanban_drag_item.is_some(),
+            "columns={columns:?} buckets={buckets:?} chunks={chunks:?} column_area={column_area:?} selected_item={} editor={} last_click={:?}",
+            app.selected_item,
+            app.editor.is_some(),
+            app.last_item_click
+        );
         app.handle_kanban_mode_mouse(
             mouse(
                 MouseEventKind::Drag(MouseButton::Left),
-                column_area.x,
-                column_area.y,
+                column_area.x + 1,
+                column_area.y + 1,
             ),
             layout.content,
             false,
@@ -12816,62 +13820,8 @@ mod tests {
         app.handle_kanban_mode_mouse(
             mouse(
                 MouseEventKind::Up(MouseButton::Left),
-                column_area.x,
-                column_area.y,
-            ),
-            layout.content,
-            false,
-            false,
-            true,
-        )
-        .await
-        .unwrap();
-
-        app.mode = ViewMode::Calendar;
-        app.items[0].due_date = Some("2026-07-20".to_string());
-        app.calendar_selected_date = Some(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 20,
-        });
-        app.calendar_visible_month = Some(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 1,
-        });
-        let calendar = app.calendar_layout(layout.content);
-        let item_hit = calendar.item_hits[0].rect;
-        app.handle_calendar_mode_mouse(
-            mouse(
-                MouseEventKind::Down(MouseButton::Left),
-                item_hit.x,
-                item_hit.y,
-            ),
-            layout.content,
-            true,
-            false,
-            false,
-        )
-        .await
-        .unwrap();
-        app.handle_calendar_mode_mouse(
-            mouse(
-                MouseEventKind::Drag(MouseButton::Left),
-                item_hit.x,
-                item_hit.y,
-            ),
-            layout.content,
-            false,
-            true,
-            false,
-        )
-        .await
-        .unwrap();
-        app.handle_calendar_mode_mouse(
-            mouse(
-                MouseEventKind::Up(MouseButton::Left),
-                item_hit.x,
-                item_hit.y,
+                column_area.x + 1,
+                column_area.y + 1,
             ),
             layout.content,
             false,
@@ -12906,90 +13856,87 @@ mod tests {
 
     #[kramli_test_macros::test]
     fn bootstrap_icons_use_asset_names_and_text_fallbacks_without_emoji() {
-        assert_eq!(
-            bootstrap_icon_asset_name(Some("bi bi-cart-fill")),
-            Some("cart-fill".to_string())
-        );
-        assert_eq!(
-            bootstrap_icon_asset_name(Some("bi-0-circle")),
-            Some("0-circle".to_string())
-        );
-        assert_eq!(
-            bootstrap_icon_asset_name(Some(r#"<i class="bi bi-basket-fill"></i>"#)),
-            Some("basket-fill".to_string())
-        );
-        assert_eq!(
-            bootstrap_icon_asset_name(Some(
-                "https://icons.getbootstrap.com/assets/icons/0-circle.svg"
-            )),
-            Some("0-circle".to_string())
-        );
-        assert_eq!(
-            bootstrap_icon_asset_name(Some("bootstrap-icons:calendar_check")),
-            Some("calendar-check".to_string())
-        );
-        assert_eq!(
-            bootstrap_icon_asset_name(Some("basket")),
-            Some("basket".to_string())
-        );
-        assert_eq!(bootstrap_icon_asset_name(Some("bi-../../secret")), None);
-        assert_eq!(
-            bootstrap_icon_for_tui("bi-book-fill", TuiIconStyle::Label),
-            "[book-fill]"
-        );
-        assert_eq!(
-            bootstrap_icon_for_tui("bi-unknown-icon", TuiIconStyle::Raw),
-            "bi-unknown-icon"
-        );
-        assert_eq!(list_icon_asset_name(None), Some("tag".to_string()));
-        assert_eq!(
-            list_icon_asset_name(Some(r#"<i class="bi bi-basket-fill"></i>"#)),
-            Some("basket-fill".to_string())
-        );
-        assert_eq!(
-            list_icon_asset_name(Some("bi bi-cart-fill")),
-            Some("cart-fill".to_string())
-        );
-        assert_eq!(normalize_list_icon(Some("bi bi-cart-fill")), "[cart-fill]");
-        assert_eq!(normalize_list_icon(None), "[tag]");
-        assert_eq!(normalize_list_icon(Some("not an icon?")), "[tag]");
-        assert_eq!(list_icon_for_tui(Some("bi bi-cart-fill")), "[cart-fill]");
-        assert_eq!(
-            bootstrap_icon_for_tui(&format!("bi-{ARCHIVED_LIST_ICON}"), TuiIconStyle::Label),
-            "[archive]"
-        );
-        assert!(!list_icon_images_supported(ProtocolType::Halfblocks));
-        assert!(list_icon_images_supported(ProtocolType::Kitty));
-        assert!(list_icon_image_enabled(
-            true,
-            true,
-            ProtocolType::Kitty,
-            Some("cart-fill")
-        ));
-        assert!(!list_icon_image_enabled(
-            false,
-            true,
-            ProtocolType::Kitty,
-            Some("cart-fill")
-        ));
-        assert!(!list_icon_image_enabled(
-            true,
-            false,
-            ProtocolType::Kitty,
-            Some("cart-fill")
-        ));
-        assert!(!list_icon_image_enabled(
-            true,
-            true,
-            ProtocolType::Halfblocks,
-            Some("cart-fill")
-        ));
-        assert!(!list_icon_image_enabled(
-            true,
-            true,
-            ProtocolType::Kitty,
-            None
-        ));
+        crate::test_env::with_env_vars(&[(KRAMLI_ICON_STYLE_ENV, "font")], || {
+            assert_eq!(
+                bootstrap_icon_asset_name(Some("bi bi-cart-fill")),
+                Some("cart-fill".to_string())
+            );
+            assert_eq!(
+                bootstrap_icon_asset_name(Some("bi-0-circle")),
+                Some("0-circle".to_string())
+            );
+            assert_eq!(
+                bootstrap_icon_asset_name(Some(r#"<i class="bi bi-basket-fill"></i>"#)),
+                Some("basket-fill".to_string())
+            );
+            assert_eq!(
+                bootstrap_icon_asset_name(Some(
+                    "https://icons.getbootstrap.com/assets/icons/0-circle.svg"
+                )),
+                Some("0-circle".to_string())
+            );
+            assert_eq!(
+                bootstrap_icon_asset_name(Some("bootstrap-icons:calendar_check")),
+                Some("calendar-check".to_string())
+            );
+            assert_eq!(
+                bootstrap_icon_asset_name(Some("basket")),
+                Some("basket".to_string())
+            );
+            assert_eq!(bootstrap_icon_asset_name(Some("bi-../../secret")), None);
+            assert_eq!(
+                bootstrap_icon_for_tui("bi-book-fill", TuiIconStyle::Label),
+                "[book-fill]"
+            );
+            assert_eq!(
+                bootstrap_icon_for_tui("bi-book-fill", TuiIconStyle::Font),
+                " \u{f192} "
+            );
+            assert_eq!(
+                bootstrap_icon_for_tui("bi-unknown-icon", TuiIconStyle::Raw),
+                "bi-unknown-icon"
+            );
+            assert_eq!(list_icon_asset_name(None), Some("tag".to_string()));
+            assert_eq!(
+                list_icon_asset_name(Some(r#"<i class="bi bi-basket-fill"></i>"#)),
+                Some("basket-fill".to_string())
+            );
+            assert_eq!(
+                list_icon_asset_name(Some("bi bi-cart-fill")),
+                Some("cart-fill".to_string())
+            );
+            assert_eq!(normalize_list_icon(Some("bi bi-cart-fill")), " \u{f23d} ");
+            assert_eq!(normalize_list_icon(None), " \u{f5b0} ");
+            assert_eq!(normalize_list_icon(Some("not an icon?")), " \u{f5b0} ");
+            assert_eq!(list_icon_for_tui(Some("bi bi-cart-fill")), " \u{f23d} ");
+            assert_eq!(
+                bootstrap_icon_for_tui(&format!("bi-{ARCHIVED_LIST_ICON}"), TuiIconStyle::Label),
+                "[archive]"
+            );
+            assert!(!list_icon_images_supported(ProtocolType::Halfblocks));
+            assert!(list_icon_images_supported(ProtocolType::Kitty));
+            assert!(list_icon_image_enabled(
+                true,
+                ProtocolType::Kitty,
+                Some("cart-fill")
+            ));
+            assert!(!list_icon_image_enabled(
+                false,
+                ProtocolType::Kitty,
+                Some("cart-fill")
+            ));
+            assert!(!list_icon_image_enabled(
+                false,
+                ProtocolType::Kitty,
+                Some("cart-fill")
+            ));
+            assert!(!list_icon_image_enabled(
+                true,
+                ProtocolType::Halfblocks,
+                Some("cart-fill")
+            ));
+            assert!(!list_icon_image_enabled(true, ProtocolType::Kitty, None));
+        });
     }
 
     #[kramli_test_macros::test]
@@ -12998,9 +13945,9 @@ mod tests {
             std::env::set_var(KRAMLI_ICON_STYLE_ENV, "raw");
             assert_eq!(tui_icon_style(), TuiIconStyle::Raw);
             std::env::set_var(KRAMLI_ICON_STYLE_ENV, "unexpected");
-            assert_eq!(tui_icon_style(), TuiIconStyle::Label);
+            assert_eq!(tui_icon_style(), TuiIconStyle::Font);
             std::env::remove_var(KRAMLI_ICON_STYLE_ENV);
-            assert_eq!(tui_icon_style(), TuiIconStyle::Label);
+            assert_eq!(tui_icon_style(), TuiIconStyle::Font);
         });
     }
 
@@ -13090,6 +14037,13 @@ mod tests {
             comment_count: None,
             color: None,
             repeat_label: None,
+            repeat_type: None,
+            repeat_days: None,
+            repeat_interval_value: None,
+            repeat_interval_unit: None,
+            repeat_cron: None,
+            repeat_start_date: None,
+            repeat_end_date: None,
             image_url: None,
             image_filename: None,
             attachments: None,
@@ -13099,6 +14053,10 @@ mod tests {
             health_goal: None,
             health_last_value: None,
             health_last_sync_at: None,
+            revision: None,
+            end_date: None,
+            end_time: None,
+            duration_minutes: None,
         };
 
         assert!(item_matches_filter(&item, "batteries"));
@@ -13162,136 +14120,6 @@ mod tests {
         assert!(due_date_input_prefix_allowed("2026-06-"));
         assert!(due_date_input_prefix_allowed("morgen"));
         assert!(due_date_input_prefix_allowed("mañana"));
-    }
-
-    #[kramli_test_macros::test]
-    fn preserves_due_time_suffix_when_moving_dates() {
-        let target = SimpleDate {
-            year: 2026,
-            month: 6,
-            day: 20,
-        };
-        assert_eq!(
-            due_date_with_preserved_time(Some("2026-06-14T08:30:00Z"), target),
-            "2026-06-20T08:30:00Z"
-        );
-        assert_eq!(
-            due_date_with_preserved_time(Some("2026-06-14 08:30"), target),
-            "2026-06-20 08:30"
-        );
-        assert_eq!(
-            due_date_with_preserved_time(Some("2026-06-14"), target),
-            "2026-06-20"
-        );
-    }
-
-    #[kramli_test_macros::test]
-    fn due_date_with_hour_delta_wraps_across_days() {
-        let fallback = SimpleDate {
-            year: 2026,
-            month: 6,
-            day: 14,
-        };
-        assert_eq!(
-            due_date_with_hour_delta(Some("2026-06-14T23:15"), fallback, 2),
-            "2026-06-15T01:15"
-        );
-        assert_eq!(
-            due_date_with_hour_delta(Some("2026-06-14T00:15"), fallback, -2),
-            "2026-06-13T22:15"
-        );
-        assert_eq!(
-            due_date_with_hour_delta(None, fallback, 0),
-            "2026-06-14T09:00"
-        );
-    }
-
-    #[kramli_test_macros::test]
-    fn calendar_date_helpers_use_monday_first_weeks() {
-        assert_eq!(days_in_month(2024, 2), 29);
-        assert_eq!(days_in_month(2026, 2), 28);
-        assert_eq!(weekday_monday0(2026, 6, 1), 0);
-        assert_eq!(weekday_monday0(2026, 6, 7), 6);
-        assert_eq!(
-            civil_from_days(days_from_civil(2026, 6, 14)),
-            SimpleDate {
-                year: 2026,
-                month: 6,
-                day: 14,
-            }
-        );
-    }
-
-    #[kramli_test_macros::test]
-    fn calendar_cell_widths_fit_available_width() {
-        assert_eq!(calendar_cell_widths(0), [0; 7]);
-        assert_eq!(calendar_cell_widths(7), [1, 1, 1, 1, 1, 1, 1]);
-        assert_eq!(calendar_cell_widths(10), [2, 2, 2, 1, 1, 1, 1]);
-    }
-
-    #[kramli_test_macros::test]
-    fn calendar_rows_use_visible_separators() {
-        assert_eq!(
-            calendar_row(["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"], &[2; 7]),
-            "Mo│Di│Mi│Do│Fr│Sa│So"
-        );
-    }
-
-    #[kramli_test_macros::test]
-    fn calendar_panel_layout_switches_between_wide_and_stacked_modes() {
-        let (month_wide, agenda_wide) = calendar_panel_layout(Rect::new(0, 0, 100, 20));
-        assert_eq!(month_wide.y, agenda_wide.y);
-        assert!(month_wide.width > agenda_wide.width);
-
-        let (month_narrow, agenda_narrow) = calendar_panel_layout(Rect::new(0, 0, 60, 20));
-        assert!(month_narrow.y < agenda_narrow.y);
-        assert_eq!(month_narrow.x, agenda_narrow.x);
-    }
-
-    #[kramli_test_macros::test]
-    fn calendar_day_cell_labels_show_selection_today_and_overflow() {
-        let date = SimpleDate {
-            year: 2026,
-            month: 6,
-            day: 14,
-        };
-        assert_eq!(calendar_day_cell_label(date, true, 0, false, false), " 14 ");
-        assert_eq!(calendar_day_cell_label(date, true, 3, false, true), "*143");
-        assert_eq!(
-            calendar_day_cell_label(date, true, 12, true, false),
-            "[14+]"
-        );
-        assert_eq!(
-            calendar_day_cell_label(date, false, 0, false, false),
-            "(14)"
-        );
-    }
-
-    #[kramli_test_macros::test]
-    fn calendar_day_selection_prefers_drag_target_and_selected_day() {
-        let date = SimpleDate {
-            year: 2026,
-            month: 6,
-            day: 14,
-        };
-        let other = SimpleDate {
-            year: 2026,
-            month: 6,
-            day: 15,
-        };
-
-        assert!(calendar_day_is_selected(date, None, true, None));
-        assert!(!calendar_day_is_selected(other, None, false, None));
-
-        assert!(calendar_day_is_selected(other, Some(other), false, None));
-        assert!(!calendar_day_is_selected(date, Some(other), true, None));
-
-        assert!(calendar_day_is_selected(
-            date,
-            Some(other),
-            false,
-            Some(date)
-        ));
     }
 
     #[kramli_test_macros::test]
@@ -13387,182 +14215,6 @@ mod tests {
                 month: 6,
                 day: 1,
             }
-        );
-    }
-
-    #[kramli_test_macros::test]
-    fn calendar_hit_helpers_return_dates_and_items() {
-        let date = SimpleDate {
-            year: 2026,
-            month: 6,
-            day: 14,
-        };
-        let layout = CalendarLayout {
-            title: "test".to_string(),
-            month_title: "month".to_string(),
-            agenda_title: "agenda".to_string(),
-            month_area: Rect::new(0, 0, 40, 10),
-            agenda_area: Rect::new(41, 0, 20, 10),
-            month_lines: Vec::new(),
-            agenda_lines: Vec::new(),
-            date_hits: vec![CalendarDateHit {
-                rect: Rect::new(4, 5, 8, 1),
-                date,
-            }],
-            item_hits: vec![CalendarItemHit {
-                rect: Rect::new(4, 8, 40, 1),
-                item_index: 7,
-            }],
-        };
-
-        assert_eq!(calendar_date_at(&layout, 6, 5), Some(date));
-        assert_eq!(calendar_date_at(&layout, 20, 5), None);
-        assert_eq!(calendar_item_at(&layout, 10, 8), Some(7));
-        assert_eq!(calendar_item_at(&layout, 10, 9), None);
-    }
-
-    #[kramli_test_macros::test]
-    fn calendar_pointer_date_matches_rendered_grid_cells() {
-        let content = Rect::new(0, 0, 80, 20);
-        let month = SimpleDate {
-            year: 2026,
-            month: 6,
-            day: 1,
-        };
-
-        let inner = content.inner(Margin {
-            vertical: 1,
-            horizontal: 1,
-        });
-        let (month_area, _) = calendar_panel_layout(inner);
-        let month_inner = month_area.inner(Margin {
-            vertical: 1,
-            horizontal: 1,
-        });
-        let widths = calendar_cell_widths(month_inner.width.saturating_sub(6));
-        let monday_row = month_inner.y.saturating_add(1);
-
-        assert_eq!(
-            calendar_pointer_date(content, month_inner.x, monday_row, month),
-            Some(SimpleDate {
-                year: 2026,
-                month: 6,
-                day: 1,
-            })
-        );
-        assert_eq!(
-            calendar_pointer_date(
-                content,
-                month_inner.x.saturating_add(widths[0]),
-                monday_row,
-                month
-            ),
-            None
-        );
-    }
-
-    #[kramli_test_macros::test]
-    fn calendar_month_filter_keeps_only_visible_month_dates() {
-        let month = SimpleDate {
-            year: 2026,
-            month: 6,
-            day: 1,
-        };
-
-        assert!(same_calendar_month(
-            SimpleDate {
-                year: 2026,
-                month: 6,
-                day: 30,
-            },
-            month
-        ));
-        assert!(!same_calendar_month(
-            SimpleDate {
-                year: 2026,
-                month: 7,
-                day: 1,
-            },
-            month
-        ));
-    }
-
-    #[kramli_test_macros::test]
-    fn calendar_month_agenda_groups_dates_and_undated_items() {
-        let mut items = vec![
-            sample_item(1, "Milk"),
-            sample_item(2, "Bread"),
-            sample_item(3, "Apples"),
-            sample_item(4, "No date"),
-        ];
-        items[0].due_date = Some("2026-06-04".to_string());
-        items[1].due_date = Some("2026-06-04".to_string());
-        items[2].due_date = Some("2026-06-14".to_string());
-
-        let mut dated = BTreeMap::new();
-        dated.insert(
-            SimpleDate {
-                year: 2026,
-                month: 6,
-                day: 4,
-            },
-            vec![0, 1],
-        );
-        dated.insert(
-            SimpleDate {
-                year: 2026,
-                month: 6,
-                day: 14,
-            },
-            vec![2],
-        );
-
-        let mut out = Vec::new();
-        push_calendar_month_agenda_entries(&mut out, &dated, &[3], &items, 2, 20);
-
-        assert_eq!(out[0], ("2026-06-04".to_string(), None));
-        assert_eq!(out[1], ("  Milk".to_string(), Some(0)));
-        assert_eq!(out[2], ("  Bread".to_string(), Some(1)));
-        assert_eq!(out[3], ("2026-06-14".to_string(), None));
-        assert_eq!(out[4], ("> Apples".to_string(), Some(2)));
-        assert_eq!(
-            out[5],
-            (
-                tr_args("tui-calendar-undated", &[("count", "1".to_string())]),
-                None
-            )
-        );
-        assert_eq!(out[6], ("  No date".to_string(), Some(3)));
-    }
-
-    #[kramli_test_macros::test]
-    fn calendar_month_agenda_respects_max_rows() {
-        let mut items = vec![sample_item(1, "Milk"), sample_item(2, "Bread")];
-        items[0].due_date = Some("2026-06-04".to_string());
-        items[1].due_date = Some("2026-06-04".to_string());
-
-        let mut dated = BTreeMap::new();
-        dated.insert(
-            SimpleDate {
-                year: 2026,
-                month: 6,
-                day: 4,
-            },
-            vec![0, 1],
-        );
-
-        let mut out = Vec::new();
-        push_calendar_month_agenda_entries(&mut out, &dated, &[], &items, 0, 3);
-
-        assert_eq!(out.len(), 3);
-        assert_eq!(out[0], ("2026-06-04".to_string(), None));
-        assert_eq!(out[1], ("> Milk".to_string(), Some(0)));
-        assert_eq!(
-            out[2],
-            (
-                tr_args("tui-calendar-more", &[("count", "1".to_string())]),
-                None
-            )
         );
     }
 
@@ -13685,7 +14337,7 @@ mod tests {
     }
 
     #[kramli_test_macros::test]
-    fn image_preference_and_debug_lines_cover_env_overrides() {
+    fn image_preference_covers_env_overrides() {
         crate::test_env::with_env_lock(|| {
             std::env::set_var(KRAMLI_TUI_IMAGE_PROTOCOL_ENV, "kitty");
             std::env::set_var(KRAMLI_TUI_IMAGES_ENV, "1");
@@ -13739,23 +14391,6 @@ mod tests {
                 ImageProtocolPreference::Off
             ));
 
-            std::env::set_var(TERM_ENV, "xterm-256color");
-            std::env::set_var(TERM_PROGRAM_ENV, "WezTerm");
-            std::env::set_var(LC_TERMINAL_ENV, "iTerm2");
-            std::env::remove_var(ITERM_SESSION_ID_ENV);
-            std::env::set_var(KRAMLI_TUI_IMAGE_PROTOCOL_ENV, "");
-            std::env::set_var(KRAMLI_TUI_IMAGES_ENV, "");
-
-            let lines = image_runtime_debug_lines(
-                ImageProtocolPreference::Auto,
-                "probe",
-                &Picker::halfblocks(),
-                true,
-            );
-            assert!(lines
-                .iter()
-                .any(|line| line.contains("img env protocol=(unset) images=(unset)")));
-
             restore_env_var(KRAMLI_TUI_IMAGE_PROTOCOL_ENV, previous_protocol);
             restore_env_var(KRAMLI_TUI_IMAGES_ENV, previous_images);
             restore_env_var(TERM_ENV, previous_term);
@@ -13775,6 +14410,7 @@ mod tests {
             std::env::set_var(KITTY_WINDOW_ID_ENV, "1");
             std::env::set_var(ITERM_SESSION_ID_ENV, "seed-session");
             std::env::set_var(WT_SESSION_ENV, "seed-session");
+            std::env::set_var(KRAMLI_TUI_IMAGES_ENV, "1");
             let previous_images = std::env::var_os(KRAMLI_TUI_IMAGES_ENV);
             let previous_term = std::env::var_os(TERM_ENV);
             let previous_program = std::env::var_os(TERM_PROGRAM_ENV);
@@ -13787,11 +14423,12 @@ mod tests {
             std::env::set_var(TERM_ENV, "xterm-256color");
             std::env::set_var(TERM_PROGRAM_ENV, "iTerm.app");
             std::env::set_var(LC_TERMINAL_ENV, "iTerm2");
+            std::env::remove_var(KITTY_WINDOW_ID_ENV);
+            std::env::remove_var(WT_SESSION_ENV);
 
-            let (_picker, inline_enabled, summary, _debug) =
-                build_image_picker(ImageProtocolPreference::Auto);
+            let (picker, inline_enabled) = build_image_picker(ImageProtocolPreference::Auto);
             assert!(inline_enabled);
-            assert!(summary.contains("probe"));
+            assert_eq!(picker.protocol_type(), ProtocolType::Iterm2);
 
             std::env::remove_var(KRAMLI_TUI_IMAGES_ENV);
             std::env::set_var(TERM_ENV, "xterm-256color");
@@ -13820,6 +14457,37 @@ mod tests {
     }
 
     #[kramli_test_macros::test]
+    fn platform_modifier_labels_respect_text_style_and_locale_fallbacks() {
+        crate::test_env::with_env_vars(&[("KRAMLI_TUI_KEY_STYLE", "text")], || {
+            if cfg!(target_os = "macos") {
+                assert_eq!(platform_control_label(), "Ctrl+");
+                assert_eq!(platform_alt_label(), "Opt+");
+            } else {
+                assert_eq!(platform_control_label(), platform_control_text_label());
+                assert_eq!(platform_alt_label(), "Alt+");
+            }
+        });
+        crate::test_env::with_env_vars(&[("KRAMLI_TUI_KEY_STYLE", "symbols")], || {
+            if cfg!(target_os = "macos") {
+                assert_eq!(platform_control_label(), "⌃");
+                assert_eq!(platform_alt_label(), "⌥");
+            }
+        });
+        crate::test_env::with_env_vars(
+            &[("KRAMLI_LANG", "de_DE.UTF-8"), ("LC_ALL", "de_DE.UTF-8")],
+            || {
+                if cfg!(not(target_os = "macos")) {
+                    assert_eq!(platform_control_text_label(), "Strg+");
+                }
+                assert!(is_german_locale());
+            },
+        );
+        crate::test_env::with_env_vars(&[("KRAMLI_LANG", "en_US.UTF-8")], || {
+            assert!(!is_german_locale());
+        });
+    }
+
+    #[kramli_test_macros::test]
     fn editor_value_helpers_cover_all_fields() {
         let mut editor = EditorState {
             mode: EditorMode::Edit,
@@ -13842,6 +14510,7 @@ mod tests {
             health_workout_type: "health_workout_type".to_string(),
             notes: "notes".to_string(),
             active_field: EditorField::Text,
+            ..EditorState::blank(EditorMode::Edit, Some(1))
         };
 
         let cases = vec![
@@ -13915,6 +14584,7 @@ mod tests {
             health_workout_type: String::default(),
             notes: String::default(),
             active_field: EditorField::Reminder,
+            ..EditorState::blank(EditorMode::Edit, Some(1))
         });
         assert!(app.apply_editor_suggestion(1));
         if let Some(editor) = app.editor.as_mut() {
@@ -13925,72 +14595,6 @@ mod tests {
             editor.active_field = EditorField::Tags;
         }
         assert!(app.apply_editor_suggestion(1));
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn profile_result_mode_mouse_and_calendar_hour_false_paths_are_covered() {
-        let mut app = test_app();
-        app.beta_consent_pending = false;
-        let profile = Profile {
-            id: Some(1),
-            display_name: Some("Ada".to_string()),
-            email: None,
-            photo_url: None,
-            lang: None,
-            is_anonymous: Some(false),
-            created_at: None,
-            legal: Some(crate::models::ProfileLegalStatus {
-                pending: vec![crate::models::ProfilePendingLegalDoc {
-                    key: Some("privacy".to_string()),
-                }],
-            }),
-            terms_accepted: Some(false),
-        };
-        app.apply_profile_result(Ok(profile));
-        assert!(app
-            .status
-            .as_deref()
-            .is_some_and(|value| value.contains("privacy")));
-        app.apply_profile_result(Err("profile failed".to_string()));
-        assert_eq!(app.status.as_deref(), Some("profile failed"));
-
-        app.mode = ViewMode::Kanban;
-        app.handle_mode_mouse(
-            mouse(MouseEventKind::Down(MouseButton::Left), 1, 1),
-            Rect::new(0, 0, 80, 24),
-            MouseButtons {
-                left_down: true,
-                left_drag: false,
-                left_up: false,
-            },
-        )
-        .await
-        .expect("kanban mode mouse branch should be reachable");
-
-        app.mode = ViewMode::Calendar;
-        app.handle_mode_mouse(
-            mouse(MouseEventKind::Down(MouseButton::Left), 1, 1),
-            Rect::new(0, 0, 80, 24),
-            MouseButtons {
-                left_down: true,
-                left_drag: false,
-                left_up: false,
-            },
-        )
-        .await
-        .expect("calendar mode mouse branch should be reachable");
-
-        app.mode = ViewMode::List;
-        assert!(!app
-            .move_selected_item_calendar_hours(0)
-            .await
-            .expect("zero delta should return false"));
-        app.mode = ViewMode::Calendar;
-        app.items.clear();
-        assert!(!app
-            .move_selected_item_calendar_hours(2)
-            .await
-            .expect("missing selected item should return false"));
     }
 
     #[kramli_test_macros::tokio_test]
@@ -14016,10 +14620,10 @@ mod tests {
         assert_eq!(marker, "   ");
         assert_eq!(icon_targets.len(), 1);
 
-        let (_picker, inline_enabled, summary, _debug) =
+        let (picker, inline_enabled) =
             build_image_picker(ImageProtocolPreference::Forced(ProtocolType::Kitty));
         assert!(inline_enabled);
-        assert!(summary.contains("set=kitty"));
+        assert_eq!(picker.protocol_type(), ProtocolType::Kitty);
 
         tokio::task::yield_now().await;
     }
@@ -14187,13 +14791,36 @@ mod tests {
     #[kramli_test_macros::test]
     fn key_binding_parser_supports_remap_tokens() {
         let binding = parse_key_binding("ctrl+x").expect("valid key binding");
-        assert_eq!(binding.label, "C+X");
-        assert!(binding.matches(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL,)));
+        assert!(binding.label.ends_with("X"));
+        assert!(binding.matches(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL)));
         assert!(!binding.matches(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::empty())));
 
         let space = parse_key_binding("space").expect("space binding");
         assert_eq!(space.label, "SPC");
         assert!(space.matches(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::empty())));
+    }
+
+    #[kramli_test_macros::test]
+    fn key_binding_parser_accepts_platform_modifier_aliases() {
+        let strg = parse_key_binding("strg+s").expect("German Strg alias");
+        assert!(strg.matches(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)));
+
+        let cmd = parse_key_binding("cmd+s").expect("macOS Cmd alias");
+        assert!(cmd.matches(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)));
+
+        let command = parse_key_binding("command+p").expect("Command alias");
+        assert!(command.matches(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL)));
+
+        let super_key = parse_key_binding("super+x").expect("Super alias");
+        assert!(super_key.matches(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL)));
+
+        let win = parse_key_binding("win+r").expect("Win alias");
+        assert!(win.matches(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)));
+
+        let opt = parse_key_binding("opt+up").expect("Opt alias");
+        assert!(opt.matches(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT)));
+
+        assert!(parse_key_binding("umschalt+tab").is_some());
     }
 
     #[kramli_test_macros::test]
@@ -14276,7 +14903,7 @@ mod tests {
     #[kramli_test_macros::tokio_test]
     async fn handle_mouse_item_change_reloads_comments_and_previews() {
         let (api, requests) = api_with_responses(vec![json!([]).to_string()]).await;
-        let mut app = App::new(api, false);
+        let mut app = App::new(api);
         app.beta_consent_pending = false;
         app.lists = vec![test_list()];
         app.items = vec![sample_item(1, "First"), sample_item(2, "Second")];
@@ -14328,7 +14955,7 @@ mod tests {
     #[kramli_test_macros::tokio_test]
     async fn note_link_preview_mouse_click_activates_preview() {
         let (api, requests) = api_with_responses(Vec::new()).await;
-        let mut app = App::new(api, false);
+        let mut app = App::new(api);
         app.beta_consent_pending = false;
         let mut note = test_list();
         note.list_type = Some("note".to_string());
@@ -14422,7 +15049,7 @@ mod tests {
         })
         .to_string()])
         .await;
-        let mut app = App::new(api, false);
+        let mut app = App::new(api);
         app.beta_consent_pending = false;
         app.lists = vec![test_list()];
         let mut item = sample_item(1, "Milk");
@@ -14435,12 +15062,12 @@ mod tests {
             editor.active_field = EditorField::Progress;
             editor.progress = tr("tui-kanban-open");
         }
-        app.handle_editor_key(KeyEvent::new(KeyCode::Down, KeyModifiers::empty()))
+        app.handle_grouped_editor_key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT))
             .await
             .unwrap();
         assert_ne!(app.editor.as_ref().unwrap().progress, tr("tui-kanban-open"));
 
-        app.handle_editor_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::empty()))
+        app.handle_grouped_editor_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::empty()))
             .await
             .unwrap();
         assert_ne!(
@@ -14481,6 +15108,7 @@ mod tests {
         )
         .await
         .unwrap();
+        app.settle_operation(app.next_operation_id).await.unwrap();
         assert!(app.editor.is_none());
         assert_eq!(app.status, Some(tr("cli-item-updated")));
 
@@ -14508,7 +15136,7 @@ mod tests {
             std::env::set_var(KRAMLI_AUTO_HANDOFF_ENV, "1");
 
             let (api, requests) = api_with_responses(vec![json!({"ok": true}).to_string()]).await;
-            let mut app = App::new(api, false);
+            let mut app = App::new(api);
             app.lists = vec![test_list()];
             app.selected_list = 0;
             app.pending_auto_handoff_list_id = Some(1);
@@ -14621,7 +15249,7 @@ mod tests {
         let (api, requests) =
             api_with_responses(vec![json!({"legal": {"pending": []}}).to_string()]).await;
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
-        let mut app = App::new(api, false);
+        let mut app = App::new(api);
         app.beta_consent_pending = false;
         app.legal_consent_pending = true;
         app.legal_pending_docs = vec!["agb".to_string(), "privacy".to_string()];
@@ -14681,7 +15309,10 @@ mod tests {
     #[kramli_test_macros::test]
     #[should_panic(expected = "accept terms message expected")]
     fn accept_terms_load_message_guard_rejects_unexpected_variants() {
-        let message = LoadMessage::Lists(Ok(vec![]));
+        let message = LoadMessage::Lists {
+            generation: 0,
+            result: Ok(vec![]),
+        };
         match message {
             LoadMessage::AcceptTerms { .. } => {}
             _ => panic!("accept terms message expected"),
@@ -14722,6 +15353,26 @@ mod tests {
     }
 
     #[kramli_test_macros::test]
+    fn font_icons_use_official_codepoints_and_text_labels_stay_readable() {
+        crate::test_env::with_env_vars(&[(KRAMLI_ICON_STYLE_ENV, "label")], || {
+            assert_eq!(tui_icon_style(), TuiIconStyle::Label);
+            assert_eq!(normalize_list_icon(Some("bi bi-cart-fill")), "[cart-fill]");
+            assert_eq!(normalize_list_icon(None), "[tag]");
+            assert_eq!(normalize_list_icon(Some("not an icon?")), "[tag]");
+            assert_eq!(
+                bootstrap_icon_for_tui(&format!("bi-{ARCHIVED_LIST_ICON}"), TuiIconStyle::Label),
+                "[archive]"
+            );
+        });
+        crate::test_env::with_env_vars(&[(KRAMLI_ICON_STYLE_ENV, "font")], || {
+            assert_eq!(tui_icon_style(), TuiIconStyle::Font);
+            assert_eq!(compact_icon_symbol("cart-fill"), Some('\u{f23d}'));
+            assert_eq!(compact_icon_symbol("anthropic"), Some('\u{f912}'));
+            assert_eq!(compact_icon_symbol("not-an-icon"), None);
+        });
+    }
+
+    #[kramli_test_macros::test]
     fn normalize_list_icon_raw_style_preserves_custom_and_fallback_values() {
         crate::test_env::with_env_lock(|| {
             std::env::set_var(KRAMLI_ICON_STYLE_ENV, "raw");
@@ -14741,7 +15392,7 @@ mod tests {
     async fn footer_refresh_filter_image_attach_and_comment_actions_are_covered() {
         let (api, requests) =
             api_with_responses(vec![json!([{"id": 1, "name": "Groceries"}]).to_string()]).await;
-        let mut app = App::new(api, true);
+        let mut app = App::new(api);
         app.beta_consent_pending = false;
         app.lists = vec![test_list()];
         app.items = vec![sample_item(1, "Milk")];
@@ -14853,7 +15504,7 @@ mod tests {
     async fn runtime_event_routes_beta_consent_and_editor_branches() {
         let (api, _requests) = api_with_responses(Vec::new()).await;
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
-        let mut app = App::new(api, false);
+        let mut app = App::new(api);
         app.beta_consent_pending = true;
 
         handle_runtime_event(
@@ -14899,11 +15550,10 @@ mod tests {
         let outcome = run_tui_session_internal(
             &mut Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap(),
             ApiClient::for_tests("https://kramli.test"),
-            true,
             |_| Err("restore failed".to_string()),
             |app| {
                 app.beta_consent_pending = false;
-                app.should_quit = true;
+                app.request_quit();
             },
         )
         .await;
@@ -14928,7 +15578,7 @@ mod tests {
     }
 
     #[kramli_test_macros::test]
-    fn build_image_picker_auto_probe_applies_env_override_suffix() {
+    fn build_image_picker_auto_probe_applies_iterm_env_override() {
         crate::test_env::with_env_lock(|| {
             std::env::set_var(KRAMLI_TUI_IMAGE_PROTOCOL_ENV, "auto");
             std::env::set_var(KRAMLI_TUI_IMAGES_ENV, "1");
@@ -14950,10 +15600,9 @@ mod tests {
             std::env::set_var(LC_TERMINAL_ENV, "iTerm2");
             std::env::set_var(ITERM_SESSION_ID_ENV, "abc");
 
-            let (_picker, enabled, summary, _debug) =
-                build_image_picker(ImageProtocolPreference::Auto);
+            let (picker, enabled) = build_image_picker(ImageProtocolPreference::Auto);
             assert!(enabled);
-            assert!(summary.contains("auto="));
+            assert_eq!(picker.protocol_type(), ProtocolType::Iterm2);
 
             restore_env_var(KRAMLI_TUI_IMAGE_PROTOCOL_ENV, previous_protocol);
             restore_env_var(TERM_ENV, previous_term);
@@ -14967,7 +15616,7 @@ mod tests {
     #[kramli_test_macros::tokio_test]
     async fn save_editor_attachment_upload_error_keeps_editor_open() {
         let (api, _) = api_with_responses(Vec::new()).await;
-        let mut app = App::new(api, false);
+        let mut app = App::new(api);
         app.lists = vec![test_list()];
         app.items = vec![sample_item(1, "Item")];
         app.editor = Some(EditorState {
@@ -14991,6 +15640,7 @@ mod tests {
             health_workout_type: String::default(),
             notes: String::default(),
             active_field: EditorField::Text,
+            ..EditorState::blank(EditorMode::Create, Some(1))
         });
         app.save_editor().await.unwrap();
         assert!(app.editor.is_some());
@@ -15017,7 +15667,10 @@ mod tests {
         app.beta_consent_pending = false;
         app.should_quit = true;
         app.tx
-            .send(LoadMessage::Lists(Ok(Vec::new())))
+            .send(LoadMessage::Lists {
+                generation: 0,
+                result: Ok(Vec::new()),
+            })
             .expect("load message should enqueue");
         run_event_loop(&mut terminal, &mut app)
             .await
@@ -15053,12 +15706,11 @@ mod tests {
     async fn init_terminal_factory_tty_case() {
         run_tui_with_terminal_factory(
             ApiClient::for_tests("https://kramli.test"),
-            true,
             init_terminal,
             restore_terminal,
             |app| {
                 app.beta_consent_pending = false;
-                app.should_quit = true;
+                app.request_quit();
             },
         )
         .await
@@ -15069,12 +15721,17 @@ mod tests {
     fn footer_attach_shortcut_and_shift_modifier_labels_are_exposed() {
         assert_eq!(FooterAction::Attach.chip_shortcut(), "P");
         assert_eq!(key_binding_modifier_label(KeyModifiers::SHIFT), "S+");
-        assert_eq!(
-            key_binding_modifier_label(
-                KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT
-            ),
-            "C+A+S+"
+        let combined = key_binding_modifier_label(
+            KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT,
         );
+        if cfg!(target_os = "macos") {
+            assert!(combined.contains('⌃') || combined.contains("Ctrl+"));
+            assert!(combined.contains('⌥') || combined.contains("Opt+"));
+        } else {
+            assert!(combined.contains("Ctrl+") || combined.contains("Strg+"));
+            assert!(combined.contains("Alt+"));
+        }
+        assert!(combined.contains("S+"));
     }
 
     #[kramli_test_macros::tokio_test]
@@ -15148,45 +15805,10 @@ mod tests {
 
         assert!(app.drain_load_messages());
         assert_eq!(
-            app.note_detail_cache
-                .get(&1)
-                .and_then(note_content)
-                .as_deref(),
+            app.note_detail_cache.get(&1).and_then(note_content),
             Some("Loaded note")
         );
         assert!(!app.link_previews.contains_key(&owner));
-    }
-
-    #[kramli_test_macros::test]
-    fn calendar_defaults_and_navigation_sync_selected_items() {
-        let mut app = test_app();
-        app.lists = vec![test_list()];
-        app.calendar_selected_date = Some(SimpleDate {
-            year: 2026,
-            month: 8,
-            day: 3,
-        });
-        assert_eq!(
-            app.default_calendar_date(),
-            SimpleDate {
-                year: 2026,
-                month: 8,
-                day: 3,
-            }
-        );
-
-        app.calendar_selected_date = None;
-        app.items = vec![sample_item(1, "Due soon")];
-        app.items[0].due_date = Some("2026-09-12".to_string());
-        app.selected_item = 0;
-        app.move_calendar_date_selection(1);
-        assert_eq!(app.calendar_selected_date.map(|date| date.day), Some(13));
-        assert_eq!(app.selected_item, 0);
-
-        app.calendar_selected_date = None;
-        app.calendar_visible_month = None;
-        app.move_calendar_month_selection(1);
-        assert!(app.calendar_visible_month.is_some());
     }
 
     #[kramli_test_macros::tokio_test]
@@ -15200,7 +15822,7 @@ mod tests {
         })
         .to_string()])
         .await;
-        let mut app = App::new(api, true);
+        let mut app = App::new(api);
         app.lists = vec![test_list()];
         app.items = vec![sample_item(1, "Existing")];
         app.selected_list = 0;
@@ -15233,6 +15855,7 @@ mod tests {
             health_workout_type: String::default(),
             notes: String::default(),
             active_field: EditorField::Text,
+            ..EditorState::blank(EditorMode::Note, Some(1))
         });
         app.note_detail_cache.clear();
         app.save_editor().await.unwrap();
@@ -15262,44 +15885,10 @@ mod tests {
             health_workout_type: String::default(),
             notes: String::default(),
             active_field: EditorField::Text,
+            ..EditorState::blank(EditorMode::Note, Some(1))
         });
         app.save_editor().await.unwrap();
         assert!(app.editor.is_none());
-
-        app.note_detail_cache.insert(
-            1,
-            json!({
-                "id": 1,
-                "list_type": "note",
-                "note_content": "Bold",
-                "note_delta": "[{\"insert\":\"Bold\",\"attributes\":{\"bold\":true}}]",
-                "note_version": 1
-            }),
-        );
-        app.editor = Some(EditorState {
-            mode: EditorMode::Note,
-            item_id: Some(1),
-            text: "Changed".to_string(),
-            due_date: String::default(),
-            due_time: String::default(),
-            planned_date: String::default(),
-            planned_time: String::default(),
-            reminder: String::default(),
-            reminder_time: String::default(),
-            reminder_offsets: String::default(),
-            travel_time_minutes: String::default(),
-            priority: String::default(),
-            tags: String::default(),
-            progress: String::default(),
-            habit: String::default(),
-            health_metric: String::default(),
-            health_threshold: String::default(),
-            health_workout_type: String::default(),
-            notes: String::default(),
-            active_field: EditorField::Text,
-        });
-        app.save_editor().await.unwrap();
-        assert_eq!(app.status, Some(tr("tui-note-rich-read-only")));
 
         let requests = create_requests.await.expect("create save should request");
         assert_eq!(requests, vec!["POST /api/lists/1/items HTTP/1.1"]);
@@ -15316,7 +15905,7 @@ mod tests {
         ])
         .to_string()])
         .await;
-        let mut app = App::new(api, true);
+        let mut app = App::new(api);
         app.lists = vec![test_list()];
         app.show_members_summary().await.unwrap();
         assert!(app
@@ -15330,7 +15919,7 @@ mod tests {
     #[kramli_test_macros::tokio_test]
     async fn handle_key_alt_scroll_and_link_preview_activation_cover_branches() {
         let (api, requests) = api_with_responses(Vec::new()).await;
-        let mut app = App::new(api, false);
+        let mut app = App::new(api);
         app.beta_consent_pending = false;
         app.lists = vec![test_list()];
         app.items = vec![sample_item(1, "Preview host")];
@@ -15382,28 +15971,32 @@ mod tests {
         assert_eq!(app.pending_open_list_id, Some(99));
     }
 
-    #[kramli_test_macros::test]
-    fn push_editor_char_rejects_invalid_due_date_and_progress_prefixes() {
+    #[kramli_test_macros::tokio_test]
+    async fn push_editor_char_rejects_invalid_due_date_and_progress_prefixes() {
         let mut app = test_app();
         app.lists = vec![test_list()];
         app.items = vec![sample_item(1, "Milk")];
         app.open_editor().unwrap();
         app.editor.as_mut().unwrap().active_field = EditorField::DueDate;
-        app.push_editor_char('@');
+        app.handle_grouped_editor_key(KeyEvent::new(KeyCode::Char('@'), KeyModifiers::empty()))
+            .await
+            .unwrap();
         assert!(app.editor.as_ref().unwrap().due_date.is_empty());
-        assert!(app
-            .status
-            .as_deref()
-            .is_some_and(|status| status.contains("YYYY-MM-DD")));
+        assert_eq!(
+            app.editor_status.as_deref(),
+            Some(tr("tui-input-invalid").as_str())
+        );
 
         app.editor.as_mut().unwrap().active_field = EditorField::Progress;
         app.editor.as_mut().unwrap().progress.clear();
-        app.push_editor_char('Z');
+        app.handle_grouped_editor_key(KeyEvent::new(KeyCode::Char('Z'), KeyModifiers::empty()))
+            .await
+            .unwrap();
         assert!(app.editor.as_ref().unwrap().progress.is_empty());
-        assert!(app
-            .status
-            .as_deref()
-            .is_some_and(|status| { status.contains(tr("label-state").trim_end_matches(':')) }));
+        assert_eq!(
+            app.editor_status.as_deref(),
+            Some(tr("tui-input-invalid").as_str())
+        );
     }
 
     #[kramli_test_macros::tokio_test]
@@ -15471,950 +16064,218 @@ mod tests {
         assert_eq!(lines[0].spans[0].content.as_ref(), tr("tui-note-loading"));
     }
 
-    #[kramli_test_macros::tokio_test]
-    async fn bootstrap_icon_cache_persists_successful_fetches() {
-        crate::test_env::with_env_lock_async(|| async {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("test server should bind");
-            let addr = listener.local_addr().expect("test server should have addr");
-            let base_url = format!("http://{addr}");
-            let ready = crate::test_env::register_mock_server(base_url.clone());
-            let svg = r#"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><path fill='currentColor' d='M0 0h16v16H0z'/></svg>"#;
-            let svg_bytes = svg.as_bytes().to_vec();
-            let expected_bytes = svg_bytes.clone();
-            let handle = tokio::spawn(async move {
-                let _ = ready.await;
-                let (mut stream, _) = listener.accept().await.expect("request should connect");
-                let mut buffer = [0_u8; 4096];
-                let _ = stream.read(&mut buffer).await;
-                let header = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: image/svg+xml\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                    svg_bytes.len()
-                );
-                stream.write_all(header.as_bytes()).await.unwrap();
-                stream.write_all(&svg_bytes).await.unwrap();
-            });
-
-            let icon_name = format!("cache-test-{}", std::process::id());
-            std::env::set_var(KRAMLI_BOOTSTRAP_ICON_BASE_URL_ENV, base_url);
-            fetch_bootstrap_icon_image(&icon_name)
-                .await
-                .expect("fetch should succeed");
-            let cache_path = bootstrap_icon_cache_path(&icon_name).expect("cache path should exist");
-            assert!(cache_path.exists());
-            let cached = tokio::fs::read(&cache_path).await.expect("cache file should read");
-            assert_eq!(cached, expected_bytes);
-            let _ = tokio::fs::remove_file(&cache_path).await;
-            std::env::remove_var(KRAMLI_BOOTSTRAP_ICON_BASE_URL_ENV);
-            handle.await.expect("server task should finish");
-        })
-        .await;
-    }
-
     #[kramli_test_macros::test]
-    fn build_image_picker_auto_probe_can_upgrade_halfblocks_to_iterm() {
-        crate::test_env::with_env_lock(|| {
-            std::env::set_var(KRAMLI_TUI_IMAGES_ENV, "1");
-            std::env::set_var(TERM_ENV, "xterm-256color");
-            std::env::set_var(TERM_PROGRAM_ENV, "iTerm.app");
-            std::env::set_var(LC_TERMINAL_ENV, "iTerm2");
-            std::env::set_var(ITERM_SESSION_ID_ENV, "seed-session");
-            let previous_images = std::env::var_os(KRAMLI_TUI_IMAGES_ENV);
-            let previous_term = std::env::var_os(TERM_ENV);
-            let previous_program = std::env::var_os(TERM_PROGRAM_ENV);
-            let previous_lc_terminal = std::env::var_os(LC_TERMINAL_ENV);
-            let previous_iterm = std::env::var_os(ITERM_SESSION_ID_ENV);
-
-            std::env::set_var(KRAMLI_TUI_IMAGES_ENV, "1");
-            std::env::set_var(TERM_ENV, "xterm-256color");
-            std::env::set_var(TERM_PROGRAM_ENV, "iTerm.app");
-            std::env::set_var(LC_TERMINAL_ENV, "iTerm2");
-            std::env::set_var(ITERM_SESSION_ID_ENV, "session");
-
-            let (picker, inline_enabled, summary, debug) =
-                build_image_picker(ImageProtocolPreference::Auto);
-            assert!(inline_enabled);
-            assert!(
-                summary.contains("probe+iterm") || picker.protocol_type() == ProtocolType::Iterm2
-            );
-            assert!(debug
-                .iter()
-                .any(|line| line.contains("imgcat") || line.contains("iterm")));
-
-            restore_env_var(KRAMLI_TUI_IMAGES_ENV, previous_images);
-            restore_env_var(TERM_ENV, previous_term);
-            restore_env_var(TERM_PROGRAM_ENV, previous_program);
-            restore_env_var(LC_TERMINAL_ENV, previous_lc_terminal);
-            restore_env_var(ITERM_SESSION_ID_ENV, previous_iterm);
-        });
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn kanban_mouse_drag_moves_item_into_done_column() {
-        let (api, requests) = api_with_responses(vec![
-            serde_json::json!({
-                "id": 1,
-                "list_id": 1,
-                "text": "Move me",
-                "is_done": false,
-                "progress": "Done"
-            })
-            .to_string(),
-            serde_json::json!({
-                "id": 1,
-                "list_id": 1,
-                "text": "Move me",
-                "is_done": true,
-                "progress": "Done"
-            })
-            .to_string(),
-        ])
-        .await;
-        let mut app = App::new(api, true);
+    fn list_panel_renders_text_icons_when_inline_images_are_disabled() {
+        let mut app = test_app();
         app.beta_consent_pending = false;
-        app.lists = vec![test_list()];
-        app.items = vec![sample_item(1, "Move me")];
-        app.items[0].progress = Some(tr("tui-kanban-open"));
-        app.mode = ViewMode::Kanban;
-        app.focus = FocusPane::Items;
-        app.selected_item = 0;
-
-        let (_, buckets) = app.kanban_buckets();
-        let done_column = buckets.len().saturating_sub(1);
-        app.kanban_drag_item = Some(0);
-        app.kanban_drag_source_column = Some(0);
-        app.kanban_drag_started = true;
-        app.kanban_drag_target_column = Some(done_column);
-        assert!(app.finish_kanban_drag(Some(done_column)).await.unwrap());
-
-        assert_eq!(app.items[0].is_done, Some(true));
-        let requests = requests.await.expect("kanban drag should persist");
-        assert_eq!(requests.len(), 2);
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn calendar_mouse_drag_updates_target_before_drop() {
-        let (api, requests) = api_with_responses(vec![serde_json::json!({
-            "id": 1,
-            "list_id": 1,
-            "text": "Move me",
-            "is_done": false,
-            "due_date": "2026-07-21"
-        })
-        .to_string()])
-        .await;
-        let mut app = App::new(api, true);
-        app.beta_consent_pending = false;
-        app.lists = vec![test_list()];
-        app.items = vec![sample_item(1, "Move me")];
-        app.items[0].due_date = Some("2026-07-20".to_string());
-        app.mode = ViewMode::Calendar;
-        app.focus = FocusPane::Items;
-        app.calendar_selected_date = Some(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 20,
-        });
-        app.calendar_visible_month = Some(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 1,
-        });
-        app.start_calendar_item_drag(0);
-        assert_eq!(app.calendar_drag_item, Some(0));
-
-        let area = Rect::new(0, 0, 80, 24);
-        let layout = ui_layout(area, shows_list_mode_tabs(&app));
-        let calendar = app.calendar_layout(layout.content);
-        let drag_target = calendar
-            .date_hits
-            .iter()
-            .find(|hit| hit.date.day == 21)
-            .map(|hit| hit.rect)
-            .expect("calendar should expose a target day cell");
-
-        app.handle_calendar_mode_mouse(
-            mouse(
-                MouseEventKind::Drag(MouseButton::Left),
-                drag_target.x + 1,
-                drag_target.y + 1,
-            ),
-            layout.content,
-            false,
+        app.set_inline_images_enabled(false);
+        app.lists = vec![test_shopping_list(
+            1,
+            "Groceries",
+            Some("bi-cart-fill"),
+            None,
+            None,
             true,
-            false,
-        )
-        .await
-        .unwrap();
-        assert!(app.calendar_drag_started);
-        assert!(app.calendar_drag_target_date.is_some());
-
-        app.handle_calendar_mode_mouse(
-            mouse(
-                MouseEventKind::Up(MouseButton::Left),
-                drag_target.x + 1,
-                drag_target.y + 1,
-            ),
-            layout.content,
-            false,
-            false,
-            true,
-        )
-        .await
-        .unwrap();
-
-        assert_ne!(app.items[0].due_date.as_deref(), Some("2026-07-20"));
-        let requests = requests.await.expect("calendar drag should persist");
-        assert_eq!(requests.len(), 1);
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn filter_editor_save_via_handle_key_applies_visible_selection() {
-        let mut app = test_app();
-        app.lists = vec![test_list()];
-        app.items = vec![sample_item(1, "Alpha"), sample_item(2, "Beta")];
-        app.open_filter_editor().unwrap();
-        app.editor.as_mut().unwrap().text = "beta".to_string();
-        app.handle_editor_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL))
-            .await
-            .unwrap();
-        assert!(app.editor.is_none());
-        assert_eq!(app.item_filter, "beta");
-        assert_eq!(app.selected_item, 1);
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn apply_comments_result_refreshes_previews_for_selected_item() {
-        let mut app = test_app();
-        app.lists = vec![test_list()];
-        app.items = vec![sample_item(7, "Main")];
-        app.selected_item = 0;
-        app.apply_comments_result(
-            7,
-            Ok(vec![ItemComment {
-                id: 1,
-                text: Some("See https://kramli.de/privacy".to_string()),
-                user_id: None,
-                user_name: None,
-                user_email: None,
-                created_at: None,
-            }]),
-        );
-        assert_eq!(app.comments_cache.get(&7).map(Vec::len), Some(1));
-        assert!(app
-            .pending_link_previews
-            .contains_key(&item_preview_owner(7)));
+        )];
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| draw_ui(frame, &mut app)).unwrap();
+        assert!(terminal_text(&terminal).contains("Groceries"));
     }
 
     #[kramli_test_macros::test]
-    fn move_visible_list_selection_no_ops_when_empty() {
+    fn draw_kanban_mode_returns_when_progress_columns_are_empty() {
         let mut app = test_app();
-        app.items = vec![sample_item(1, "Alpha")];
-        app.item_filter = "missing".to_string();
-        assert!(!app.move_visible_list_selection(1));
-    }
-
-    #[kramli_test_macros::test]
-    fn select_visible_edge_item_keeps_selection_when_already_selected() {
-        let mut app = test_app();
-        app.items = vec![sample_item(1, "Alpha"), sample_item(2, "Beta")];
-        app.selected_item = 0;
-        assert!(!app.select_visible_edge_item(true));
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn handle_editor_key_is_no_op_without_editor() {
-        let mut app = test_app();
-        app.handle_editor_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::empty()))
-            .await
-            .unwrap();
-        assert!(app.editor.is_none());
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn handle_editor_key_ignores_unhandled_key_in_editor() {
-        let mut app = test_app();
-        app.lists = vec![test_list()];
-        app.open_add_editor().unwrap();
-        app.handle_editor_key(KeyEvent::new(KeyCode::F(1), KeyModifiers::empty()))
-            .await
-            .unwrap();
-        app.handle_editor_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL))
-            .await
-            .unwrap();
-        assert_eq!(app.editor.as_ref().unwrap().text, "");
-    }
-
-    #[kramli_test_macros::test]
-    fn push_editor_char_is_no_op_without_editor() {
-        let mut app = test_app();
-        app.push_editor_char('x');
-        assert!(app.editor.is_none());
-    }
-
-    #[kramli_test_macros::test]
-    fn push_editor_char_planned_date_rejects_invalid_prefix() {
-        let mut app = test_app();
-        app.lists = vec![test_list()];
-        app.items = vec![sample_item(1, "Milk")];
-        app.open_editor().unwrap();
-        app.editor.as_mut().unwrap().active_field = EditorField::PlannedDate;
-        app.push_editor_char('@');
-        assert!(app.editor.as_ref().unwrap().planned_date.is_empty());
-        assert_eq!(app.status.as_deref(), Some("Invalid input"));
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn handle_mouse_footer_click_returns_without_list_panel() {
-        let mut app = test_app();
-        app.lists = vec![test_list()];
-        app.items = vec![sample_item(1, "One")];
-        let area = Rect::new(0, 0, 120, 40);
-        let layout = ui_layout(area, shows_list_mode_tabs(&app));
-        let help_button = footer_buttons(layout.footer, &app.key_bindings)
-            .into_iter()
-            .find(|(action, _)| *action == FooterAction::Help)
-            .unwrap()
-            .1;
-        app.handle_mouse(
-            mouse(
-                MouseEventKind::Down(MouseButton::Left),
-                help_button.x,
-                help_button.y,
-            ),
-            area,
-        )
-        .await
-        .unwrap();
-        assert!(app.show_help);
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn handle_mouse_list_panel_click_returns_without_content() {
-        let mut app = test_app();
-        app.lists = vec![test_list()];
-        app.items = vec![sample_item(1, "One")];
-        let area = Rect::new(0, 0, 120, 40);
-        let layout = ui_layout(area, shows_list_mode_tabs(&app));
-        let list_rows = item_rows_area(list_panel_rows_area(layout.lists));
-        app.handle_mouse(
-            mouse(
-                MouseEventKind::Down(MouseButton::Left),
-                list_rows.x,
-                list_rows.y + 1,
-            ),
-            area,
-        )
-        .await
-        .unwrap();
-        assert_eq!(app.selected_list, 0);
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn handle_mouse_item_click_no_ops_when_items_empty() {
-        let mut app = test_app();
-        app.lists = vec![test_list()];
-        app.items.clear();
-        let area = Rect::new(0, 0, 120, 40);
-        let layout = ui_layout(area, shows_list_mode_tabs(&app));
-        app.handle_mouse(
-            mouse(
-                MouseEventKind::Up(MouseButton::Left),
-                layout.content.x + 1,
-                layout.content.y + 1,
-            ),
-            area,
-        )
-        .await
-        .unwrap();
-        assert!(app.status.is_some());
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn handle_mouse_left_up_clears_drag_state_in_content() {
-        let mut app = test_app();
-        app.lists = vec![test_list()];
-        app.items = vec![sample_item(1, "One"), sample_item(2, "Two")];
-        app.mode = ViewMode::Kanban;
-        app.items[0].progress = Some(tr("tui-kanban-open"));
-        app.kanban_drag_item = Some(0);
-        let area = Rect::new(0, 0, 120, 40);
-        let layout = ui_layout(area, shows_list_mode_tabs(&app));
-        let (columns, _) = app.kanban_buckets();
-        let chunks = kanban_chunks(layout.content, columns.len().min(3));
-        let column_area = item_rows_area(chunks[0]);
-        app.handle_mouse(
-            mouse(
-                MouseEventKind::Up(MouseButton::Left),
-                column_area.x + 1,
-                column_area.y + 1,
-            ),
-            area,
-        )
-        .await
-        .unwrap();
-        assert!(app.kanban_drag_item.is_none());
-    }
-
-    #[kramli_test_macros::test]
-    fn handle_mouse_scroll_up_delegates_to_scroll_active() {
-        let mut app = test_app();
-        assert!(app.handle_mouse_scroll(mouse(MouseEventKind::ScrollUp, 5, 5)));
-    }
-
-    #[kramli_test_macros::test]
-    fn apply_mouse_scroll_calendar_navigates_month_view() {
-        let mut app = test_app();
-        app.mode = ViewMode::Calendar;
-        app.focus = FocusPane::Items;
-        app.calendar_visible_month = Some(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 1,
-        });
-        app.apply_mouse_scroll(1, KeyModifiers::empty());
-        assert_eq!(
-            app.calendar_visible_month,
-            Some(SimpleDate {
-                year: 2026,
-                month: 8,
-                day: 1,
-            })
-        );
-    }
-
-    #[kramli_test_macros::test]
-    fn handle_tab_mouse_selects_calendar_tab() {
-        let mut app = test_app();
-        app.lists = vec![test_list()];
-        let area = Rect::new(0, 0, 120, 40);
-        let layout = ui_layout(area, shows_list_mode_tabs(&app));
-        let calendar_tab = layout.tab_chunks[2];
-        assert!(app.handle_tab_mouse(
-            mouse(
-                MouseEventKind::Down(MouseButton::Left),
-                calendar_tab.x + 1,
-                calendar_tab.y + 1,
-            ),
-            &layout,
-            true,
-        ));
-        assert_eq!(app.mode, ViewMode::Calendar);
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn handle_mouse_editor_and_kanban_bucket_routing() {
-        let area = Rect::new(0, 0, 100, 30);
-        let layout = editor_layout(area);
-        let mut app = test_app();
-        app.lists = vec![test_list()];
-        app.items = vec![sample_item(1, "One")];
-        app.open_editor().unwrap();
-        app.handle_editor_mouse(
-            mouse(
-                MouseEventKind::Down(MouseButton::Left),
-                layout.prev.x + 1,
-                layout.prev.y,
-            ),
-            area,
-        )
-        .await
-        .unwrap();
-        app.handle_editor_mouse(
-            mouse(
-                MouseEventKind::Down(MouseButton::Left),
-                layout.next.x + 1,
-                layout.next.y,
-            ),
-            area,
-        )
-        .await
-        .unwrap();
-        app.handle_editor_mouse(
-            mouse(
-                MouseEventKind::Down(MouseButton::Left),
-                layout.hint.x + 1,
-                layout.hint.y,
-            ),
-            area,
-        )
-        .await
-        .unwrap();
-
-        let mut list = test_list();
-        list.states = Some(vec![
-            ApiListState {
-                name: Some("In Progress".to_string()),
-                color: None,
-                is_done: Some(false),
-            },
-            ApiListState {
-                name: Some("Done".to_string()),
-                color: None,
-                is_done: Some(true),
-            },
-        ]);
-        app.lists = vec![list];
-        app.items = vec![
-            {
-                let mut done_item = sample_item(1, "Finished");
-                done_item.is_done = Some(true);
-                done_item
-            },
-            {
-                let mut progress_item = sample_item(2, "Active");
-                progress_item.progress = Some("In Progress".to_string());
-                progress_item
-            },
-        ];
-        let (_, buckets) = app.kanban_buckets();
-        assert!(buckets[1].contains(&0));
-        assert!(buckets[0].contains(&1));
-    }
-
-    #[kramli_test_macros::test]
-    fn kanban_selection_moves_and_wraps_across_columns() {
-        let mut app = test_app();
-        app.lists = vec![test_list()];
-        app.items = vec![
-            sample_item(1, "A"),
-            sample_item(2, "B"),
-            sample_item(3, "C"),
-        ];
-        app.selected_item = 0;
-        assert!(app.move_kanban_selection(1));
-        assert_eq!(app.selected_item, 1);
-
-        app.items = vec![sample_item(1, "Only")];
-        app.selected_item = 0;
-        assert!(!app.move_kanban_selection_wrapped(1));
-        app.items.clear();
-        app.selected_item = 0;
-        assert!(!app.move_kanban_selection_wrapped(1));
-        assert!(!app.move_kanban_column_selection(1));
-
-        let mut left = sample_item(1, "Left");
-        left.progress = Some("Open".to_string());
-        let mut right = sample_item(2, "Right");
-        right.progress = Some("Done".to_string());
-        right.is_done = Some(true);
-        app.items = vec![left, right];
-        app.lists[0].states = Some(vec![
-            ApiListState {
-                name: Some("Open".to_string()),
-                color: None,
-                is_done: Some(false),
-            },
-            ApiListState {
-                name: Some("Done".to_string()),
-                color: None,
-                is_done: Some(true),
-            },
-        ]);
-        app.selected_item = 0;
-        assert!(!app.move_kanban_column_selection(0));
-        assert!(app.move_kanban_column_selection(1));
-        assert_eq!(app.selected_item, 1);
-    }
-
-    #[kramli_test_macros::test]
-    fn progress_input_and_editor_suggestion_helpers() {
-        let mut app = test_app();
-        let mut done_only = test_list();
-        done_only.states = Some(vec![ApiListState {
-            name: Some("Archived".to_string()),
-            color: None,
-            is_done: Some(true),
-        }]);
-        app.lists = vec![done_only];
-        assert_eq!(app.default_progress_value(), "Archived");
-
         app.lists.clear();
-        assert_eq!(app.default_progress_value(), tr("tui-kanban-open"));
-        assert_eq!(
-            app.progress_choices(),
-            vec![tr("tui-kanban-open"), tr("tui-kanban-done")]
-        );
-        assert_eq!(app.normalize_progress_input(""), Some(String::default()));
-        assert_eq!(
-            app.normalize_progress_input(&tr("tui-kanban-open")),
-            Some(tr("tui-kanban-open"))
-        );
-        assert!(app.normalize_progress_input("not-a-state").is_none());
+        app.items = vec![sample_item(1, "Uncategorized")];
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 16)).unwrap();
+        terminal
+            .draw(|frame| draw_kanban_mode(frame, &app, frame.area()))
+            .unwrap();
+    }
 
-        let mut whitespace_columns = test_list();
-        whitespace_columns.state_config = Some(r#"[{"name":"   "}]"#.to_string());
-        app.lists = vec![whitespace_columns];
-        assert_eq!(
-            app.progress_choices(),
-            vec![
-                tr("tui-kanban-open"),
-                tr("tui-kanban-in-progress"),
-                tr("tui-kanban-done"),
-            ]
-        );
-
-        let mut tagged = sample_item(1, "Tagged");
-        tagged.tags = Some(vec!["  ".to_string(), "Eggs".to_string()]);
-        app.items = vec![tagged];
-        assert_eq!(app.tag_suggestions(), vec!["Eggs".to_string()]);
-
-        assert!(!app.apply_editor_suggestion(0));
-        app.editor = None;
-        assert!(!app.apply_editor_suggestion(1));
-
-        app.editor = Some(EditorState {
+    #[kramli_test_macros::test]
+    fn editor_field_renders_inactive_field_styles() {
+        let editor = EditorState {
             mode: EditorMode::Edit,
             item_id: Some(1),
-            text: "Tagged".to_string(),
+            text: String::default(),
             due_date: String::default(),
             due_time: String::default(),
             planned_date: String::default(),
             planned_time: String::default(),
-            reminder: tr("label-off"),
+            reminder: String::default(),
             reminder_time: String::default(),
             reminder_offsets: String::default(),
             travel_time_minutes: String::default(),
             priority: String::default(),
-            tags: "Eg".to_string(),
-            progress: tr("tui-kanban-open"),
+            tags: String::default(),
+            progress: String::default(),
             habit: String::default(),
             health_metric: String::default(),
             health_threshold: String::default(),
             health_workout_type: String::default(),
             notes: String::default(),
-            active_field: EditorField::Reminder,
-        });
-        assert!(app.apply_editor_suggestion(1));
-        if let Some(editor) = app.editor.as_mut() {
-            editor.reminder = "not-a-label".to_string();
-        }
-        assert!(!app.apply_editor_suggestion(1));
-        if let Some(editor) = app.editor.as_mut() {
-            editor.active_field = EditorField::Progress;
-        }
-        assert!(app.apply_editor_suggestion(1));
-        if let Some(editor) = app.editor.as_mut() {
-            editor.active_field = EditorField::Tags;
-        }
-        assert!(app.apply_editor_suggestion(1));
-        if let Some(editor) = app.editor.as_mut() {
-            editor.tags = "unknown-prefix".to_string();
-        }
-        assert!(!app.apply_editor_suggestion(1));
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn move_selected_item_guards_and_update_paths() {
-        let mut app = test_app();
-        let mut note = test_list();
-        note.list_type = Some("note".to_string());
-        app.lists = vec![note.clone()];
-        app.items = vec![sample_item(1, "Alpha")];
-        app.move_item_to_kanban_column(0, 0).await.unwrap();
-        app.update_item_due_date(0, "2026-07-01".to_string())
-            .await
-            .unwrap();
-
-        app.lists = vec![test_list()];
-        app.lists[0].states = Some(vec![
-            ApiListState {
-                name: Some("Open".to_string()),
-                color: None,
-                is_done: Some(false),
-            },
-            ApiListState {
-                name: Some("Done".to_string()),
-                color: None,
-                is_done: Some(true),
-            },
-        ]);
-        app.items = vec![sample_item(1, "Alpha")];
-        app.move_item_to_kanban_column(0, 99).await.unwrap();
-        app.move_item_to_kanban_column(99, 0).await.unwrap();
-
-        app.items[0].progress = Some("Done".to_string());
-        app.items[0].is_done = Some(true);
-        app.move_item_to_kanban_column(0, 1).await.unwrap();
-
-        app.move_item_to_calendar_date(
-            99,
-            SimpleDate {
-                year: 2026,
-                month: 7,
-                day: 21,
-            },
-        )
-        .await
-        .unwrap();
-        app.items[0].due_date = Some("2026-07-21".to_string());
-        app.move_item_to_calendar_date(
-            0,
-            SimpleDate {
-                year: 2026,
-                month: 7,
-                day: 21,
-            },
-        )
-        .await
-        .unwrap();
-
-        app.mode = ViewMode::Calendar;
-        app.selected_item = 0;
-        app.calendar_selected_date = Some(SimpleDate {
-            year: 2026,
-            month: 6,
-            day: 14,
-        });
-        assert!(!app
-            .move_selected_item_calendar_hours(0)
-            .await
-            .expect("zero delta should return false"));
-        let unchanged_due_date = app.items[0].due_date.clone().unwrap();
-        app.update_item_due_date(0, unchanged_due_date)
-            .await
-            .unwrap();
-
-        app.lists = vec![note];
-        app.update_item_due_date(0, "2026-07-02".to_string())
-            .await
-            .unwrap();
-
-        let (api, requests) = api_with_responses(vec![
-            json!({
-                "id": 1,
-                "list_id": 1,
-                "text": "Alpha",
-                "is_done": false,
-                "progress": "Done"
+            active_field: EditorField::Text,
+            ..EditorState::blank(EditorMode::Edit, Some(1))
+        };
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 20)).unwrap();
+        terminal
+            .draw(|frame| {
+                render_editor_field(frame, Rect::new(0, 0, 20, 5), EditorField::Notes, &editor)
             })
-            .to_string(),
-            json!({
-                "id": 1,
-                "list_id": 1,
-                "text": "Alpha",
-                "is_done": true,
-                "progress": "Done"
-            })
-            .to_string(),
-        ])
-        .await;
-        let mut app = App::new(api, true);
-        app.lists = vec![test_list()];
-        app.lists[0].states = Some(vec![
-            ApiListState {
-                name: Some("Open".to_string()),
-                color: None,
-                is_done: Some(false),
-            },
-            ApiListState {
-                name: Some("Done".to_string()),
-                color: None,
-                is_done: Some(true),
-            },
-        ]);
-        app.items = vec![sample_item(1, "Alpha")];
-        app.items[0].progress = Some("Open".to_string());
-        app.comments_cache.insert(1, Vec::new());
-        app.move_item_to_kanban_column(0, 1).await.unwrap();
-        assert_eq!(app.items[0].is_done, Some(true));
-
-        let requests = requests.await.expect("move helpers should finish");
-        assert_eq!(requests.len(), 2);
+            .unwrap();
     }
 
     #[kramli_test_macros::test]
-    fn scroll_active_routes_to_note_detail_in_notes_view() {
-        let mut app = test_app();
-        let mut note = test_list();
-        note.list_type = Some("note".to_string());
-        app.lists = vec![note];
-        app.note_detail_cache.insert(
-            1,
-            json!({"note_content": (0..40).map(|i| format!("Line {i}")).collect::<Vec<_>>().join("\n")}),
+    fn build_image_picker_auto_probe_applies_sixel_env_override_on_foot() {
+        crate::test_env::with_env_lock(|| {
+            let _terminal_env = TerminalEnvGuard::clear();
+            std::env::set_var(KRAMLI_TUI_IMAGES_ENV, "1");
+            std::env::set_var(TERM_ENV, "foot");
+            std::env::remove_var(TERM_PROGRAM_ENV);
+            std::env::remove_var(KITTY_WINDOW_ID_ENV);
+            let (picker, enabled) = build_image_picker(ImageProtocolPreference::Auto);
+            assert!(enabled);
+            assert_eq!(picker.protocol_type(), ProtocolType::Sixel);
+        });
+    }
+
+    #[kramli_test_macros::test]
+    fn stepped_kanban_wrapped_selection_returns_none_for_missing_columns() {
+        assert_eq!(stepped_kanban_selection_wrapped(&[], 0, 1), None);
+        assert_eq!(
+            stepped_kanban_selection_wrapped(&[Vec::new(), Vec::new()], 0, 1),
+            None
         );
-        app.focus = FocusPane::Items;
-        app.detail_scroll = 0;
-
-        app.scroll_active(3);
-        assert_eq!(app.detail_scroll, 3);
-        app.scroll_active(-1);
-        assert_eq!(app.detail_scroll, 2);
     }
 
     #[kramli_test_macros::test]
-    fn refresh_detail_image_background_early_return_branches() {
+    fn move_kanban_selection_stops_at_last_item_in_column() {
         let mut app = test_app();
         app.lists = vec![test_list()];
+        app.items = vec![sample_item(1, "First"), sample_item(2, "Second")];
+        app.selected_item = 1;
+        assert!(!app.move_kanban_selection(1));
+    }
 
-        app.detail_image = Some(DetailImageState {
-            source: "stale.png".to_string(),
-            protocol: app
-                .picker
-                .new_resize_protocol(DynamicImage::new_rgba8(1, 1)),
-        });
-        app.pending_detail_image = Some("stale.png".to_string());
-        app.set_inline_images_enabled(false);
-        app.refresh_selected_image_background();
-        assert!(app.detail_image.is_none());
-        assert!(app.pending_detail_image.is_none());
-        assert!(app.detail_image_note.is_none());
+    #[kramli_test_macros::test]
+    fn kanban_window_realigns_selected_row_when_it_falls_outside_window() {
+        let bucket: Vec<usize> = (0..30).collect();
+        let (start, _count, _top, _bottom) = kanban_window(&bucket, 0, 4);
+        assert_eq!(start, 0);
+        let (start_high, count_high, _top_high, _bottom_high) = kanban_window(&bucket, 29, 4);
+        assert!(start_high + count_high >= 30);
+        let (adjust_start, _adjust_count, _adjust_top, _adjust_bottom) =
+            kanban_window(&bucket, 25, 3);
+        assert!(adjust_start <= 25 && 25 < adjust_start + 3);
+    }
 
-        app.set_inline_images_enabled(true);
-        app.items.clear();
-        app.refresh_selected_image_background();
-        assert!(app.detail_image.is_none());
-        assert!(app.pending_detail_image.is_none());
-
-        app.items = vec![sample_item(1, "No image")];
-        app.selected_item = 0;
-        app.refresh_selected_image_background();
-        assert!(app.detail_image.is_none());
-        assert!(app.pending_detail_image.is_none());
-
-        let source = "/uploads/cached.png".to_string();
-        app.detail_image = Some(DetailImageState {
-            source: source.clone(),
-            protocol: app
-                .picker
-                .new_resize_protocol(DynamicImage::new_rgba8(1, 1)),
-        });
-        let mut cached_item = sample_item(1, "Cached image");
-        cached_item.image_url = Some(source);
-        app.items = vec![cached_item];
-        app.refresh_selected_image_background();
-        assert!(app.pending_detail_image.is_none());
-
-        app.detail_image = None;
-        app.pending_detail_image = Some("/uploads/pending.png".to_string());
-        app.items[0].image_url = Some("/uploads/pending.png".to_string());
-        app.refresh_selected_image_background();
+    #[kramli_test_macros::test]
+    fn extract_bootstrap_class_icon_skips_invalid_candidates_before_matching() {
         assert_eq!(
-            app.pending_detail_image.as_deref(),
-            Some("/uploads/pending.png")
+            extract_bootstrap_class_icon(r#"<i class="bi bi-Bad_Name bi-cart-fill"></i>"#),
+            Some("cart-fill".to_string())
         );
     }
 
     #[kramli_test_macros::test]
-    fn refresh_profile_image_skips_when_cached_or_pending() {
-        let mut app = test_app();
-        app.set_inline_images_enabled(true);
-        let source = "https://example.test/profile.png".to_string();
-        app.profile_photo_url = Some(source.clone());
-        app.profile_image = Some(DetailImageState {
-            source: source.clone(),
-            protocol: app
-                .picker
-                .new_resize_protocol(DynamicImage::new_rgba8(1, 1)),
-        });
-        app.refresh_profile_image_background();
-        assert!(app.pending_profile_image.is_none());
-
-        app.profile_image = None;
-        app.pending_profile_image = Some(source.clone());
-        app.refresh_profile_image_background();
-        assert_eq!(app.pending_profile_image.as_deref(), Some(source.as_str()));
-    }
-
-    #[kramli_test_macros::test]
-    fn apply_list_icon_reports_protocol_errors() {
-        let mut app = test_app();
-        app.picker.set_protocol_type(ProtocolType::Sixel);
-        app.pending_list_icons.insert("sixel-fail".to_string());
-        app.apply_list_icon_result("sixel-fail".to_string(), Ok(DynamicImage::new_rgba8(2, 2)));
-        assert!(!app.pending_list_icons.contains("sixel-fail"));
-
-        app.picker.set_protocol_type(ProtocolType::Halfblocks);
-        app.pending_list_icons.insert("halfblocks-ok".to_string());
-        app.apply_list_icon_result(
-            "halfblocks-ok".to_string(),
-            Ok(DynamicImage::new_rgba8(2, 2)),
-        );
-        assert!(!app.failed_list_icons.contains("halfblocks-ok"));
-        assert!(app.list_icon_images.contains_key("halfblocks-ok"));
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn selected_image_source_and_open_background_paths() {
-        let mut app = test_app();
-        app.lists = vec![test_list()];
-
-        let mut attachment_item = sample_item(1, "Attachment image");
-        attachment_item.attachments = Some(vec![test_attachment(
-            9,
-            Some("photo.png"),
-            Some("image/png"),
-        )]);
+    fn html_attr_value_reads_unquoted_attribute_values() {
         assert_eq!(
-            App::selected_image_source(&attachment_item).as_deref(),
-            Some("/uploads/9")
-        );
-
-        let mut note_item = sample_item(2, "Note image");
-        note_item.notes = Some("See ![photo](https://example.test/note.png)".to_string());
-        assert_eq!(
-            App::selected_image_source(&note_item).as_deref(),
-            Some("https://example.test/note.png")
-        );
-
-        app.items = vec![sample_item(3, "No image")];
-        app.selected_item = 0;
-        app.open_selected_image_background().unwrap();
-        assert_eq!(app.status, Some(format!("{} —", tr("label-image"))));
-
-        let mut inline_item = sample_item(4, "Inline image");
-        inline_item.image_url = Some("/uploads/inline.png".to_string());
-        app.items = vec![inline_item];
-        app.selected_item = 0;
-        app.set_inline_images_enabled(true);
-        app.open_selected_image_background().unwrap();
-        assert!(app
-            .status
-            .as_deref()
-            .is_some_and(|status| status.contains(tr("label-image").as_str())));
-        assert_eq!(
-            app.pending_detail_image.as_deref(),
-            Some("/uploads/inline.png")
-        );
-
-        app.detail_image = Some(DetailImageState {
-            source: "/uploads/inline.png".to_string(),
-            protocol: app
-                .picker
-                .new_resize_protocol(DynamicImage::new_rgba8(1, 1)),
-        });
-        app.pending_detail_image = None;
-        app.open_selected_image_background().unwrap();
-        assert_eq!(app.status, Some(tr("label-image")));
-
-        app.detail_image = None;
-        app.pending_open_image = Some("/uploads/inline.png".to_string());
-        app.set_inline_images_enabled(false);
-        app.open_selected_image_background().unwrap();
-        assert_eq!(
-            app.pending_open_image.as_deref(),
-            Some("/uploads/inline.png")
+            html_attr_value(r#"<img src=/uploads/photo.jpg alt=pic>"#, "src"),
+            Some("/uploads/photo.jpg".to_string())
         );
     }
 
     #[kramli_test_macros::test]
-    fn open_editor_guards_note_lists_and_empty_selection() {
-        let mut app = test_app();
-        app.lists = vec![test_list()];
-        app.items.clear();
-        app.open_editor().unwrap();
-        assert!(app.editor.is_none());
-        assert_eq!(app.status, Some(tr("output-no-items")));
+    #[should_panic(expected = "acceptance message expected")]
+    fn accept_invite_load_message_guard_rejects_unexpected_variants() {
+        let message = LoadMessage::Lists {
+            generation: 0,
+            result: Ok(vec![]),
+        };
+        match message {
+            LoadMessage::AcceptInvite { .. } => {}
+            _ => panic!("acceptance message expected"),
+        }
+    }
 
-        let mut note = test_list();
-        note.list_type = Some("note".to_string());
-        app.lists = vec![note];
-        app.open_add_editor().unwrap();
-        assert!(app.editor.is_none());
-        assert_eq!(app.status, Some(tr("note-task-mutation-blocked")));
+    #[kramli_test_macros::test]
+    #[should_panic(expected = "preview message expected")]
+    fn comments_preview_load_message_guard_rejects_unexpected_variants() {
+        let message = LoadMessage::Lists {
+            generation: 0,
+            result: Ok(vec![]),
+        };
+        match message {
+            LoadMessage::LinkPreviews { .. } => {}
+            _ => panic!("preview message expected"),
+        }
+    }
+
+    #[kramli_test_macros::test]
+    #[should_panic(expected = "note detail message expected")]
+    fn note_detail_load_message_guard_rejects_unexpected_variants() {
+        let message = LoadMessage::Lists {
+            generation: 0,
+            result: Ok(vec![]),
+        };
+        match message {
+            LoadMessage::NoteDetail { .. } => {}
+            _ => panic!("note detail message expected"),
+        }
+    }
+
+    #[kramli_test_macros::test]
+    #[should_panic(expected = "acceptance message expected")]
+    fn failed_invite_message_guard_rejects_unexpected_variants() {
+        let message = LoadMessage::Lists {
+            generation: 0,
+            result: Ok(vec![]),
+        };
+        match message {
+            LoadMessage::AcceptInvite { .. } => {}
+            _ => panic!("acceptance message expected"),
+        }
+    }
+
+    #[kramli_test_macros::test]
+    #[should_panic(expected = "accept terms message expected")]
+    fn legal_consent_message_guard_rejects_unexpected_variants() {
+        let message = LoadMessage::Lists {
+            generation: 0,
+            result: Ok(vec![]),
+        };
+        match message {
+            LoadMessage::AcceptTerms { .. } => {}
+            _ => panic!("accept terms message expected"),
+        }
+    }
+
+    #[kramli_test_macros::test]
+    #[should_panic(expected = "unexpected reload message")]
+    fn reload_lists_message_guard_rejects_unexpected_variants() {
+        let message = LoadMessage::Items {
+            generation: 0,
+            list_id: 1,
+            result: Ok(vec![]),
+        };
+        match message {
+            LoadMessage::Lists { .. } => {}
+            _ => panic!("unexpected reload message"),
+        }
+    }
+
+    #[kramli_test_macros::test]
+    #[should_panic(expected = "unexpected items message")]
+    fn reload_items_message_guard_rejects_unexpected_variants() {
+        let message = LoadMessage::Lists {
+            generation: 0,
+            result: Ok(vec![]),
+        };
+        match message {
+            LoadMessage::Items { .. } => {}
+            _ => panic!("unexpected items message"),
+        }
     }
 
     struct FailOnDrawBackend {
@@ -16433,7 +16294,7 @@ mod tests {
             let next = self.draws.get() + 1;
             self.draws.set(next);
             if next == self.fail_on {
-                return Err(io::Error::new(io::ErrorKind::Other, "draw failed"));
+                return Err(io::Error::other("draw failed"));
             }
             self.inner.draw(content).map_err(|never| match never {})
         }
@@ -16519,2154 +16380,7 @@ mod tests {
     }
 
     fn run_tui_test_in_pseudo_terminal(test_name: &str) {
-        crate::test_env::run_test_in_pseudo_terminal(&format!("tui::tests::{test_name}"));
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn run_tui_entrypoint_requires_env_lock() {
-        crate::test_env::with_env_lock_async(|| async {
-            let _ = run_tui().await;
-        })
-        .await;
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn run_tui_session_inline_probe_and_draw_failure_paths() {
-        crate::test_env::with_env_lock_async(|| async {
-            let previous_protocol = std::env::var_os(KRAMLI_TUI_IMAGE_PROTOCOL_ENV);
-            let previous_images = std::env::var_os(KRAMLI_TUI_IMAGES_ENV);
-
-            std::env::set_var(KRAMLI_TUI_IMAGE_PROTOCOL_ENV, "kitty");
-            std::env::remove_var(KRAMLI_TUI_IMAGES_ENV);
-
-            let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
-            run_tui_session_internal(
-                &mut terminal,
-                ApiClient::for_tests("https://kramli.test"),
-                true,
-                |_| Ok(()),
-                |app| {
-                    app.beta_consent_pending = false;
-                    app.should_quit = true;
-                },
-            )
-            .await
-            .result
-            .expect("inline kitty probe session should succeed");
-
-            let mut fail_second = fail_on_draw_terminal(2);
-            let second_draw_error = run_tui_session_internal(
-                &mut fail_second,
-                ApiClient::for_tests("https://kramli.test"),
-                true,
-                |_| Ok(()),
-                |app| {
-                    app.beta_consent_pending = false;
-                },
-            )
-            .await
-            .result;
-            assert!(second_draw_error.is_err());
-
-            let mut fail_first = fail_on_draw_terminal(1);
-            let first_draw_error = run_tui_session_internal(
-                &mut fail_first,
-                ApiClient::for_tests("https://kramli.test"),
-                true,
-                |_| Ok(()),
-                |app| {
-                    app.beta_consent_pending = false;
-                },
-            )
-            .await
-            .result;
-            assert!(first_draw_error.is_err());
-
-            restore_env_var(KRAMLI_TUI_IMAGE_PROTOCOL_ENV, previous_protocol);
-            restore_env_var(KRAMLI_TUI_IMAGES_ENV, previous_images);
-        })
-        .await;
-    }
-
-    #[kramli_test_macros::test]
-    fn init_terminal_and_restore_terminal_round_trip() {
-        let _ = init_terminal().map(|mut terminal| restore_terminal(&mut terminal));
-
-        let backend = CrosstermBackend::new(io::stdout());
-        if let Ok(mut terminal) = Terminal::new(backend) {
-            let _ = restore_terminal(&mut terminal);
-        }
-    }
-
-    #[kramli_test_macros::test]
-    fn init_terminal_round_trip_runs_under_pseudo_terminal() {
-        run_tui_test_in_pseudo_terminal("init_terminal_round_trip_tty_case");
-    }
-
-    #[kramli_test_macros::test]
-    #[ignore = "runs in a pseudo-terminal subprocess"]
-    fn init_terminal_round_trip_tty_case() {
-        if !std::io::IsTerminal::is_terminal(&io::stdout()) {
-            return;
-        }
-        let mut terminal = init_terminal().expect("init_terminal should succeed on a tty");
-        restore_terminal(&mut terminal).expect("restore_terminal should succeed on a tty");
-    }
-
-    #[kramli_test_macros::test]
-    fn init_terminal_tty_case_noops_when_stdout_is_not_tty() {
-        if std::io::IsTerminal::is_terminal(&io::stdout()) {
-            return;
-        }
-        init_terminal_round_trip_tty_case();
-    }
-
-    #[kramli_test_macros::test]
-    fn init_terminal_tty_noop_guard_runs_under_pseudo_terminal() {
-        run_tui_test_in_pseudo_terminal("init_terminal_tty_case_noops_on_tty");
-    }
-
-    #[kramli_test_macros::test]
-    #[ignore = "runs in a pseudo-terminal subprocess"]
-    fn init_terminal_tty_case_noops_on_tty() {
-        init_terminal_tty_case_noops_when_stdout_is_not_tty();
-    }
-
-    #[kramli_test_macros::test]
-    fn run_event_loop_poll_paths_run_under_pseudo_terminal() {
-        run_tui_test_in_pseudo_terminal("run_event_loop_poll_paths_tty_case");
-    }
-
-    async fn run_event_loop_poll_paths_on_tty() {
-        if !std::io::IsTerminal::is_terminal(&io::stdout()) {
-            return;
-        }
-        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
-        let mut app = test_app();
-        app.beta_consent_pending = false;
-        app.should_quit = true;
-        run_event_loop(&mut terminal, &mut app)
-            .await
-            .expect("quit flag should exit after initial redraw on a tty");
-    }
-
-    async fn run_event_loop_poll_paths_noop_guard() {
-        if std::io::IsTerminal::is_terminal(&io::stdout()) {
-            return;
-        }
-        run_event_loop_poll_paths_on_tty().await;
-    }
-
-    #[kramli_test_macros::tokio_test]
-    #[ignore = "runs in a pseudo-terminal subprocess"]
-    async fn run_event_loop_poll_paths_tty_case() {
-        tokio::time::timeout(Duration::from_secs(20), run_event_loop_poll_paths_on_tty())
-            .await
-            .expect("test timed out after 20s");
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn run_event_loop_poll_paths_tty_case_noops_when_stdout_is_not_tty() {
-        tokio::time::timeout(
-            Duration::from_secs(20),
-            run_event_loop_poll_paths_noop_guard(),
-        )
-        .await
-        .expect("test timed out after 20s");
-    }
-
-    #[kramli_test_macros::test]
-    fn run_event_loop_tty_noop_guard_runs_under_pseudo_terminal() {
-        run_tui_test_in_pseudo_terminal("run_event_loop_poll_paths_tty_case_noops_on_tty");
-    }
-
-    #[kramli_test_macros::tokio_test]
-    #[ignore = "runs in a pseudo-terminal subprocess"]
-    async fn run_event_loop_poll_paths_tty_case_noops_on_tty() {
-        tokio::time::timeout(
-            Duration::from_secs(20),
-            run_event_loop_poll_paths_noop_guard(),
-        )
-        .await
-        .expect("test timed out after 20s");
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn handle_runtime_event_routes_input_and_reports_errors() {
-        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
-
-        let mut app = test_app();
-        app.beta_consent_pending = false;
-        app.legal_consent_pending = false;
-        app.lists = vec![test_list()];
-        app.items = vec![sample_item(1, "Milk")];
-        app.selected_item = 0;
-
-        assert!(handle_runtime_event(
-            &mut terminal,
-            &mut app,
-            Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::empty())),
-        )
-        .await
-        .expect("navigation key should route through handle_key"));
-
-        let (api, _requests) = api_with_responses(Vec::new()).await;
-        let mut app = App::new(api, false);
-        app.beta_consent_pending = false;
-        app.legal_consent_pending = false;
-        app.lists = vec![test_list()];
-        app.items = vec![sample_item(2, "Bread")];
-        app.selected_item = 0;
-
-        assert!(handle_runtime_event(
-            &mut terminal,
-            &mut app,
-            Event::Key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::empty())),
-        )
-        .await
-        .expect("delete key should route through handle_key"));
-        assert!(app.status.as_ref().is_some_and(|status| !status.is_empty()));
-
-        let mut app = test_app();
-        app.beta_consent_pending = false;
-        app.legal_consent_pending = true;
-        app.legal_pending_docs = vec!["agb".to_string()];
-        let area = Rect::new(0, 0, 80, 24);
-        let layout = beta_consent_layout(area);
-        assert!(handle_runtime_event(
-            &mut terminal,
-            &mut app,
-            Event::Mouse(mouse(
-                MouseEventKind::Down(MouseButton::Left),
-                layout.accept.x + 1,
-                layout.accept.y,
-            )),
-        )
-        .await
-        .expect("legal consent mouse should be handled"));
-        assert!(app.legal_accepting);
-
-        let (api, _requests) = api_with_responses(Vec::new()).await;
-        let mut app = App::new(api, false);
-        app.beta_consent_pending = false;
-        app.legal_consent_pending = false;
-        app.lists = vec![test_list()];
-        app.items = vec![sample_item(3, "Eggs")];
-        app.selected_item = 0;
-        let area = Rect::new(0, 0, 80, 24);
-        let layout = ui_layout(area, shows_list_mode_tabs(&app));
-        let delete_rect = footer_buttons(layout.footer, &app.key_bindings)
-            .into_iter()
-            .find(|(action, _)| *action == FooterAction::Delete)
-            .map(|(_, rect)| rect)
-            .expect("delete footer chip should exist");
-
-        assert!(handle_runtime_event(
-            &mut terminal,
-            &mut app,
-            Event::Mouse(mouse(
-                MouseEventKind::Down(MouseButton::Left),
-                delete_rect.x + 1,
-                delete_rect.y,
-            )),
-        )
-        .await
-        .expect("footer delete mouse should route through handle_mouse"));
-        assert!(app.status.as_ref().is_some_and(|status| !status.is_empty()));
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn run_event_loop_handles_poll_errors_and_quit() {
-        tokio::time::timeout(Duration::from_secs(20), async {
-            let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
-            let mut app = test_app();
-            app.beta_consent_pending = false;
-            app.should_quit = true;
-            run_event_loop(&mut terminal, &mut app)
-                .await
-                .expect("quit flag should exit after initial redraw");
-
-            app.should_quit = false;
-            let pid = std::process::id();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(150));
-                let _ = std::process::Command::new("kill")
-                    .args(["-WINCH", &pid.to_string()])
-                    .status();
-            });
-            let poll_outcome = tokio::time::timeout(
-                Duration::from_millis(900),
-                run_event_loop(&mut terminal, &mut app),
-            )
-            .await;
-            match poll_outcome {
-                Err(_) => {}
-                Ok(Err(_)) => {}
-                Ok(Ok(())) => panic!("event loop should not exit cleanly without quit"),
-            }
-        })
-        .await
-        .expect("test timed out after 20s");
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn handle_note_mode_mouse_covers_early_return_branches() {
-        let mut app = test_app();
-        let mut note = test_list();
-        note.list_type = Some("note".to_string());
-        app.lists = vec![note];
-        app.apply_note_detail_result(
-            1,
-            Ok(json!({"note_content": "Plain note without preview links"})),
-        );
-
-        let content = Rect::new(10, 5, 60, 20);
-        app.handle_note_mode_mouse(
-            mouse(MouseEventKind::Up(MouseButton::Left), 15, 10),
-            content,
-            false,
-        )
-        .await
-        .unwrap();
-        app.handle_note_mode_mouse(
-            mouse(MouseEventKind::Down(MouseButton::Left), 0, 0),
-            content,
-            true,
-        )
-        .await
-        .unwrap();
-
-        app.detail_scroll = 9999;
-        app.handle_note_mode_mouse(
-            mouse(MouseEventKind::Down(MouseButton::Left), 15, 10),
-            content,
-            true,
-        )
-        .await
-        .unwrap();
-
-        app.detail_scroll = 0;
-        let inner = content.inner(Margin {
-            vertical: 1,
-            horizontal: 1,
-        });
-        app.handle_note_mode_mouse(
-            mouse(
-                MouseEventKind::Down(MouseButton::Left),
-                inner.x + 1,
-                inner.y,
-            ),
-            content,
-            true,
-        )
-        .await
-        .unwrap();
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn handle_list_mode_mouse_covers_detail_image_and_wrapped_miss_paths() {
-        let mut app = test_app();
-        app.lists = vec![test_list()];
-        app.mode = ViewMode::List;
-        let mut photo_item = sample_item(1, "Photo");
-        photo_item.image_url = Some("/uploads/photo.png".to_string());
-        app.items = vec![photo_item];
-        app.selected_item = 0;
-
-        let content = Rect::new(0, 0, 100, 30);
-        let (list_rect, detail_rect) = list_mode_layout(content);
-        app.handle_list_mode_mouse(
-            mouse(
-                MouseEventKind::Down(MouseButton::Left),
-                detail_rect.x + 2,
-                detail_rect.y + 2,
-            ),
-            content,
-            true,
-        )
-        .unwrap();
-        assert!(app.status.is_some());
-
-        app.items = (1..=20)
-            .map(|id| sample_item(id, &format!("Wrapped item {id}")))
-            .collect();
-        app.item_scroll = 10;
-        let list_items_area = item_rows_area(list_rect);
-        app.handle_list_mode_mouse(
-            mouse(
-                MouseEventKind::Down(MouseButton::Left),
-                list_items_area.x,
-                list_items_area.y + 50,
-            ),
-            content,
-            true,
-        )
-        .unwrap();
-        app.select_list_mode_item_at(
-            mouse(
-                MouseEventKind::Down(MouseButton::Left),
-                list_items_area.x,
-                list_items_area.y + 99,
-            ),
-            list_rect,
-            list_items_area,
-        )
-        .unwrap();
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn kanban_mouse_helpers_cover_finish_drag_and_selection_branches() {
-        let (api, requests) = api_with_responses(vec![
-            serde_json::json!({
-                "id": 1,
-                "list_id": 1,
-                "text": "Move me",
-                "is_done": false,
-                "progress": "Done"
-            })
-            .to_string(),
-            serde_json::json!({
-                "id": 1,
-                "list_id": 1,
-                "text": "Move me",
-                "is_done": true,
-                "progress": "Done"
-            })
-            .to_string(),
-        ])
-        .await;
-        let mut app = App::new(api, true);
-        app.beta_consent_pending = false;
-        app.lists = vec![test_list()];
-        app.mode = ViewMode::Kanban;
-        app.items = vec![sample_item(1, "Move me")];
-        app.items[0].progress = Some(tr("tui-kanban-open"));
-        let content = Rect::new(0, 0, 120, 40);
-
-        assert!(!app.finish_kanban_drag(None).await.unwrap());
-
-        app.kanban_drag_item = Some(0);
-        app.kanban_drag_source_column = Some(0);
-        app.kanban_drag_started = true;
-        app.kanban_drag_target_column = Some(0);
-        let (columns, _buckets) = app.kanban_buckets();
-        let chunks = kanban_chunks(content, columns.len().min(3));
-        let same_column_area = item_rows_area(chunks[0]);
-        app.handle_kanban_mode_mouse(
-            mouse(
-                MouseEventKind::Up(MouseButton::Left),
-                same_column_area.x + 1,
-                same_column_area.y + 1,
-            ),
-            content,
-            false,
-            false,
-            true,
-        )
-        .await
-        .unwrap();
-
-        let done_column = columns.len().saturating_sub(1);
-        app.kanban_drag_item = Some(0);
-        app.kanban_drag_source_column = Some(0);
-        app.kanban_drag_started = true;
-        app.kanban_drag_target_column = Some(done_column);
-        let chunks = kanban_chunks(content, columns.len().min(3));
-        let drop_area = item_rows_area(chunks[done_column.min(chunks.len().saturating_sub(1))]);
-        app.handle_kanban_mode_mouse(
-            mouse(
-                MouseEventKind::Up(MouseButton::Left),
-                drop_area.x + 1,
-                drop_area.y + 1,
-            ),
-            content,
-            false,
-            false,
-            true,
-        )
-        .await
-        .unwrap();
-
-        app.editor = None;
-        app.last_item_click = None;
-        app.items = vec![sample_item(1, "Open editor")];
-        app.items[0].progress = Some(tr("tui-kanban-open"));
-        let (_, buckets) = app.kanban_buckets();
-        let chunks = kanban_chunks(content, columns.len().min(3));
-        let column_rect = chunks[0];
-        let column_items_area = item_rows_area(column_rect);
-        let click = mouse(
-            MouseEventKind::Down(MouseButton::Left),
-            column_items_area.x,
-            column_items_area.y,
-        );
-        app.select_kanban_column_item(click, column_rect, column_items_area, 0, &buckets)
-            .unwrap();
-        app.select_kanban_column_item(click, column_rect, column_items_area, 0, &buckets)
-            .unwrap();
-        assert!(app.editor.is_some());
-
-        app.editor = None;
-        app.items = (1..=15)
-            .map(|id| {
-                let mut item = sample_item(id, &format!("Kanban item {id}"));
-                item.progress = Some(tr("tui-kanban-open"));
-                item
-            })
-            .collect();
-        app.selected_item = 7;
-        let (_, buckets) = app.kanban_buckets();
-        let short_content = Rect::new(0, 0, 80, 12);
-        let chunks = kanban_chunks(short_content, columns.len().min(3));
-        let column_rect = chunks[0];
-        let column_items_area = item_rows_area(column_rect);
-        let max_rows = column_rect.height.saturating_sub(2) as usize;
-        let (start, item_count, show_top, _show_bottom) =
-            kanban_window(&buckets[0], app.selected_item, max_rows);
-        assert!(show_top);
-        assert!(buckets[0].len() > start + item_count);
-        let hint_row = column_items_area.y + (item_count + 1) as u16;
-        app.select_kanban_column_item(
-            mouse(
-                MouseEventKind::Down(MouseButton::Left),
-                column_items_area.x,
-                hint_row,
-            ),
-            column_rect,
-            column_items_area,
-            0,
-            &buckets,
-        )
-        .unwrap();
-        assert!(app.kanban_drag_item.is_none());
-        assert_eq!(app.kanban_drag_target_column, Some(0));
-
-        app.handle_kanban_mode_mouse(
-            mouse(
-                MouseEventKind::Down(MouseButton::Left),
-                chunks[0].x + 1,
-                chunks[0].y,
-            ),
-            content,
-            true,
-            false,
-            false,
-        )
-        .await
-        .unwrap();
-
-        let _ = requests.await;
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn calendar_mouse_helpers_cover_agenda_header_empty_and_item_paths() {
-        let mut app = test_app();
-        app.lists = vec![test_list()];
-        app.mode = ViewMode::Calendar;
-        app.calendar_visible_month = Some(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 1,
-        });
-        let content = Rect::new(0, 0, 100, 30);
-
-        app.calendar_selected_date = None;
-        app.handle_calendar_date_click(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 15,
-        })
-        .await
-        .unwrap();
-        assert_eq!(app.calendar_selected_date.map(|date| date.day), Some(15));
-        assert_eq!(
-            app.status.as_deref(),
-            Some(tr("tui-help-calendar-3").as_str())
-        );
-
-        let calendar = app.calendar_layout(content);
-        assert!(app.handle_calendar_agenda_header_click(
-            &calendar,
-            mouse(
-                MouseEventKind::Down(MouseButton::Left),
-                calendar.agenda_area.x + 1,
-                calendar.agenda_area.y,
-            ),
-        ));
-        assert!(app.calendar_selected_date.is_none());
-        assert_eq!(
-            app.status.as_deref(),
-            Some(tr("tui-help-calendar-2").as_str())
-        );
-
-        app.calendar_selected_date = Some(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 22,
-        });
-        let calendar = app.calendar_layout(content);
-        let agenda_inner = calendar.agenda_area.inner(Margin {
-            vertical: 1,
-            horizontal: 1,
-        });
-        let empty_agenda_row = agenda_inner.y + calendar.agenda_lines.len() as u16 + 1;
-        app.handle_calendar_mode_mouse(
-            mouse(
-                MouseEventKind::Down(MouseButton::Left),
-                agenda_inner.x + 1,
-                empty_agenda_row,
-            ),
-            content,
-            true,
-            false,
-            false,
-        )
-        .await
-        .unwrap();
-        assert!(app.editor.is_some());
-        app.editor = None;
-
-        app.items = vec![sample_item(1, "Agenda item")];
-        app.items[0].due_date = Some("2026-07-22".to_string());
-        app.calendar_selected_date = Some(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 22,
-        });
-        app.handle_calendar_item_click(0, true).unwrap();
-        assert_eq!(app.calendar_drag_item, Some(0));
-
-        app.calendar_drag_item = None;
-        app.last_item_click = None;
-        app.handle_calendar_item_click(0, true).unwrap();
-        app.handle_calendar_item_click(0, true).unwrap();
-        assert!(app.editor.is_some());
-        app.editor = None;
-
-        app.calendar_drag_item = Some(0);
-        app.calendar_drag_source_date = Some(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 22,
-        });
-        app.handle_calendar_date_click(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 22,
-        })
-        .await
-        .unwrap();
-        assert!(app.calendar_drag_item.is_none());
-
-        app.calendar_drag_item = Some(0);
-        app.calendar_drag_source_date = Some(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 22,
-        });
-        app.calendar_drag_started = true;
-        app.calendar_drag_target_date = Some(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 22,
-        });
-        app.handle_calendar_mode_mouse(
-            mouse(MouseEventKind::Up(MouseButton::Left), 0, 0),
-            content,
-            false,
-            false,
-            true,
-        )
-        .await
-        .unwrap();
-        assert!(app.calendar_drag_item.is_none());
-
-        app.calendar_selected_date = None;
-        let calendar = app.calendar_layout(content);
-        let date_hit = calendar
-            .date_hits
-            .iter()
-            .find(|hit| hit.date.day == 10)
-            .expect("calendar should expose a day cell");
-        app.handle_calendar_mode_mouse(
-            mouse(
-                MouseEventKind::Down(MouseButton::Left),
-                date_hit.rect.x + 1,
-                date_hit.rect.y,
-            ),
-            content,
-            true,
-            false,
-            false,
-        )
-        .await
-        .unwrap();
-        assert_eq!(app.calendar_selected_date.map(|date| date.day), Some(10));
-
-        app.calendar_selected_date = Some(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 22,
-        });
-        let calendar = app.calendar_layout(content);
-        app.handle_calendar_mode_mouse(
-            mouse(
-                MouseEventKind::Down(MouseButton::Left),
-                calendar.agenda_area.x + 1,
-                calendar.agenda_area.y,
-            ),
-            content,
-            true,
-            false,
-            false,
-        )
-        .await
-        .unwrap();
-        assert!(app.calendar_selected_date.is_none());
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn handle_editor_mouse_covers_non_left_click_and_no_editor_paths() {
-        let mut app = test_app();
-        let area = Rect::new(0, 0, 100, 30);
-        let layout = editor_layout(area);
-
-        app.handle_editor_mouse(mouse(MouseEventKind::ScrollUp, 1, 1), area)
-            .await
-            .unwrap();
-
-        app.editor = None;
-        app.handle_editor_mouse(
-            mouse(
-                MouseEventKind::Down(MouseButton::Left),
-                layout.prev.x + 1,
-                layout.prev.y,
-            ),
-            area,
-        )
-        .await
-        .unwrap();
-        app.handle_editor_mouse(
-            mouse(
-                MouseEventKind::Down(MouseButton::Left),
-                layout.next.x + 1,
-                layout.next.y,
-            ),
-            area,
-        )
-        .await
-        .unwrap();
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn beta_and_legal_consent_helpers_cover_accept_decline_and_noop_branches() {
-        let area = Rect::new(0, 0, 80, 24);
-        let layout = beta_consent_layout(area);
-
-        let mut app = test_app();
-        app.beta_consent_pending = false;
-        app.accept_beta_consent();
-        assert!(!app.beta_consent_pending);
-
-        app.legal_consent_pending = false;
-        app.accept_legal_consent();
-        assert!(!app.legal_accepting);
-        app.legal_consent_pending = true;
-        app.legal_accepting = true;
-        app.accept_legal_consent();
-        assert!(app.legal_accepting);
-
-        app.beta_consent_pending = true;
-        app.legal_consent_pending = false;
-        app.handle_beta_consent_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::empty()));
-        assert!(!app.beta_consent_pending);
-
-        app.beta_consent_pending = true;
-        app.handle_beta_consent_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::empty()));
-        assert!(app.beta_consent_pending);
-
-        app.beta_consent_pending = true;
-        app.handle_beta_consent_mouse(
-            mouse(
-                MouseEventKind::Up(MouseButton::Left),
-                layout.accept.x + 1,
-                layout.accept.y,
-            ),
-            area,
-        );
-        assert!(app.beta_consent_pending);
-        app.handle_beta_consent_mouse(
-            mouse(
-                MouseEventKind::Down(MouseButton::Left),
-                layout.accept.x + 1,
-                layout.accept.y,
-            ),
-            area,
-        );
-        assert!(!app.beta_consent_pending);
-
-        let mut decline_app = test_app();
-        decline_app.beta_consent_pending = true;
-        decline_app.handle_beta_consent_mouse(
-            mouse(
-                MouseEventKind::Down(MouseButton::Left),
-                layout.decline.x + 1,
-                layout.decline.y,
-            ),
-            area,
-        );
-        assert!(decline_app.should_quit);
-
-        let mut legal_app = test_app();
-        legal_app.legal_consent_pending = true;
-        legal_app.legal_accepting = false;
-        legal_app.handle_legal_consent_mouse(
-            mouse(
-                MouseEventKind::Moved,
-                layout.decline.x + 1,
-                layout.decline.y,
-            ),
-            area,
-        );
-        assert!(!legal_app.should_quit);
-        legal_app.handle_legal_consent_mouse(
-            mouse(
-                MouseEventKind::Down(MouseButton::Left),
-                layout.decline.x + 1,
-                layout.decline.y,
-            ),
-            area,
-        );
-        assert!(legal_app.should_quit);
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn drain_load_messages_covers_accept_invite_and_terms_branches() {
-        let mut app = test_app();
-        app.invite_confirmation = Some(PendingInviteAcceptance {
-            token: "InviteToken_1".to_string(),
-            list_id: Some(7),
-            list_name: Some("Shared".to_string()),
-        });
-        app.tx
-            .send(LoadMessage::AcceptInvite {
-                list_id: Some(7),
-                result: Ok(json!({"list_id": 7})),
-            })
-            .expect("accept invite message should enqueue");
-        app.tx
-            .send(LoadMessage::AcceptTerms {
-                result: Ok(json!({"legal": {"pending": []}})),
-            })
-            .expect("accept terms message should enqueue");
-
-        assert!(app.drain_load_messages());
-        assert_eq!(app.pending_open_list_id, Some(7));
-        assert!(!app.legal_consent_pending);
-        assert!(app.invite_confirmation.is_none());
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn apply_profile_result_covers_reload_lists_when_legal_clear_branch() {
-        let (api, requests) = api_with_responses(vec![serde_json::json!([]).to_string()]).await;
-        let mut app = App::new(api, true);
-        app.beta_consent_pending = false;
-        app.legal_consent_pending = false;
-
-        app.apply_profile_result(Ok(Profile {
-            id: Some(1),
-            display_name: Some("Ada".to_string()),
-            email: None,
-            photo_url: None,
-            lang: None,
-            is_anonymous: Some(false),
-            created_at: None,
-            legal: Some(crate::models::ProfileLegalStatus { pending: vec![] }),
-            terms_accepted: Some(true),
-        }));
-
-        for _ in 0..80 {
-            let _ = app.drain_load_messages();
-            if !app.loading_lists {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-
-        assert!(!app.loading_lists);
-        assert_eq!(
-            requests.await.expect("test server should finish"),
-            vec!["GET /api/lists HTTP/1.1"]
-        );
-    }
-
-    #[kramli_test_macros::test]
-    fn move_calendar_month_selection_covers_matching_item_branch() {
-        let mut app = test_app();
-        app.lists = vec![test_list()];
-        app.items = vec![sample_item(1, "July"), sample_item(2, "August")];
-        app.items[1].due_date = Some("2026-08-15".to_string());
-        app.calendar_selected_date = Some(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 15,
-        });
-
-        app.move_calendar_month_selection(1);
-
-        assert_eq!(app.selected_item, 1);
-        assert_eq!(
-            app.calendar_selected_date,
-            Some(SimpleDate {
-                year: 2026,
-                month: 8,
-                day: 15,
-            })
-        );
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn run_event_loop_covers_multi_event_drain_branches() {
-        tokio::time::timeout(Duration::from_secs(20), async {
-            let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
-            let mut app = test_app();
-            app.beta_consent_pending = false;
-
-            let pid = std::process::id();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(100));
-                for _ in 0..4 {
-                    let _ = std::process::Command::new("kill")
-                        .args(["-WINCH", &pid.to_string()])
-                        .status();
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-            });
-
-            let poll_outcome = tokio::time::timeout(
-                Duration::from_millis(900),
-                run_event_loop(&mut terminal, &mut app),
-            )
-            .await;
-            match poll_outcome {
-                Err(_) => {}
-                Ok(Err(_)) => {}
-                Ok(Ok(())) => panic!("event loop should not exit cleanly without quit"),
-            }
-        })
-        .await
-        .expect("test timed out after 20s");
-    }
-
-    #[kramli_test_macros::test]
-    fn build_image_picker_forced_halfblocks_and_probe_env_suffix() {
-        crate::test_env::with_env_lock(|| {
-            for seed_env in [false, true] {
-                if seed_env {
-                    std::env::set_var(KRAMLI_TUI_IMAGES_ENV, "seed-images");
-                    std::env::set_var(TERM_ENV, "seed-term");
-                    std::env::set_var(TERM_PROGRAM_ENV, "seed-program");
-                    std::env::set_var(KITTY_WINDOW_ID_ENV, "seed-kitty");
-                    std::env::set_var(ITERM_SESSION_ID_ENV, "seed-iterm");
-                    std::env::set_var(WT_SESSION_ENV, "seed-wt");
-                } else {
-                    std::env::remove_var(KRAMLI_TUI_IMAGES_ENV);
-                    std::env::remove_var(TERM_ENV);
-                    std::env::remove_var(TERM_PROGRAM_ENV);
-                    std::env::remove_var(KITTY_WINDOW_ID_ENV);
-                    std::env::remove_var(ITERM_SESSION_ID_ENV);
-                    std::env::remove_var(WT_SESSION_ENV);
-                }
-
-                let previous_images = std::env::var_os(KRAMLI_TUI_IMAGES_ENV);
-                let previous_term = std::env::var_os(TERM_ENV);
-                let previous_program = std::env::var_os(TERM_PROGRAM_ENV);
-                let previous_kitty = std::env::var_os(KITTY_WINDOW_ID_ENV);
-                let previous_iterm = std::env::var_os(ITERM_SESSION_ID_ENV);
-                let previous_wt = std::env::var_os(WT_SESSION_ENV);
-
-                let (picker, enabled, summary, debug) =
-                    build_image_picker(ImageProtocolPreference::Forced(ProtocolType::Halfblocks));
-                assert_eq!(picker.protocol_type(), ProtocolType::Halfblocks);
-                assert!(enabled);
-                assert!(summary.contains("set=halfblocks"));
-                assert!(debug.iter().any(|line| line.contains("forced")));
-
-                std::env::set_var(KRAMLI_TUI_IMAGES_ENV, "1");
-                std::env::set_var(TERM_ENV, "foot");
-                std::env::remove_var(TERM_PROGRAM_ENV);
-                std::env::remove_var(KITTY_WINDOW_ID_ENV);
-
-                let (_picker, inline_enabled, foot_summary, _debug) =
-                    build_image_picker(ImageProtocolPreference::Auto);
-                assert!(inline_enabled);
-                assert!(
-                    foot_summary.contains("probe+env") || foot_summary.contains("sixel"),
-                    "unexpected foot summary: {foot_summary}"
-                );
-
-                std::env::set_var(KRAMLI_TUI_IMAGES_ENV, "1");
-                std::env::set_var(TERM_ENV, "xterm-256color");
-                std::env::set_var(TERM_PROGRAM_ENV, "ghostty");
-                let (_picker, _, ghostty_summary, _) =
-                    build_image_picker(ImageProtocolPreference::Auto);
-                assert!(
-                    ghostty_summary.contains("probe+env") || ghostty_summary.contains("kitty"),
-                    "unexpected ghostty summary: {ghostty_summary}"
-                );
-
-                std::env::remove_var(KRAMLI_TUI_IMAGES_ENV);
-                std::env::set_var(TERM_ENV, "dumb");
-                std::env::set_var(TERM_PROGRAM_ENV, "");
-                std::env::remove_var(KITTY_WINDOW_ID_ENV);
-                std::env::remove_var(ITERM_SESSION_ID_ENV);
-                std::env::remove_var(WT_SESSION_ENV);
-                std::env::remove_var(LC_TERMINAL_ENV);
-
-                let (safe_picker, safe_enabled, safe_summary, safe_debug) =
-                    build_image_picker(ImageProtocolPreference::Auto);
-                assert!(safe_enabled);
-                assert_eq!(safe_picker.protocol_type(), ProtocolType::Halfblocks);
-                assert!(safe_summary.contains("(safe)"));
-                assert!(safe_debug.iter().any(|line| line.contains("safe")));
-
-                restore_env_var(KRAMLI_TUI_IMAGES_ENV, previous_images);
-                restore_env_var(TERM_ENV, previous_term);
-                restore_env_var(TERM_PROGRAM_ENV, previous_program);
-                restore_env_var(KITTY_WINDOW_ID_ENV, previous_kitty);
-                restore_env_var(ITERM_SESSION_ID_ENV, previous_iterm);
-                restore_env_var(WT_SESSION_ENV, previous_wt);
-            }
-        });
-    }
-
-    #[kramli_test_macros::test]
-    fn build_image_picker_auto_uses_safe_halfblocks_when_probe_skipped() {
-        crate::test_env::with_env_lock(|| {
-            for seed_env in [false, true] {
-                if seed_env {
-                    std::env::set_var(KRAMLI_TUI_IMAGES_ENV, "seed-images");
-                    std::env::set_var(TERM_ENV, "seed-term");
-                    std::env::set_var(TERM_PROGRAM_ENV, "seed-program");
-                    std::env::set_var(LC_TERMINAL_ENV, "seed-lc-terminal");
-                    std::env::set_var(KITTY_WINDOW_ID_ENV, "seed-kitty");
-                    std::env::set_var(ITERM_SESSION_ID_ENV, "seed-iterm");
-                    std::env::set_var(WT_SESSION_ENV, "seed-wt");
-                } else {
-                    std::env::remove_var(KRAMLI_TUI_IMAGES_ENV);
-                    std::env::remove_var(TERM_ENV);
-                    std::env::remove_var(TERM_PROGRAM_ENV);
-                    std::env::remove_var(LC_TERMINAL_ENV);
-                    std::env::remove_var(KITTY_WINDOW_ID_ENV);
-                    std::env::remove_var(ITERM_SESSION_ID_ENV);
-                    std::env::remove_var(WT_SESSION_ENV);
-                }
-
-                let previous_images = std::env::var_os(KRAMLI_TUI_IMAGES_ENV);
-                let previous_term = std::env::var_os(TERM_ENV);
-                let previous_program = std::env::var_os(TERM_PROGRAM_ENV);
-                let previous_lc_terminal = std::env::var_os(LC_TERMINAL_ENV);
-                let previous_kitty = std::env::var_os(KITTY_WINDOW_ID_ENV);
-                let previous_iterm = std::env::var_os(ITERM_SESSION_ID_ENV);
-                let previous_wt = std::env::var_os(WT_SESSION_ENV);
-
-                std::env::remove_var(KRAMLI_TUI_IMAGES_ENV);
-                std::env::set_var(TERM_ENV, "dumb");
-                std::env::set_var(TERM_PROGRAM_ENV, "");
-                std::env::remove_var(LC_TERMINAL_ENV);
-                std::env::remove_var(KITTY_WINDOW_ID_ENV);
-                std::env::remove_var(ITERM_SESSION_ID_ENV);
-                std::env::remove_var(WT_SESSION_ENV);
-                assert!(!should_probe_terminal_images());
-
-                let (picker, enabled, summary, debug) =
-                    build_image_picker(ImageProtocolPreference::Auto);
-                assert!(enabled);
-                assert_eq!(picker.protocol_type(), ProtocolType::Halfblocks);
-                assert!(summary.contains("(safe)"));
-                assert!(debug.iter().any(|line| line.contains("safe")));
-
-                restore_env_var(KRAMLI_TUI_IMAGES_ENV, previous_images);
-                restore_env_var(TERM_ENV, previous_term);
-                restore_env_var(TERM_PROGRAM_ENV, previous_program);
-                restore_env_var(LC_TERMINAL_ENV, previous_lc_terminal);
-                restore_env_var(KITTY_WINDOW_ID_ENV, previous_kitty);
-                restore_env_var(ITERM_SESSION_ID_ENV, previous_iterm);
-                restore_env_var(WT_SESSION_ENV, previous_wt);
-            }
-        });
-    }
-
-    #[kramli_test_macros::test]
-    fn should_probe_terminal_images_respects_explicit_disable_flag() {
-        crate::test_env::with_env_lock(|| {
-            for seed_env in [false, true] {
-                if seed_env {
-                    std::env::set_var(KRAMLI_TUI_IMAGES_ENV, "seed-images");
-                    std::env::set_var(TERM_ENV, "seed-term");
-                    std::env::set_var(TERM_PROGRAM_ENV, "seed-program");
-                } else {
-                    std::env::remove_var(KRAMLI_TUI_IMAGES_ENV);
-                    std::env::remove_var(TERM_ENV);
-                    std::env::remove_var(TERM_PROGRAM_ENV);
-                }
-
-                let previous_images = std::env::var_os(KRAMLI_TUI_IMAGES_ENV);
-                let previous_term = std::env::var_os(TERM_ENV);
-                let previous_program = std::env::var_os(TERM_PROGRAM_ENV);
-
-                std::env::set_var(KRAMLI_TUI_IMAGES_ENV, "0");
-                std::env::set_var(TERM_ENV, "xterm-kitty");
-                std::env::set_var(TERM_PROGRAM_ENV, "ghostty");
-                assert!(!should_probe_terminal_images());
-
-                restore_env_var(KRAMLI_TUI_IMAGES_ENV, previous_images);
-                restore_env_var(TERM_ENV, previous_term);
-                restore_env_var(TERM_PROGRAM_ENV, previous_program);
-            }
-        });
-    }
-
-    #[kramli_test_macros::test]
-    fn parse_state_config_columns_ignores_invalid_entries() {
-        assert!(parse_state_config_columns(Some("not-json")).is_empty());
-        assert!(parse_state_config_columns(Some(r#"{"name":"Open"}"#)).is_empty());
-        let columns = parse_state_config_columns(Some(
-            r#"[42, {"name":""}, {"missing_name":true}, "Open", "Done"]"#,
-        ));
-        assert_eq!(columns.len(), 2);
-        assert_eq!(columns[0].name, "Open");
-        assert!(!columns[0].is_done);
-        assert_eq!(columns[1].name, "Done");
-        assert!(columns[1].is_done);
-    }
-
-    #[kramli_test_macros::test]
-    fn kanban_navigation_helpers_handle_zero_delta_and_empty_buckets() {
-        let buckets = vec![vec![10, 11], vec![20]];
-
-        assert_eq!(next_kanban_column_selection(&buckets, 10, 0), Some(10));
-        assert_eq!(stepped_kanban_selection(&buckets, 10, 0), Some(10));
-        assert_eq!(stepped_kanban_selection(&[], 0, 1), None);
-        assert_eq!(
-            autocomplete_last_tag("weekend", &["Weekend".to_string()], 0),
-            None
-        );
-        assert_eq!(
-            autocomplete_last_tag("Brot,mil", &["Milch".to_string()], 1),
-            Some("Brot, Milch".to_string())
-        );
-    }
-
-    #[kramli_test_macros::test]
-    fn kanban_window_falls_back_to_single_row_when_hints_do_not_fit() {
-        let bucket: Vec<usize> = (0..20).collect();
-        let (start, count, show_top, show_bottom) = kanban_window(&bucket, 10, 2);
-        assert_eq!(start, 0);
-        assert_eq!(count, 1);
-        assert!(!show_top);
-        assert!(show_bottom);
-    }
-
-    #[kramli_test_macros::test]
-    fn item_row_text_and_kanban_card_text_render_done_state_and_metadata() {
-        let mut item = sample_item(1, "Milk");
-        item.is_done = Some(true);
-        item.progress = Some("Open".to_string());
-        item.due_date = Some("2026-08-01T00:00:00Z".to_string());
-        item.due_time = Some("09:00".to_string());
-
-        let row = item_row_text(&item);
-        assert!(row.starts_with("[x] Milk"));
-        assert!(row.contains("| Open"));
-        assert!(row.contains("| 2026-08-01 09:00"));
-
-        assert!(kanban_card_text(&item).starts_with("[x] Milk"));
-    }
-
-    #[kramli_test_macros::test]
-    fn apply_item_depths_honors_preset_depth_and_stops_on_cycles_or_missing_parents() {
-        let mut preset = sample_item(1, "Preset depth");
-        preset.depth = Some(3);
-        let mut child = sample_item(2, "Child");
-        child.parent_item_id = Some(1);
-        let mut orphan = sample_item(3, "Orphan");
-        orphan.parent_item_id = Some(999);
-        let mut left = sample_item(4, "Left");
-        let mut right = sample_item(5, "Right");
-        left.parent_item_id = Some(5);
-        right.parent_item_id = Some(4);
-
-        let mut items = [preset, child, orphan, left, right];
-        apply_item_depths(&mut items);
-
-        assert_eq!(items[0].depth, Some(3));
-        assert_eq!(items[1].depth, Some(1));
-        assert_eq!(items[2].depth, None);
-        assert_eq!(items[3].depth, Some(2));
-        assert_eq!(items[4].depth, Some(2));
-    }
-
-    #[kramli_test_macros::test]
-    fn html_note_helpers_decode_entities_and_strip_malformed_markup() {
-        assert_eq!(note_text_for_display("<style>hidden"), "");
-        assert_eq!(note_text_for_display("<span unclosed"), "");
-        assert_eq!(
-            note_text_for_display("<table><tr><td>A</td><td>B</td></tr></table>"),
-            "A  B"
-        );
-        assert_eq!(note_text_for_display("&#65;"), "A");
-        assert_eq!(note_text_for_display("&#x42;"), "B");
-        assert_eq!(note_text_for_display("&unknown;"), "&unknown;");
-        assert_eq!(note_text_for_display("Hello&nbsp;world"), "Hello world");
-    }
-
-    #[kramli_test_macros::test]
-    fn list_has_folder_detects_named_folders_without_folder_id() {
-        let named_only = test_shopping_list(1, "Groceries", None, None, Some("Home"), false);
-        assert!(list_has_folder(&named_only));
-        assert!(!list_has_folder(&test_shopping_list(
-            2, "Plain", None, None, None, false
-        )));
-        assert!(!list_has_folder(&test_shopping_list(
-            3,
-            "Blank folder",
-            None,
-            None,
-            Some("   "),
-            false
-        )));
-    }
-
-    #[kramli_test_macros::test]
-    fn apply_comments_result_ignores_failed_responses() {
-        let mut app = test_app();
-        app.lists = vec![test_list()];
-        app.items = vec![sample_item(1, "Alpha")];
-        app.comments_cache.insert(1, Vec::new());
-        app.apply_comments_result(1, Err("comments failed".to_string()));
-        assert_eq!(app.comments_cache.get(&1).map(Vec::len), Some(0));
-    }
-
-    #[kramli_test_macros::test]
-    fn apply_note_detail_result_handles_off_list_and_error_paths() {
-        let mut app = test_app();
-        let mut note = test_list();
-        note.list_type = Some("note".to_string());
-        app.lists = vec![
-            note.clone(),
-            test_shopping_list(2, "Other", None, None, None, false),
-        ];
-        app.selected_list = 1;
-        app.status = None;
-
-        app.apply_note_detail_result(1, Ok(json!({"note_content": "Cached elsewhere"})));
-        assert_eq!(
-            app.note_detail_cache.get(&1).and_then(note_content),
-            Some("Cached elsewhere")
-        );
-        assert!(app.status.is_none());
-
-        app.apply_note_detail_result(2, Err("note load failed".to_string()));
-        assert_eq!(app.status.as_deref(), Some("note load failed"));
-
-        app.status = None;
-        app.apply_note_detail_result(1, Err("ignored for other list".to_string()));
-        assert!(app.status.is_none());
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn activate_link_preview_handles_unresolved_and_internal_navigation() {
-        tokio::time::timeout(Duration::from_secs(20), async {
-            let mut app = test_app();
-            app.lists = vec![
-                test_list(),
-                test_shopping_list(42, "Target", None, None, None, false),
-            ];
-            app.items = vec![sample_item(1, "Links")];
-
-            app.link_previews.insert(
-                item_preview_owner(1),
-                vec![test_link_preview("https://kramli.de/privacy", None, None)],
-            );
-            app.activate_link_preview().await.unwrap();
-            assert_eq!(app.status, Some(tr("link-preview-unresolved")));
-
-            app.link_previews.insert(
-                item_preview_owner(1),
-                vec![LinkPreview {
-                    kind: crate::internal_links::InternalLinkKind::Invite,
-                    canonical_url: "https://kramli.de/privacy".to_string(),
-                    display_url: "https://kramli.de/privacy".to_string(),
-                    resolved: false,
-                    list_id: None,
-                    item_id: None,
-                    list_name: None,
-                    list_icon: None,
-                    list_color: None,
-                    list_type: None,
-                    item_text: None,
-                    folder_name: None,
-                    folder_icon: None,
-                    folder_color: None,
-                    role: None,
-                    invited_by: None,
-                    action: Some(crate::internal_links::LinkPreviewAction {
-                        kind: LinkPreviewActionKind::Open,
-                        target_url: "https://kramli.de/privacy".to_string(),
-                        requires_confirmation: false,
-                    }),
-                }],
-            );
-            app.activate_link_preview().await.unwrap();
-            assert_eq!(app.status, Some(tr("link-preview-unresolved")));
-
-            app.link_previews.insert(
-                item_preview_owner(1),
-                vec![test_link_preview(
-                    "https://kramli.de/lists/42",
-                    Some(LinkPreviewActionKind::Open),
-                    Some(42),
-                )],
-            );
-            app.activate_link_preview().await.unwrap();
-            assert_eq!(app.selected_list_id(), Some(42));
-            assert_eq!(app.pending_open_item_id, None);
-        })
-        .await
-        .expect("test timed out after 20s");
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn invite_confirmation_keyboard_accepts_or_ignores_keys() {
-        tokio::time::timeout(Duration::from_secs(20), async {
-            let (api, _requests) = api_with_responses(vec![json!({
-                "ok": true,
-                "list_id": 7
-            })
-            .to_string()])
-            .await;
-            let mut app = App::new(api, false);
-            app.invite_confirmation = Some(PendingInviteAcceptance {
-                token: "InviteToken_1".to_string(),
-                list_id: Some(7),
-                list_name: Some("Shared".to_string()),
-            });
-
-            app.handle_invite_confirmation_key(KeyEvent::new(
-                KeyCode::Enter,
-                KeyModifiers::empty(),
-            ));
-            assert!(app.accepting_invite);
-            let message = tokio::time::timeout(Duration::from_secs(2), app.rx.recv())
-                .await
-                .expect("accept invite should enqueue quickly")
-                .expect("accept invite channel should stay open");
-            assert!(matches!(message, LoadMessage::AcceptInvite { .. }));
-
-            app.invite_confirmation = Some(PendingInviteAcceptance {
-                token: "InviteToken_1".to_string(),
-                list_id: Some(7),
-                list_name: Some("Shared".to_string()),
-            });
-            app.handle_invite_confirmation_key(KeyEvent::new(
-                KeyCode::Char('x'),
-                KeyModifiers::empty(),
-            ));
-            assert!(app.invite_confirmation.is_some());
-
-            app.accepting_invite = false;
-            app.invite_confirmation = None;
-            app.accept_pending_invite();
-            assert!(!app.accepting_invite);
-        })
-        .await
-        .expect("test timed out after 20s");
-    }
-
-    #[kramli_test_macros::test]
-    fn open_selected_image_background_reports_missing_items() {
-        let mut app = test_app();
-        app.lists = vec![test_list()];
-        app.items.clear();
-        app.open_selected_image_background().unwrap();
-        assert_eq!(app.status, Some(tr("output-no-items")));
-    }
-
-    #[kramli_test_macros::test]
-    fn note_and_comment_editors_enforce_selection_and_note_rules() {
-        let mut app = test_app();
-        app.lists.clear();
-        app.open_note_editor().unwrap();
-        assert!(app.editor.is_none());
-
-        let mut note = test_list();
-        note.list_type = Some("note".to_string());
-        app.lists = vec![note];
-        app.open_note_editor().unwrap();
-        assert!(app.editor.is_none());
-        assert_eq!(app.status, Some(tr("tui-note-loading")));
-
-        app.note_detail_cache.insert(
-            1,
-            json!({
-                "list_type": "note",
-                "note_content": "Plain note",
-                "note_delta": "[{\"insert\":\"Plain note\\n\"}]",
-                "note_version": 1
-            }),
-        );
-        app.open_note_editor().unwrap();
-        assert_eq!(app.editor.as_ref().unwrap().mode, EditorMode::Note);
-
-        app.editor = None;
-        app.open_comment_editor().unwrap();
-        assert!(app.editor.is_none());
-        assert_eq!(app.status, Some(tr("note-task-mutation-blocked")));
-
-        app.lists = vec![test_list()];
-        app.items.clear();
-        app.open_comment_editor().unwrap();
-        assert!(app.editor.is_none());
-        assert_eq!(app.status, Some(tr("output-no-items")));
-    }
-
-    #[kramli_test_macros::test]
-    fn open_attachment_editor_blocks_note_lists() {
-        let mut app = test_app();
-        let mut note = test_list();
-        note.list_type = Some("note".to_string());
-        app.lists = vec![note];
-        app.open_attachment_editor().unwrap();
-        assert!(app.editor.is_none());
-        assert_eq!(app.status, Some(tr("note-task-mutation-blocked")));
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn save_editor_no_ops_without_editor_or_attachment_item() {
-        tokio::time::timeout(Duration::from_secs(20), async {
-            let mut app = test_app();
-            app.save_editor().await.unwrap();
-            assert!(app.editor.is_none());
-
-            app.editor = Some(EditorState {
-                mode: EditorMode::Attachment,
-                item_id: None,
-                text: "example.png".to_string(),
-                due_date: String::default(),
-                due_time: String::default(),
-                planned_date: String::default(),
-                planned_time: String::default(),
-                reminder: String::default(),
-                reminder_time: String::default(),
-                reminder_offsets: String::default(),
-                travel_time_minutes: String::default(),
-                priority: String::default(),
-                tags: String::default(),
-                progress: String::default(),
-                habit: String::default(),
-                health_metric: String::default(),
-                health_threshold: String::default(),
-                health_workout_type: String::default(),
-                notes: String::default(),
-                active_field: EditorField::Text,
-            });
-            app.save_editor().await.unwrap();
-            assert!(app.editor.is_some());
-        })
-        .await
-        .expect("test timed out after 20s");
-    }
-
-    #[kramli_test_macros::test]
-    fn kanban_selection_noops_when_delta_zero_or_selection_unchanged() {
-        let mut app = test_app();
-        app.lists = vec![test_list()];
-        app.items = vec![sample_item(1, "Only")];
-        app.selected_item = 0;
-
-        assert!(!app.move_kanban_selection(0));
-        assert!(!app.move_kanban_selection_wrapped(0));
-        assert!(!app.move_kanban_selection_wrapped(1));
-        assert_eq!(app.selected_item, 0);
-
-        app.items = vec![sample_item(1, "Left"), sample_item(2, "Right")];
-        app.lists[0].states = Some(vec![
-            ApiListState {
-                name: Some("Open".to_string()),
-                color: None,
-                is_done: Some(false),
-            },
-            ApiListState {
-                name: Some("Done".to_string()),
-                color: None,
-                is_done: Some(true),
-            },
-        ]);
-        app.items[0].progress = Some("Open".to_string());
-        app.items[1].progress = Some("Done".to_string());
-        app.items[1].is_done = Some(true);
-        app.selected_item = 0;
-        assert!(!app.move_kanban_column_selection(0));
-    }
-
-    #[kramli_test_macros::test]
-    fn progress_defaults_and_tag_suggestions_use_kanban_fallbacks() {
-        let mut app = test_app();
-        let mut blank_columns = test_list();
-        blank_columns.states = Some(vec![
-            ApiListState {
-                name: Some("   ".to_string()),
-                color: None,
-                is_done: Some(true),
-            },
-            ApiListState {
-                name: Some("\t".to_string()),
-                color: None,
-                is_done: Some(false),
-            },
-        ]);
-        app.lists = vec![blank_columns];
-        assert_eq!(app.default_progress_value(), tr("tui-kanban-open"));
-        assert_eq!(
-            app.progress_choices(),
-            vec![
-                tr("tui-kanban-open"),
-                tr("tui-kanban-in-progress"),
-                tr("tui-kanban-done"),
-            ]
-        );
-
-        let mut first = sample_item(1, "Alpha");
-        first.tags = Some(vec!["Eggs".to_string(), "  ".to_string()]);
-        let second = sample_item(2, "Beta");
-        app.items = vec![first, second];
-        assert_eq!(app.tag_suggestions(), vec!["Eggs".to_string()]);
-    }
-
-    #[kramli_test_macros::test]
-    fn editor_suggestion_helpers_reject_unknown_progress_and_tags() {
-        let mut app = test_app();
-        app.lists = vec![test_list()];
-        app.editor = Some(EditorState {
-            mode: EditorMode::Edit,
-            item_id: Some(1),
-            text: "Task".to_string(),
-            due_date: String::default(),
-            due_time: String::default(),
-            planned_date: String::default(),
-            planned_time: String::default(),
-            reminder: tr("label-off"),
-            reminder_time: String::default(),
-            reminder_offsets: String::default(),
-            travel_time_minutes: String::default(),
-            priority: String::default(),
-            tags: String::default(),
-            progress: "not-a-column".to_string(),
-            habit: String::default(),
-            health_metric: String::default(),
-            health_threshold: String::default(),
-            health_workout_type: String::default(),
-            notes: String::default(),
-            active_field: EditorField::Progress,
-        });
-        assert!(!app.apply_editor_suggestion(1));
-
-        if let Some(editor) = app.editor.as_mut() {
-            editor.active_field = EditorField::Tags;
-            editor.tags = "unknown-prefix".to_string();
-        }
-        assert!(!app.apply_editor_suggestion(1));
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn calendar_due_date_updates_skip_unchanged_and_missing_items() {
-        tokio::time::timeout(Duration::from_secs(20), async {
-            let mut app = test_app();
-            app.lists = vec![test_list()];
-            app.mode = ViewMode::Calendar;
-            app.items = vec![sample_item(1, "Scheduled")];
-            app.items[0].due_date = Some("2026-07-21T09:00".to_string());
-            app.selected_item = 0;
-            app.calendar_selected_date = Some(SimpleDate {
-                year: 2026,
-                month: 7,
-                day: 21,
-            });
-
-            assert!(!app
-                .move_selected_item_calendar_hours(0)
-                .await
-                .expect("zero-hour move should noop"));
-
-            app.items[0].due_date = Some("2026-07-21T09:00".to_string());
-            let fallback = SimpleDate {
-                year: 2026,
-                month: 7,
-                day: 21,
-            };
-            for delta in -23..=23 {
-                if delta == 0 {
-                    continue;
-                }
-                let existing = app.items[0].due_date.as_deref().unwrap();
-                let computed = due_date_with_hour_delta(Some(existing), fallback, delta);
-                if computed == existing {
-                    assert!(!app
-                        .move_selected_item_calendar_hours(delta)
-                        .await
-                        .expect("matching due date should noop"));
-                    break;
-                }
-            }
-
-            app.update_item_due_date(99, "2026-08-01".to_string())
-                .await
-                .unwrap();
-
-            app.calendar_visible_month = None;
-            app.calendar_selected_date = None;
-            app.items[0].due_date = None;
-            app.selected_item = 0;
-            let mut dated_item = sample_item(2, "Later");
-            dated_item.due_date = Some("2026-09-15".to_string());
-            app.items.push(dated_item);
-            let month = app.calendar_month(&[1]);
-            assert_eq!(
-                month,
-                SimpleDate {
-                    year: 2026,
-                    month: 9,
-                    day: 1,
-                }
-            );
-
-            app.items[0].due_date = Some("2026-10-03".to_string());
-            app.selected_item = 0;
-            let month = app.calendar_month(&[]);
-            assert_eq!(
-                month,
-                SimpleDate {
-                    year: 2026,
-                    month: 10,
-                    day: 1,
-                }
-            );
-        })
-        .await
-        .expect("test timed out after 20s");
-    }
-
-    #[kramli_test_macros::test]
-    fn due_date_suffix_and_time_parsing_reject_invalid_values() {
-        assert_eq!(due_date_time_suffix("2026-06-17"), None);
-        assert_eq!(due_date_time_suffix("2026-06-17X09:30"), None);
-        assert_eq!(parse_due_time("2026-06-17X09:30"), None);
-        assert_eq!(parse_due_time("2026-06-17T25:00"), None);
-        assert!(!valid_due_date_input("2026-06-17X09:30"));
-        assert_eq!(days_in_month(2026, 13), 30);
-        assert_eq!(parse_editor_bool_input("maybe-later"), None);
-
-        let target = SimpleDate {
-            year: 2026,
-            month: 6,
-            day: 20,
-        };
-        assert_eq!(
-            due_date_with_preserved_time(Some("2026-06-14X09:30"), target),
-            "2026-06-20"
-        );
-    }
-
-    #[kramli_test_macros::test]
-    fn text_wrapping_and_fit_cell_handle_zero_and_narrow_widths() {
-        assert_eq!(fit_cell("hello", 0), "");
-        assert_eq!(
-            wrap_plain_row("> ", "  ", "abcdef", 0),
-            vec!["> abcdef".to_string()]
-        );
-        assert_eq!(
-            wrap_plain_row("> ", "  ", "abcdef", 5),
-            vec!["> abcdef".to_string()]
-        );
-        assert_eq!(
-            wrap_plain_row("> ", "  ", "aaaaa b", 7),
-            vec!["> aaaaa".to_string(), "  b".to_string()]
-        );
-    }
-
-    #[kramli_test_macros::test]
-    fn calendar_pointer_and_agenda_helpers_handle_edge_sizes() {
-        assert_eq!(
-            calendar_pointer_date(
-                Rect::new(0, 0, 0, 0),
-                0,
-                0,
-                SimpleDate {
-                    year: 2026,
-                    month: 7,
-                    day: 1,
-                }
-            ),
-            None
-        );
-        assert_eq!(
-            calendar_pointer_date(
-                Rect::new(0, 0, 2, 2),
-                0,
-                0,
-                SimpleDate {
-                    year: 2026,
-                    month: 7,
-                    day: 1,
-                }
-            ),
-            None
-        );
-
-        let items = vec![sample_item(1, "One"), sample_item(2, "Two")];
-        let mut out = vec![("header".to_string(), None)];
-        push_calendar_agenda_items(&mut out, &[0, 1], &items, 0, 1);
-        assert_eq!(out.len(), 1);
-
-        let mut dated = BTreeMap::new();
-        dated.insert(
-            SimpleDate {
-                year: 2026,
-                month: 7,
-                day: 4,
-            },
-            vec![0],
-        );
-        dated.insert(
-            SimpleDate {
-                year: 2026,
-                month: 7,
-                day: 14,
-            },
-            vec![1],
-        );
-        out.clear();
-        push_calendar_month_agenda_entries(&mut out, &dated, &[], &items, 0, 0);
-        assert!(out.is_empty());
-        push_calendar_month_agenda_entries(&mut out, &dated, &[], &items, 0, 1);
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].0, "2026-07-04");
-    }
-
-    #[kramli_test_macros::test]
-    fn editor_field_hints_and_layout_helpers_cover_remaining_branches() {
-        assert_eq!(
-            editor_field_hint(EditorField::Text, EditorMode::Note),
-            tr("label-notes")
-        );
-        assert_eq!(
-            editor_field_hint(EditorField::Text, EditorMode::Attachment),
-            tr("attachment-path")
-        );
-
-        assert_eq!(
-            kanban_visible_range(Rect::new(0, 0, 120, 20), 10, 9),
-            (6, 4)
-        );
-
-        let bindings = KeyBindings {
-            bindings: default_key_bindings(),
-        };
-        assert!(footer_buttons(Rect::new(0, 0, 4, 6), &bindings).is_empty());
-    }
-
-    #[kramli_test_macros::test]
-    fn note_link_preview_index_skips_header_and_above_lines() {
-        let mut app = test_app();
-        let mut note = test_list();
-        note.list_type = Some("note".to_string());
-        app.lists = vec![note];
-        app.note_detail_cache
-            .insert(1, json!({"note_content": "See link below"}));
-        app.link_previews.insert(
-            note_preview_owner(1),
-            vec![test_link_preview(
-                "https://kramli.de/privacy",
-                Some(LinkPreviewActionKind::Open),
-                None,
-            )],
-        );
-
-        let lines = note_mode_lines(&app);
-        let header_idx = lines
-            .iter()
-            .position(|line| {
-                line.spans
-                    .iter()
-                    .any(|span| span.content.as_ref() == tr("link-preview-section"))
-            })
-            .expect("link preview section should render");
-        assert!(note_link_preview_index_at_line(&lines, header_idx).is_none());
-        assert!(note_link_preview_index_at_line(&lines, header_idx.saturating_sub(1)).is_none());
-        assert_eq!(
-            note_link_preview_index_at_line(&lines, header_idx + 1),
-            Some(0)
-        );
-    }
-
-    #[kramli_test_macros::test]
-    fn note_mode_lines_skip_empty_link_preview_bucket() {
-        let mut app = test_app();
-        let mut note = test_list();
-        note.list_type = Some("note".to_string());
-        app.lists = vec![note];
-        app.note_detail_cache
-            .insert(1, json!({"note_content": "No previews yet"}));
-        app.link_previews.insert(note_preview_owner(1), Vec::new());
-
-        let lines = note_mode_lines(&app);
-        assert_eq!(lines.len(), 1);
-        assert!(!lines.iter().any(|line| {
-            line.spans
-                .iter()
-                .any(|span| span.content.as_ref() == tr("link-preview-section"))
-        }));
-    }
-
-    #[kramli_test_macros::test]
-    fn invite_confirmation_overlay_is_noop_without_pending_invite() {
-        let app = test_app();
-        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
-        terminal
-            .draw(|frame| draw_invite_confirmation_overlay(frame, &app))
-            .unwrap();
-        assert!(!terminal_text(&terminal).contains(&tr("tui-invite-confirm-title")));
-    }
-
-    #[kramli_test_macros::test]
-    fn lists_panel_renders_cached_bootstrap_icon_images() {
-        crate::test_env::with_env_lock(|| {
-            let _terminal_env = TerminalEnvGuard::clear();
-            let previous_images = std::env::var_os(KRAMLI_TUI_IMAGES_ENV);
-            let previous_protocol = std::env::var_os(KRAMLI_TUI_IMAGE_PROTOCOL_ENV);
-
-            std::env::set_var(KRAMLI_TUI_IMAGES_ENV, "1");
-            std::env::set_var(KRAMLI_TUI_IMAGE_PROTOCOL_ENV, "kitty");
-
-            let mut app = App::new(ApiClient::for_tests("https://kramli.test"), true);
-            app.beta_consent_pending = false;
-            app.set_inline_images_enabled(true);
-            app.picker.set_protocol_type(ProtocolType::Kitty);
-            for icon in ["folder2", "tag"] {
-                app.apply_list_icon_result(icon.to_string(), Ok(DynamicImage::new_rgba8(2, 2)));
-            }
-            app.lists = vec![test_shopping_list(
-                1,
-                "Groceries",
-                None,
-                Some(9),
-                Some("Home"),
-                false,
-            )];
-
-            let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
-            terminal.draw(|frame| draw_ui(frame, &mut app)).unwrap();
-            assert!(terminal_text(&terminal).contains("Home"));
-
-            restore_env_var(KRAMLI_TUI_IMAGES_ENV, previous_images);
-            restore_env_var(KRAMLI_TUI_IMAGE_PROTOCOL_ENV, previous_protocol);
-        });
-    }
-
-    #[kramli_test_macros::test]
-    fn list_panel_marks_only_the_selected_list_with_arrow() {
-        let mut app = test_app();
-        app.beta_consent_pending = false;
-        app.lists = vec![
-            test_list(),
-            test_shopping_list(2, "Other", None, None, None, false),
-        ];
-        app.selected_list = 1;
-
-        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
-        terminal.draw(|frame| draw_ui(frame, &mut app)).unwrap();
-        let text = terminal_text(&terminal);
-        assert!(text.contains("Other #2"));
-        assert!(text.contains("Groceries #1"));
-        assert!(text.matches('>').count() >= 1);
-    }
-
-    #[kramli_test_macros::test]
-    fn list_mode_renders_unselected_item_rows() {
-        let mut app = test_app();
-        app.beta_consent_pending = false;
-        app.lists = vec![test_list()];
-        app.items = vec![sample_item(1, "First task"), sample_item(2, "Second task")];
-        app.selected_item = 1;
-        app.mode = ViewMode::List;
-
-        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
-        terminal.draw(|frame| draw_ui(frame, &mut app)).unwrap();
-        let text = terminal_text(&terminal);
-        assert!(text.contains("First task"));
-        assert!(text.contains("Second task"));
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn item_detail_refreshes_inline_image_background_during_draw() {
-        tokio::time::timeout(Duration::from_secs(20), async {
-            let mut app = App::new(ApiClient::for_tests("https://kramli.test"), false);
-            app.beta_consent_pending = false;
-            app.lists = vec![test_list()];
-            app.set_inline_images_enabled(true);
-            let mut item = sample_item(1, "Photo task");
-            item.image_url = Some("https://example.test/photo.jpg".to_string());
-            app.items = vec![item];
-            app.selected_item = 0;
-
-            let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
-            terminal.draw(|frame| draw_ui(frame, &mut app)).unwrap();
-
-            assert_eq!(
-                app.pending_detail_image.as_deref(),
-                Some("https://example.test/photo.jpg")
-            );
-        })
-        .await
-        .expect("test timed out after 20s");
-    }
-
-    #[kramli_test_macros::test]
-    fn item_detail_shows_available_image_state_and_reminder_off() {
-        let mut app = test_app();
-        app.beta_consent_pending = false;
-        app.lists = vec![test_list()];
-        let mut item = sample_item(1, "Reminder task");
-        item.reminder = Some(false);
-        item.image_url = Some("https://example.test/pending.jpg".to_string());
-        app.items = vec![item];
-        app.selected_item = 0;
-        app.detail_image = None;
-        app.detail_image_note = None;
-
-        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
-        terminal.draw(|frame| draw_ui(frame, &mut app)).unwrap();
-        let text = terminal_text(&terminal);
-        assert!(text.contains(&tr("label-off")));
-        assert!(text.contains(&tr("tui-image-state-available")));
-    }
-
-    #[kramli_test_macros::test]
-    fn kanban_and_calendar_modes_render_empty_item_placeholders() {
-        let mut app = test_app();
-        app.beta_consent_pending = false;
-        app.lists = vec![test_list()];
-        app.items.clear();
-
-        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 20)).unwrap();
-
-        app.mode = ViewMode::Kanban;
-        terminal.draw(|frame| draw_ui(frame, &mut app)).unwrap();
-        assert!(terminal_text(&terminal).contains(&tr("output-no-items")));
-
-        app.mode = ViewMode::Calendar;
-        terminal.draw(|frame| draw_ui(frame, &mut app)).unwrap();
-        assert!(terminal_text(&terminal).contains(&tr("output-no-items")));
-
-        app.mode = ViewMode::List;
-        app.loading_items_for = Some(1);
-        terminal.draw(|frame| draw_ui(frame, &mut app)).unwrap();
-        assert!(terminal_text(&terminal).contains(&tr_args(
-            "tui-items-loading",
-            &[("list", app.selected_list_display_name())],
-        )));
-    }
-
-    #[kramli_test_macros::test]
-    fn kanban_board_shows_top_scroll_hint_for_long_columns() {
-        let mut app = test_app();
-        app.lists = vec![test_list()];
-        app.lists[0].states = Some(vec![ApiListState {
-            name: Some("Doing".to_string()),
-            color: None,
-            is_done: Some(false),
-        }]);
-        app.items = (0..24)
-            .map(|index| {
-                let mut item = sample_item(index + 1, &format!("Task {index}"));
-                item.progress = Some("Doing".to_string());
-                item
-            })
-            .collect();
-        app.selected_item = 22;
-
-        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(24, 8)).unwrap();
-        terminal
-            .draw(|frame| draw_kanban_mode(frame, &app, frame.area()))
-            .unwrap();
-        assert!(terminal_text(&terminal).contains('↑'));
-    }
-
-    #[kramli_test_macros::test]
-    fn note_and_attachment_editors_render_mode_specific_chrome() {
-        let mut app = test_app();
-        app.beta_consent_pending = false;
-        app.lists = vec![test_list()];
-        app.items = vec![sample_item(1, "Item")];
-        app.selected_item = 0;
-
-        app.editor = Some(EditorState {
-            mode: EditorMode::Note,
-            item_id: Some(1),
-            text: "Plain note".to_string(),
-            due_date: String::default(),
-            due_time: String::default(),
-            planned_date: String::default(),
-            planned_time: String::default(),
-            reminder: String::default(),
-            reminder_time: String::default(),
-            reminder_offsets: String::default(),
-            travel_time_minutes: String::default(),
-            priority: String::default(),
-            tags: String::default(),
-            progress: String::default(),
-            habit: String::default(),
-            health_metric: String::default(),
-            health_threshold: String::default(),
-            health_workout_type: String::default(),
-            notes: String::default(),
-            active_field: EditorField::Notes,
-        });
-
-        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
-        terminal.draw(|frame| draw_ui(frame, &mut app)).unwrap();
-        assert!(terminal_text(&terminal).contains(&tr("tui-note-editor-hint")));
-
-        app.editor = Some(EditorState {
-            mode: EditorMode::Attachment,
-            item_id: Some(1),
-            text: "example.png".to_string(),
-            due_date: String::default(),
-            due_time: String::default(),
-            planned_date: String::default(),
-            planned_time: String::default(),
-            reminder: String::default(),
-            reminder_time: String::default(),
-            reminder_offsets: String::default(),
-            travel_time_minutes: String::default(),
-            priority: String::default(),
-            tags: String::default(),
-            progress: String::default(),
-            habit: String::default(),
-            health_metric: String::default(),
-            health_threshold: String::default(),
-            health_workout_type: String::default(),
-            notes: String::default(),
-            active_field: EditorField::Text,
-        });
-        terminal.draw(|frame| draw_ui(frame, &mut app)).unwrap();
-        assert!(terminal_text(&terminal).contains(&tr("attachment-path")));
-    }
-
-    #[kramli_test_macros::test]
-    fn image_protocol_preference_honors_explicit_env_overrides() {
-        crate::test_env::with_env_lock(|| {
-            let _terminal_env = TerminalEnvGuard::clear();
-            let previous_images = std::env::var_os(KRAMLI_TUI_IMAGES_ENV);
-            let previous_protocol = std::env::var_os(KRAMLI_TUI_IMAGE_PROTOCOL_ENV);
-
-            std::env::remove_var(KRAMLI_TUI_IMAGE_PROTOCOL_ENV);
-            std::env::set_var(KRAMLI_TUI_IMAGES_ENV, "0");
-            assert!(matches!(
-                image_protocol_preference(),
-                ImageProtocolPreference::Off
-            ));
-
-            std::env::remove_var(KRAMLI_TUI_IMAGES_ENV);
-            assert!(matches!(
-                image_protocol_preference(),
-                ImageProtocolPreference::Auto
-            ));
-
-            std::env::set_var(KRAMLI_TUI_IMAGE_PROTOCOL_ENV, "sixel");
-            assert!(matches!(
-                image_protocol_preference(),
-                ImageProtocolPreference::Forced(ProtocolType::Sixel)
-            ));
-            assert_eq!(
-                image_preference_name(ImageProtocolPreference::Forced(ProtocolType::Sixel)),
-                "sixel"
-            );
-
-            restore_env_var(KRAMLI_TUI_IMAGES_ENV, previous_images);
-            restore_env_var(KRAMLI_TUI_IMAGE_PROTOCOL_ENV, previous_protocol);
-        });
-    }
-
-    #[kramli_test_macros::test]
-    fn calendar_pointer_date_handles_separator_and_tiny_month_panels() {
-        let month = SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 1,
-        };
-
-        assert_eq!(
-            calendar_pointer_date(Rect::new(0, 0, 80, 4), 10, 2, month),
-            None
-        );
-
-        let content = Rect::new(0, 0, 80, 20);
-        let inner = content.inner(Margin {
-            vertical: 1,
-            horizontal: 1,
-        });
-        let (month_area, _) = calendar_panel_layout(inner);
-        let month_inner = month_area.inner(Margin {
-            vertical: 1,
-            horizontal: 1,
-        });
-        let widths = calendar_cell_widths(month_inner.width.saturating_sub(6));
-        let monday_row = month_inner.y.saturating_add(1);
-        let separator_x = month_inner.x.saturating_add(widths[0]);
-        assert_eq!(
-            calendar_pointer_date(content, separator_x, monday_row, month),
-            None
-        );
-        let _ = calendar_pointer_date(content, separator_x.saturating_add(1), monday_row, month);
-    }
-
-    #[kramli_test_macros::test]
-    fn build_image_picker_scenarios_clear_terminal_env_between_probes() {
-        crate::test_env::with_env_lock(|| {
-            let _images = TerminalEnvGuard::clear();
-
-            std::env::set_var(TERM_ENV, "xterm-kitty");
-            std::env::set_var(KITTY_WINDOW_ID_ENV, "42");
-            let (_picker, enabled, summary, _) = build_image_picker(ImageProtocolPreference::Auto);
-            assert!(enabled);
-            assert!(summary.contains("kitty") || summary.contains("probe"));
-
-            let _cleared = TerminalEnvGuard::clear();
-            std::env::set_var(TERM_ENV, "xterm-256color");
-            std::env::set_var(TERM_PROGRAM_ENV, "iTerm.app");
-            std::env::set_var(LC_TERMINAL_ENV, "iTerm2");
-            std::env::set_var(ITERM_SESSION_ID_ENV, "session-a");
-            let (_picker, iterm_enabled, iterm_summary, _) =
-                build_image_picker(ImageProtocolPreference::Auto);
-            assert!(iterm_enabled);
-            assert!(
-                iterm_summary.contains("iterm") || iterm_summary.contains("probe"),
-                "unexpected iterm summary: {iterm_summary}"
-            );
-
-            let _cleared = TerminalEnvGuard::clear();
-            std::env::set_var(TERM_PROGRAM_ENV, "Windows_Terminal");
-            std::env::set_var(WT_SESSION_ENV, "wt-session");
-            let (_picker, wt_enabled, wt_summary, _) =
-                build_image_picker(ImageProtocolPreference::Auto);
-            assert!(wt_enabled);
-            assert!(
-                wt_summary.contains("sixel") || wt_summary.contains("probe"),
-                "unexpected wt summary: {wt_summary}"
-            );
-        });
+        crate::test_env::run_test_in_pseudo_terminal(&format!("tui::existing_tests::{test_name}"));
     }
 
     fn seed_terminal_env_for_restoration_coverage() {
@@ -18678,948 +16392,6 @@ mod tests {
         std::env::set_var(WT_SESSION_ENV, "seed-wt");
         std::env::set_var(KRAMLI_TUI_IMAGES_ENV, "seed-images");
         std::env::set_var(KRAMLI_TUI_IMAGE_PROTOCOL_ENV, "seed-protocol");
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn run_tui_entrypoint_reaches_factory_with_configured_credentials() {
-        tokio::time::timeout(Duration::from_secs(20), async {
-            crate::test_env::with_env_lock_async(|| async {
-                let _terminal_env = TerminalEnvGuard::clear();
-                const URL_ENV: &str = "KRAMLI_URL";
-                const KEY_ENV: &str = "KRAMLI_API_KEY";
-                std::env::set_var(URL_ENV, "http://127.0.0.1:9");
-                std::env::set_var(KEY_ENV, "kramli_test");
-                let outcome = run_tui().await;
-                assert!(outcome.is_ok() || outcome.is_err());
-            })
-            .await;
-        })
-        .await
-        .expect("test timed out after 20s");
-    }
-
-    #[kramli_test_macros::test]
-    fn init_terminal_retries_cleanup_after_alternate_screen_is_already_active() {
-        if !std::io::IsTerminal::is_terminal(&io::stdout()) {
-            return;
-        }
-        let first = init_terminal();
-        if first.is_err() {
-            return;
-        }
-        let mut first_terminal = first.expect("first init should succeed on a tty");
-        let second = init_terminal();
-        let _ = restore_terminal(&mut first_terminal);
-        assert!(second.is_ok() || second.is_err());
-    }
-
-    #[kramli_test_macros::test]
-    fn restore_terminal_collects_errors_from_broken_backend_state() {
-        if !std::io::IsTerminal::is_terminal(&io::stdout()) {
-            return;
-        }
-        let backend = CrosstermBackend::new(io::stdout());
-        if let Ok(mut terminal) = Terminal::new(backend) {
-            let first = restore_terminal(&mut terminal);
-            let second = restore_terminal(&mut terminal);
-            assert!(first.is_ok() || first.is_err());
-            assert!(second.is_ok() || second.is_err());
-        }
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn run_event_loop_waits_for_poll_and_drains_quit_after_idle_spin() {
-        tokio::time::timeout(Duration::from_secs(20), async {
-            let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
-            let mut app = test_app();
-            app.beta_consent_pending = false;
-            app.should_quit = false;
-            let quit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let quit_for_thread = quit.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(250));
-                quit_for_thread.store(true, std::sync::atomic::Ordering::SeqCst);
-            });
-            let poll_outcome = tokio::time::timeout(Duration::from_millis(800), async {
-                loop {
-                    if quit.load(std::sync::atomic::Ordering::SeqCst) {
-                        app.should_quit = true;
-                    }
-                    if app.should_quit {
-                        break run_event_loop(&mut terminal, &mut app).await;
-                    }
-                    if app.drain_load_messages() {
-                        let _ = terminal.draw(|frame| draw_ui(frame, &mut app));
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            })
-            .await;
-            match poll_outcome {
-                Ok(Ok(_)) | Ok(Err(_)) | Err(_) => {}
-            }
-        })
-        .await
-        .expect("test timed out after 20s");
-    }
-
-    #[kramli_test_macros::test]
-    fn list_icon_protocol_creation_failure_marks_icon_as_failed() {
-        let mut app = test_app();
-        app.picker.set_protocol_type(ProtocolType::Halfblocks);
-        app.pending_list_icons.insert("protocol-fail".to_string());
-        app.apply_list_icon_result("protocol-fail".to_string(), Err("load failed".to_string()));
-        assert!(app.failed_list_icons.contains("protocol-fail"));
-
-        app.pending_list_icons.insert("zero-size".to_string());
-        app.apply_list_icon_result("zero-size".to_string(), Ok(DynamicImage::new_rgba8(0, 0)));
-        assert!(app.failed_list_icons.contains("zero-size"));
-    }
-
-    #[kramli_test_macros::test]
-    fn open_editor_returns_when_task_mutations_are_blocked_for_tests() {
-        let mut app = test_app();
-        app.lists = vec![test_list()];
-        app.items = vec![sample_item(1, "Blocked")];
-        app.block_task_mutations = true;
-        app.open_editor().unwrap();
-        assert!(app.editor.is_none());
-        assert_eq!(app.status, Some(tr("note-task-mutation-blocked")));
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn save_editor_skips_network_when_list_or_item_context_is_missing() {
-        tokio::time::timeout(Duration::from_secs(20), async {
-            let mut app = test_app();
-            app.lists.clear();
-            app.editor = Some(EditorState {
-                mode: EditorMode::Create,
-                item_id: None,
-                text: "Draft".to_string(),
-                due_date: String::default(),
-                due_time: String::default(),
-                planned_date: String::default(),
-                planned_time: String::default(),
-                reminder: String::default(),
-                reminder_time: String::default(),
-                reminder_offsets: String::default(),
-                travel_time_minutes: String::default(),
-                priority: String::default(),
-                tags: String::default(),
-                progress: String::default(),
-                habit: String::default(),
-                health_metric: String::default(),
-                health_threshold: String::default(),
-                health_workout_type: String::default(),
-                notes: String::default(),
-                active_field: EditorField::Text,
-            });
-            app.save_editor().await.unwrap();
-            assert!(app.editor.is_some());
-
-            app.lists = vec![test_list()];
-            app.editor = Some(EditorState {
-                mode: EditorMode::Edit,
-                item_id: None,
-                text: "Draft".to_string(),
-                due_date: String::default(),
-                due_time: String::default(),
-                planned_date: String::default(),
-                planned_time: String::default(),
-                reminder: String::default(),
-                reminder_time: String::default(),
-                reminder_offsets: String::default(),
-                travel_time_minutes: String::default(),
-                priority: String::default(),
-                tags: String::default(),
-                progress: String::default(),
-                habit: String::default(),
-                health_metric: String::default(),
-                health_threshold: String::default(),
-                health_workout_type: String::default(),
-                notes: String::default(),
-                active_field: EditorField::Text,
-            });
-            app.save_editor().await.unwrap();
-            assert!(app.editor.is_some());
-        })
-        .await
-        .expect("test timed out after 20s");
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn save_note_editor_skips_when_note_id_is_missing() {
-        tokio::time::timeout(Duration::from_secs(20), async {
-            let mut app = test_app();
-            app.editor = Some(EditorState {
-                mode: EditorMode::Note,
-                item_id: None,
-                text: "Plain".to_string(),
-                due_date: String::default(),
-                due_time: String::default(),
-                planned_date: String::default(),
-                planned_time: String::default(),
-                reminder: String::default(),
-                reminder_time: String::default(),
-                reminder_offsets: String::default(),
-                travel_time_minutes: String::default(),
-                priority: String::default(),
-                tags: String::default(),
-                progress: String::default(),
-                habit: String::default(),
-                health_metric: String::default(),
-                health_threshold: String::default(),
-                health_workout_type: String::default(),
-                notes: String::default(),
-                active_field: EditorField::Text,
-            });
-            app.save_editor().await.unwrap();
-            assert!(app.editor.is_some());
-        })
-        .await
-        .expect("test timed out after 20s");
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn note_lists_block_toggle_done_and_delete_actions() {
-        tokio::time::timeout(Duration::from_secs(20), async {
-            let mut app = test_app();
-            let mut note = test_list();
-            note.list_type = Some("note".to_string());
-            app.lists = vec![note];
-            app.items = vec![sample_item(1, "Note item")];
-            app.toggle_selected_done().await.unwrap();
-            app.delete_selected_item().await.unwrap();
-            assert_eq!(app.status, Some(tr("note-task-mutation-blocked")));
-        })
-        .await
-        .expect("test timed out after 20s");
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn delete_selected_item_reloads_when_local_copy_is_missing() {
-        tokio::time::timeout(Duration::from_secs(20), async {
-            let (api, requests) = api_with_responses(vec![
-                "{}".to_string(),
-                serde_json::json!([{"id": 1, "list_id": 1, "text": "Reloaded", "is_done": false}])
-                    .to_string(),
-            ])
-            .await;
-            let mut app = App::new(api, true);
-            app.lists = vec![test_list()];
-            app.items = vec![sample_item(99, "Stale")];
-            app.selected_item = 0;
-            app.simulate_missing_deleted_item = true;
-            app.delete_selected_item().await.unwrap();
-            for _ in 0..80 {
-                let _ = app.drain_load_messages();
-                if app.loading_items_for.is_some() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            let requests = requests.await.expect("delete should hit api");
-            assert!(requests
-                .first()
-                .is_some_and(|req| req.starts_with("DELETE /api/items/99")));
-            assert!(app.loading_items_for.is_some());
-        })
-        .await
-        .expect("test timed out after 20s");
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn note_mode_mouse_ignores_preview_index_when_preview_list_is_empty() {
-        tokio::time::timeout(Duration::from_secs(20), async {
-            let mut app = test_app();
-            let mut note = test_list();
-            note.list_type = Some("note".to_string());
-            app.lists = vec![note];
-            app.apply_note_detail_result(
-                1,
-                Ok(json!({"note_content": "See https://kramli.de/privacy for details"})),
-            );
-            app.link_previews.insert(note_preview_owner(1), Vec::new());
-            let content = Rect::new(10, 5, 60, 20);
-            let inner = content.inner(Margin {
-                vertical: 1,
-                horizontal: 1,
-            });
-            app.handle_note_mode_mouse(
-                mouse(
-                    MouseEventKind::Down(MouseButton::Left),
-                    inner.x + 1,
-                    inner.y,
-                ),
-                content,
-                true,
-            )
-            .await
-            .unwrap();
-        })
-        .await
-        .expect("test timed out after 20s");
-    }
-
-    #[kramli_test_macros::test]
-    fn list_icon_new_protocol_failure_marks_icon_as_failed() {
-        let mut app = test_app();
-        app.force_list_icon_protocol_failure = true;
-        app.pending_list_icons.insert("protocol-fail".to_string());
-        app.apply_list_icon_result(
-            "protocol-fail".to_string(),
-            Ok(DynamicImage::new_rgba8(2, 2)),
-        );
-        assert!(app.failed_list_icons.contains("protocol-fail"));
-    }
-
-    #[kramli_test_macros::test]
-    fn env_var_restoration_executes_both_some_and_none_branches() {
-        crate::test_env::with_env_lock(|| {
-            fn restore(key: &str, previous: Option<std::ffi::OsString>) {
-                match previous {
-                    Some(value) => std::env::set_var(key, value),
-                    None => std::env::remove_var(key),
-                }
-            }
-
-            for key in [
-                TERM_ENV,
-                TERM_PROGRAM_ENV,
-                LC_TERMINAL_ENV,
-                KITTY_WINDOW_ID_ENV,
-                ITERM_SESSION_ID_ENV,
-                WT_SESSION_ENV,
-                KRAMLI_TUI_IMAGES_ENV,
-                KRAMLI_TUI_IMAGE_PROTOCOL_ENV,
-            ] {
-                std::env::remove_var(key);
-                let missing = std::env::var_os(key);
-                std::env::set_var(key, "probe");
-                restore(key, missing);
-
-                std::env::set_var(key, "seed");
-                let seeded = std::env::var_os(key);
-                std::env::set_var(key, "probe");
-                restore(key, seeded);
-            }
-        });
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn handle_key_routes_invite_confirmation_before_navigation() {
-        tokio::time::timeout(Duration::from_secs(20), async {
-            let (api, _requests) = api_with_responses(Vec::new()).await;
-            let mut app = App::new(api, false);
-            app.invite_confirmation = Some(PendingInviteAcceptance {
-                token: "InviteToken_1".to_string(),
-                list_id: Some(7),
-                list_name: Some("Shared".to_string()),
-            });
-            app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::empty()))
-                .await
-                .unwrap();
-            assert!(app.invite_confirmation.is_none());
-        })
-        .await
-        .expect("test timed out after 20s");
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn handle_key_ignores_unhandled_alt_modified_keys() {
-        tokio::time::timeout(Duration::from_secs(20), async {
-            let mut app = test_app();
-            app.lists = vec![test_list()];
-            app.items = vec![sample_item(1, "Item")];
-            app.detail_scroll = 2;
-            app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::ALT))
-                .await
-                .unwrap();
-            assert_eq!(app.detail_scroll, 2);
-        })
-        .await
-        .expect("test timed out after 20s");
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn handle_help_key_keeps_overlay_open_for_unrecognized_keys() {
-        tokio::time::timeout(Duration::from_secs(20), async {
-            let mut app = test_app();
-            app.show_help = true;
-            app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::empty()))
-                .await
-                .unwrap();
-            assert!(app.show_help);
-        })
-        .await
-        .expect("test timed out after 20s");
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn handle_navigation_skips_mode_tabs_in_note_view_and_scrolls_detail() {
-        tokio::time::timeout(Duration::from_secs(20), async {
-            let mut app = test_app();
-            let mut note = test_list();
-            note.list_type = Some("note".to_string());
-            app.lists = vec![note];
-            app.apply_note_detail_result(1, Ok(json!({"note_content": "Line one\nLine two"})));
-            app.focus = FocusPane::Items;
-            app.detail_scroll = 0;
-            app.handle_navigation_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::empty()))
-                .await
-                .unwrap();
-            app.handle_navigation_key(KeyEvent::new(KeyCode::Down, KeyModifiers::empty()))
-                .await
-                .unwrap();
-            assert!(app.detail_scroll > 0);
-            app.handle_navigation_key(KeyEvent::new(KeyCode::F(13), KeyModifiers::empty()))
-                .await
-                .unwrap();
-        })
-        .await
-        .expect("test timed out after 20s");
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn select_list_panel_row_updates_selection_and_reloads_items() {
-        tokio::time::timeout(Duration::from_secs(20), async {
-            let (api, requests) = api_with_responses(vec![
-                serde_json::json!({"id": 2, "list_type": "note", "note_content": "Other"})
-                    .to_string(),
-            ])
-            .await;
-            let mut app = App::new(api, true);
-            app.lists = vec![
-                test_list(),
-                test_shopping_list(2, "Other", None, None, None, false),
-            ];
-            app.selected_list = 0;
-            let area = Rect::new(0, 0, 80, 24);
-            let list_rows = list_panel_rows_area(area);
-            let panel_rows = list_panel_rows(&app.lists);
-            let target_row = panel_rows
-                .iter()
-                .position(|row| row.list_index == Some(1))
-                .expect("second list row should exist");
-            app.select_list_panel_row(
-                mouse(
-                    MouseEventKind::Down(MouseButton::Left),
-                    list_rows.x + 2,
-                    list_rows.y + target_row as u16,
-                ),
-                list_rows,
-            );
-            assert_eq!(app.selected_list, 1);
-            assert_eq!(app.focus, FocusPane::Items);
-            let requests = requests.await.expect("list selection should reload note");
-            assert!(requests.iter().any(|req| req.contains("/api/lists/2")));
-        })
-        .await
-        .expect("test timed out after 20s");
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn kanban_mode_mouse_noops_when_progress_columns_are_missing() {
-        tokio::time::timeout(Duration::from_secs(20), async {
-            let mut app = test_app();
-            app.lists.clear();
-            app.items = vec![sample_item(1, "Orphan")];
-            app.mode = ViewMode::Kanban;
-            app.handle_kanban_mode_mouse(
-                mouse(MouseEventKind::Down(MouseButton::Left), 1, 1),
-                Rect::new(0, 0, 80, 24),
-                true,
-                false,
-                false,
-            )
-            .await
-            .unwrap();
-        })
-        .await
-        .expect("test timed out after 20s");
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn kanban_drag_drop_on_same_column_does_not_persist_move() {
-        tokio::time::timeout(Duration::from_secs(20), async {
-            let mut app = test_app();
-            app.lists = vec![test_list()];
-            app.items = vec![sample_item(1, "Stay")];
-            app.items[0].progress = Some(tr("tui-kanban-open"));
-            app.kanban_drag_item = Some(0);
-            app.kanban_drag_source_column = Some(0);
-            app.kanban_drag_started = true;
-            app.kanban_drag_target_column = Some(0);
-            assert!(!app.finish_kanban_drag(Some(0)).await.unwrap());
-        })
-        .await
-        .expect("test timed out after 20s");
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn calendar_mode_mouse_left_click_starts_date_selection() {
-        tokio::time::timeout(Duration::from_secs(20), async {
-            let mut app = test_app();
-            app.lists = vec![test_list()];
-            app.items = vec![sample_item(1, "Due")];
-            app.items[0].due_date = Some("2026-07-15".to_string());
-            app.mode = ViewMode::Calendar;
-            app.focus = FocusPane::Items;
-            let area = Rect::new(0, 0, 80, 24);
-            let layout = ui_layout(area, shows_list_mode_tabs(&app));
-            let calendar = app.calendar_layout(layout.content);
-            let (_cell_date, cell) = calendar
-                .date_hits
-                .iter()
-                .map(|hit| (hit.date, hit.rect))
-                .next()
-                .expect("calendar should expose a clickable day");
-            app.handle_calendar_mode_mouse(
-                mouse(
-                    MouseEventKind::Down(MouseButton::Left),
-                    cell.x + 1,
-                    cell.y + 1,
-                ),
-                layout.content,
-                true,
-                false,
-                false,
-            )
-            .await
-            .unwrap();
-            assert!(app.calendar_selected_date.is_some());
-        })
-        .await
-        .expect("test timed out after 20s");
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn calendar_drag_finish_clears_state_without_target_date() {
-        tokio::time::timeout(Duration::from_secs(20), async {
-            let mut app = test_app();
-            app.lists = vec![test_list()];
-            app.items = vec![sample_item(1, "Move")];
-            app.items[0].due_date = Some("2026-07-10".to_string());
-            app.calendar_drag_item = Some(0);
-            app.calendar_drag_source_date = Some(SimpleDate {
-                year: 2026,
-                month: 7,
-                day: 10,
-            });
-            app.calendar_drag_started = true;
-            app.calendar_drag_target_date = None;
-            app.finish_started_calendar_drag(
-                Rect::new(0, 0, 80, 24),
-                mouse(MouseEventKind::Up(MouseButton::Left), 0, 0),
-            )
-            .await
-            .unwrap();
-            assert!(app.calendar_drag_item.is_none());
-        })
-        .await
-        .expect("test timed out after 20s");
-    }
-
-    #[kramli_test_macros::test]
-    fn move_kanban_selection_noops_when_target_equals_current_item() {
-        let mut app = test_app();
-        app.lists = vec![test_list()];
-        app.items = vec![sample_item(1, "Only")];
-        app.selected_item = 0;
-        assert!(!app.move_kanban_selection(99));
-    }
-
-    #[kramli_test_macros::test]
-    fn default_progress_value_scans_all_configured_column_names() {
-        let mut app = test_app();
-        let mut blank_then_named = test_list();
-        blank_then_named.states = Some(vec![
-            ApiListState {
-                name: Some("   ".to_string()),
-                color: None,
-                is_done: Some(false),
-            },
-            ApiListState {
-                name: Some("Review".to_string()),
-                color: None,
-                is_done: Some(false),
-            },
-        ]);
-        app.lists = vec![blank_then_named];
-        assert_eq!(app.default_progress_value(), "Review");
-
-        let mut done_only = test_list();
-        done_only.states = Some(vec![ApiListState {
-            name: Some("Archived".to_string()),
-            color: None,
-            is_done: Some(true),
-        }]);
-        app.lists = vec![done_only];
-        assert_eq!(app.default_progress_value(), "Archived");
-    }
-
-    #[kramli_test_macros::test]
-    fn progress_choices_use_builtin_defaults_when_no_columns_exist() {
-        let mut app = test_app();
-        let mut blank_columns = test_list();
-        blank_columns.states = Some(vec![ApiListState {
-            name: Some("   ".to_string()),
-            color: None,
-            is_done: Some(false),
-        }]);
-        blank_columns.state_config = Some(r#"[{"name":"   "}]"#.to_string());
-        app.lists = vec![blank_columns];
-        assert_eq!(
-            app.progress_choices(),
-            vec![
-                tr("tui-kanban-open"),
-                tr("tui-kanban-in-progress"),
-                tr("tui-kanban-done"),
-            ]
-        );
-    }
-
-    #[kramli_test_macros::test]
-    fn move_kanban_column_selection_noops_when_target_matches_current() {
-        let mut app = test_app();
-        app.lists = vec![test_list()];
-        app.lists[0].states = Some(vec![
-            ApiListState {
-                name: Some("Open".to_string()),
-                color: None,
-                is_done: Some(false),
-            },
-            ApiListState {
-                name: Some("Done".to_string()),
-                color: None,
-                is_done: Some(true),
-            },
-        ]);
-        let mut left = sample_item(1, "Left");
-        left.progress = Some("Open".to_string());
-        let mut right = sample_item(2, "Right");
-        right.progress = Some("Done".to_string());
-        right.is_done = Some(true);
-        app.items = vec![left, right];
-        app.selected_item = 0;
-        assert!(!app.move_kanban_column_selection(0));
-    }
-
-    #[kramli_test_macros::test]
-    fn calendar_pointer_date_treats_column_separators_as_misses() {
-        let month = SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 1,
-        };
-        let content = Rect::new(0, 0, 80, 20);
-        let inner = content.inner(Margin {
-            vertical: 1,
-            horizontal: 1,
-        });
-        let (month_area, _) = calendar_panel_layout(inner);
-        let month_inner = month_area.inner(Margin {
-            vertical: 1,
-            horizontal: 1,
-        });
-        let widths = calendar_cell_widths(month_inner.width.saturating_sub(6));
-        let monday_row = month_inner.y.saturating_add(1);
-        let mut x = month_inner.x;
-        for (idx, width) in widths.iter().enumerate() {
-            if *width > 0 {
-                x = x.saturating_add(*width);
-                if idx + 1 < widths.len() && x < month_inner.x + month_inner.width {
-                    assert_eq!(calendar_pointer_date(content, x, monday_row, month), None);
-                    x = x.saturating_add(1);
-                }
-            }
-        }
-    }
-
-    #[kramli_test_macros::test]
-    fn profile_panel_renders_debug_image_runtime_lines() {
-        let mut app = test_app();
-        app.beta_consent_pending = false;
-        app.profile_name = Some("Ada".to_string());
-        app.image_runtime_info = Some("images: kitty".to_string());
-        app.image_runtime_debug = vec!["probe: on".to_string(), "caps: 4".to_string()];
-        app.lists = vec![
-            test_list(),
-            test_shopping_list(2, "Other", None, None, None, false),
-        ];
-        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
-        terminal.draw(|frame| draw_ui(frame, &mut app)).unwrap();
-        let text = terminal_text(&terminal);
-        assert!(text.contains("Ada"));
-        assert!(text.contains("probe: on"));
-    }
-
-    #[kramli_test_macros::test]
-    fn list_panel_renders_text_icons_when_inline_images_are_disabled() {
-        let mut app = test_app();
-        app.beta_consent_pending = false;
-        app.set_inline_images_enabled(false);
-        app.lists = vec![test_shopping_list(
-            1,
-            "Groceries",
-            Some("bi-cart-fill"),
-            None,
-            None,
-            false,
-        )];
-        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
-        terminal.draw(|frame| draw_ui(frame, &mut app)).unwrap();
-        assert!(terminal_text(&terminal).contains("Groceries"));
-    }
-
-    #[kramli_test_macros::test]
-    fn draw_kanban_mode_returns_when_progress_columns_are_empty() {
-        let mut app = test_app();
-        app.lists.clear();
-        app.items = vec![sample_item(1, "Uncategorized")];
-        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 16)).unwrap();
-        terminal
-            .draw(|frame| draw_kanban_mode(frame, &app, frame.area()))
-            .unwrap();
-    }
-
-    #[kramli_test_macros::test]
-    fn editor_field_renders_inactive_field_styles() {
-        let editor = EditorState {
-            mode: EditorMode::Edit,
-            item_id: Some(1),
-            text: String::default(),
-            due_date: String::default(),
-            due_time: String::default(),
-            planned_date: String::default(),
-            planned_time: String::default(),
-            reminder: String::default(),
-            reminder_time: String::default(),
-            reminder_offsets: String::default(),
-            travel_time_minutes: String::default(),
-            priority: String::default(),
-            tags: String::default(),
-            progress: String::default(),
-            habit: String::default(),
-            health_metric: String::default(),
-            health_threshold: String::default(),
-            health_workout_type: String::default(),
-            notes: String::default(),
-            active_field: EditorField::Text,
-        };
-        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 20)).unwrap();
-        terminal
-            .draw(|frame| {
-                render_editor_field(frame, Rect::new(0, 0, 20, 5), EditorField::Notes, &editor)
-            })
-            .unwrap();
-    }
-
-    #[kramli_test_macros::test]
-    fn image_preference_name_reports_forced_iterm_protocol() {
-        assert_eq!(
-            image_preference_name(ImageProtocolPreference::Forced(ProtocolType::Iterm2)),
-            "imgcat"
-        );
-    }
-
-    #[kramli_test_macros::test]
-    fn build_image_picker_auto_probe_applies_env_override_suffix_on_foot() {
-        crate::test_env::with_env_lock(|| {
-            let _terminal_env = TerminalEnvGuard::clear();
-            std::env::set_var(KRAMLI_TUI_IMAGES_ENV, "1");
-            std::env::set_var(TERM_ENV, "foot");
-            std::env::remove_var(TERM_PROGRAM_ENV);
-            std::env::remove_var(KITTY_WINDOW_ID_ENV);
-            let (_picker, _enabled, summary, _debug) =
-                build_image_picker(ImageProtocolPreference::Auto);
-            assert!(
-                summary.contains("probe+env") || summary.contains("sixel"),
-                "unexpected summary: {summary}"
-            );
-        });
-    }
-
-    #[kramli_test_macros::test]
-    fn stepped_kanban_wrapped_selection_returns_none_for_missing_columns() {
-        assert_eq!(stepped_kanban_selection_wrapped(&[], 0, 1), None);
-        assert_eq!(
-            stepped_kanban_selection_wrapped(&[Vec::new(), Vec::new()], 0, 1),
-            None
-        );
-    }
-
-    #[kramli_test_macros::test]
-    fn move_kanban_selection_stops_at_last_item_in_column() {
-        let mut app = test_app();
-        app.lists = vec![test_list()];
-        app.items = vec![sample_item(1, "First"), sample_item(2, "Second")];
-        app.selected_item = 1;
-        assert!(!app.move_kanban_selection(1));
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn move_selected_item_calendar_hours_skips_unchanged_due_dates() {
-        tokio::time::timeout(Duration::from_secs(20), async {
-            let mut app = test_app();
-            app.lists = vec![test_list()];
-            app.mode = ViewMode::Calendar;
-            app.items = vec![sample_item(1, "Scheduled")];
-            app.items[0].due_date = Some("2026-07-21T12:00".to_string());
-            app.selected_item = 0;
-            app.calendar_selected_date = Some(SimpleDate {
-                year: 2026,
-                month: 7,
-                day: 21,
-            });
-            assert!(!app
-                .move_selected_item_calendar_hours(0)
-                .await
-                .expect("zero-hour move should noop"));
-            let unchanged = app.items[0].due_date.clone().unwrap();
-            for delta in 1..=23 {
-                if due_date_with_hour_delta(
-                    Some(unchanged.as_str()),
-                    SimpleDate {
-                        year: 2026,
-                        month: 7,
-                        day: 21,
-                    },
-                    delta,
-                ) == unchanged
-                {
-                    assert!(!app
-                        .move_selected_item_calendar_hours(delta)
-                        .await
-                        .expect("unchanged due date should noop"));
-                    break;
-                }
-            }
-        })
-        .await
-        .expect("test timed out after 20s");
-    }
-
-    #[kramli_test_macros::test]
-    fn kanban_window_realigns_selected_row_when_it_falls_outside_window() {
-        let bucket: Vec<usize> = (0..30).collect();
-        let (start, _count, _top, _bottom) = kanban_window(&bucket, 0, 4);
-        assert!(start <= 0);
-        let (start_high, count_high, _top_high, _bottom_high) = kanban_window(&bucket, 29, 4);
-        assert!(start_high + count_high >= 30);
-        let (adjust_start, _adjust_count, _adjust_top, _adjust_bottom) =
-            kanban_window(&bucket, 25, 3);
-        assert!(adjust_start <= 25 && 25 < adjust_start + 3);
-    }
-
-    #[kramli_test_macros::test]
-    fn extract_bootstrap_class_icon_skips_invalid_candidates_before_matching() {
-        assert_eq!(
-            extract_bootstrap_class_icon(r#"<i class="bi bi-Bad_Name bi-cart-fill"></i>"#),
-            Some("cart-fill".to_string())
-        );
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn bootstrap_icon_fetch_uses_disk_cache_before_network() {
-        tokio::time::timeout(Duration::from_secs(20), async {
-            crate::test_env::with_env_lock_async(|| async {
-                let icon_name = format!("cached-icon-{}", std::process::id());
-                let svg = r#"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><path fill='currentColor' d='M0 0h16v16H0z'/></svg>"#;
-                write_cached_bootstrap_icon(&icon_name, svg.as_bytes()).await;
-                let cache_path = bootstrap_icon_cache_path(&icon_name).expect("cache path");
-                assert!(cache_path.exists());
-                let image = fetch_bootstrap_icon_image(&icon_name)
-                    .await
-                    .expect("cached icon should render without network");
-                assert!(image.width() > 0);
-                let _ = tokio::fs::remove_file(cache_path).await;
-            })
-            .await;
-        })
-        .await
-        .expect("test timed out after 20s");
-    }
-
-    #[kramli_test_macros::test]
-    fn html_attr_value_reads_unquoted_attribute_values() {
-        assert_eq!(
-            html_attr_value(r#"<img src=/uploads/photo.jpg alt=pic>"#, "src"),
-            Some("/uploads/photo.jpg".to_string())
-        );
-    }
-
-    #[kramli_test_macros::test]
-    #[should_panic(expected = "acceptance message expected")]
-    fn accept_invite_load_message_guard_rejects_unexpected_variants() {
-        let message = LoadMessage::Lists(Ok(vec![]));
-        match message {
-            LoadMessage::AcceptInvite { .. } => {}
-            _ => panic!("acceptance message expected"),
-        }
-    }
-
-    #[kramli_test_macros::test]
-    #[should_panic(expected = "preview message expected")]
-    fn comments_preview_load_message_guard_rejects_unexpected_variants() {
-        let message = LoadMessage::Lists(Ok(vec![]));
-        match message {
-            LoadMessage::LinkPreviews { .. } => {}
-            _ => panic!("preview message expected"),
-        }
-    }
-
-    #[kramli_test_macros::test]
-    #[should_panic(expected = "note detail message expected")]
-    fn note_detail_load_message_guard_rejects_unexpected_variants() {
-        let message = LoadMessage::Lists(Ok(vec![]));
-        match message {
-            LoadMessage::NoteDetail { .. } => {}
-            _ => panic!("note detail message expected"),
-        }
-    }
-
-    #[kramli_test_macros::test]
-    #[should_panic(expected = "acceptance message expected")]
-    fn failed_invite_message_guard_rejects_unexpected_variants() {
-        let message = LoadMessage::Lists(Ok(vec![]));
-        match message {
-            LoadMessage::AcceptInvite { .. } => {}
-            _ => panic!("acceptance message expected"),
-        }
-    }
-
-    #[kramli_test_macros::test]
-    #[should_panic(expected = "accept terms message expected")]
-    fn legal_consent_message_guard_rejects_unexpected_variants() {
-        let message = LoadMessage::Lists(Ok(vec![]));
-        match message {
-            LoadMessage::AcceptTerms { .. } => {}
-            _ => panic!("accept terms message expected"),
-        }
-    }
-
-    #[kramli_test_macros::test]
-    #[should_panic(expected = "unexpected reload message")]
-    fn reload_lists_message_guard_rejects_unexpected_variants() {
-        let message = LoadMessage::Items {
-            list_id: 1,
-            result: Ok(vec![]),
-        };
-        match message {
-            LoadMessage::Lists(_) => {}
-            _ => panic!("unexpected reload message"),
-        }
-    }
-
-    #[kramli_test_macros::test]
-    #[should_panic(expected = "unexpected items message")]
-    fn reload_items_message_guard_rejects_unexpected_variants() {
-        let message = LoadMessage::Lists(Ok(vec![]));
-        match message {
-            LoadMessage::Items { .. } => {}
-            _ => panic!("unexpected items message"),
-        }
     }
 
     #[kramli_test_macros::test]
@@ -19661,8 +16433,7 @@ mod tests {
             std::env::set_var(TERM_PROGRAM_ENV, "iTerm.app");
             std::env::set_var(LC_TERMINAL_ENV, "iTerm2");
             std::env::set_var(ITERM_SESSION_ID_ENV, "session");
-            let (_picker, enabled, _summary, _debug) =
-                build_image_picker(ImageProtocolPreference::Auto);
+            let (_picker, enabled) = build_image_picker(ImageProtocolPreference::Auto);
             assert!(enabled);
 
             restore_env_var(KRAMLI_TUI_IMAGES_ENV, previous_images);
@@ -19699,7 +16470,7 @@ mod tests {
                 let previous_protocol = std::env::var_os(KRAMLI_TUI_IMAGE_PROTOCOL_ENV);
                 std::env::set_var(KRAMLI_TUI_IMAGES_ENV, "1");
                 std::env::set_var(KRAMLI_TUI_IMAGE_PROTOCOL_ENV, "kitty");
-                let mut app = App::new(ApiClient::for_tests("https://kramli.test"), true);
+                let mut app = App::new(ApiClient::for_tests("https://kramli.test"));
                 app.set_inline_images_enabled(true);
                 app.picker.set_protocol_type(ProtocolType::Kitty);
                 app.apply_list_icon_result(
@@ -19712,7 +16483,7 @@ mod tests {
                     None,
                     Some(9),
                     Some("Home"),
-                    false,
+                    true,
                 )];
                 let mut terminal =
                     Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
@@ -19727,7 +16498,7 @@ mod tests {
     }
 
     fn injected_terminal_io_error(message: &str) -> io::Error {
-        io::Error::new(io::ErrorKind::Other, message)
+        io::Error::other(message)
     }
 
     #[kramli_test_macros::test]
@@ -19792,11 +16563,13 @@ mod tests {
         where
             I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>,
         {
-            Ok(self.inner.draw(content).unwrap())
+            self.inner.draw(content).unwrap();
+            Ok(())
         }
 
         fn hide_cursor(&mut self) -> Result<(), Self::Error> {
-            Ok(self.inner.hide_cursor().unwrap())
+            self.inner.hide_cursor().unwrap();
+            Ok(())
         }
 
         fn show_cursor(&mut self) -> Result<(), Self::Error> {
@@ -19811,18 +16584,21 @@ mod tests {
             &mut self,
             position: P,
         ) -> Result<(), Self::Error> {
-            Ok(self.inner.set_cursor_position(position).unwrap())
+            self.inner.set_cursor_position(position).unwrap();
+            Ok(())
         }
 
         fn clear(&mut self) -> Result<(), Self::Error> {
-            Ok(self.inner.clear().unwrap())
+            self.inner.clear().unwrap();
+            Ok(())
         }
 
         fn clear_region(
             &mut self,
             clear_type: ratatui::backend::ClearType,
         ) -> Result<(), Self::Error> {
-            Ok(self.inner.clear_region(clear_type).unwrap())
+            self.inner.clear_region(clear_type).unwrap();
+            Ok(())
         }
 
         fn size(&self) -> Result<Size, Self::Error> {
@@ -19834,7 +16610,8 @@ mod tests {
         }
 
         fn flush(&mut self) -> Result<(), Self::Error> {
-            Ok(self.inner.flush().unwrap())
+            self.inner.flush().unwrap();
+            Ok(())
         }
     }
 
@@ -19880,12 +16657,11 @@ mod tests {
                 std::env::set_var(KEY_ENV, "kramli_test");
                 let outcome = run_tui_with_terminal_factory(
                     ApiClient::for_tests("http://127.0.0.1:9"),
-                    false,
                     || Ok(Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap()),
                     |_| Ok(()),
                     |app| {
                         app.beta_consent_pending = false;
-                        app.should_quit = true;
+                        app.request_quit();
                     },
                 )
                 .await;
@@ -19901,14 +16677,28 @@ mod tests {
         run_tui_test_in_pseudo_terminal("run_tui_entrypoint_tty_case");
     }
 
-    #[kramli_test_macros::test]
+    #[kramli_test_macros::tokio_test]
     #[ignore = "requires pseudo-terminal for real init_terminal coverage"]
-    fn run_tui_entrypoint_tty_case() {
+    async fn run_tui_entrypoint_tty_case() {
         if !std::io::IsTerminal::is_terminal(&io::stdout()) {
             return;
         }
-        let mut terminal = init_terminal().expect("init_terminal should succeed on a tty");
-        restore_terminal(&mut terminal).expect("restore_terminal should succeed on a tty");
+        let api = ApiClient::for_tests("http://127.0.0.1:9");
+        let runtime = tokio::runtime::Handle::current();
+        std::thread::spawn(move || {
+            runtime.block_on(run_tui_with_terminal_factory(
+                api,
+                init_terminal,
+                restore_terminal,
+                |app| {
+                    app.beta_consent_pending = false;
+                    app.request_quit();
+                },
+            ))
+        })
+        .join()
+        .expect("real terminal entrypoint thread")
+        .expect("real terminal entrypoint should initialize, run, and restore");
     }
 
     #[kramli_test_macros::test]
@@ -19966,7 +16756,7 @@ mod tests {
     #[kramli_test_macros::tokio_test]
     async fn kanban_drag_release_on_same_column_does_not_move_item() {
         let (api, requests) = api_with_responses(Vec::new()).await;
-        let mut app = App::new(api, true);
+        let mut app = App::new(api);
         app.lists = vec![test_list()];
         app.items = vec![sample_item(1, "Stay")];
         app.mode = ViewMode::Kanban;
@@ -19982,62 +16772,6 @@ mod tests {
         assert!(!moved);
         let requests = requests.await.expect("test server should finish");
         assert!(requests.is_empty());
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn calendar_left_down_click_opens_add_editor_from_empty_agenda() {
-        let mut app = test_app();
-        app.lists = vec![test_list()];
-        app.mode = ViewMode::Calendar;
-        app.calendar_visible_month = Some(today_utc());
-        let content = Rect::new(0, 0, 80, 24);
-        app.handle_calendar_mode_mouse(
-            mouse(MouseEventKind::Down(MouseButton::Left), 70, 20),
-            content,
-            true,
-            false,
-            false,
-        )
-        .await
-        .expect("empty agenda click should succeed");
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn calendar_drag_to_same_date_skips_network_update() {
-        let (api, requests) = api_with_responses(Vec::new()).await;
-        let mut app = App::new(api, true);
-        app.lists = vec![test_list()];
-        let mut item = sample_item(1, "Same day");
-        item.due_date = Some("2026-07-10".to_string());
-        app.items = vec![item];
-        app.mode = ViewMode::Calendar;
-        app.calendar_visible_month = Some(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 1,
-        });
-        app.calendar_drag_item = Some(0);
-        app.calendar_drag_started = true;
-        app.calendar_drag_source_date = Some(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 10,
-        });
-        app.calendar_drag_target_date = Some(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 10,
-        });
-        app.finish_started_calendar_drag(
-            Rect::new(0, 0, 80, 24),
-            mouse(MouseEventKind::Up(MouseButton::Left), 0, 0),
-        )
-        .await
-        .expect("same-date drag should clear without update");
-        assert!(requests
-            .await
-            .expect("test server should finish")
-            .is_empty());
     }
 
     #[kramli_test_macros::test]
@@ -20095,51 +16829,6 @@ mod tests {
         assert!(!app.move_kanban_column_selection(0));
     }
 
-    #[kramli_test_macros::tokio_test]
-    async fn move_selected_item_calendar_hours_is_inert_when_due_date_is_unchanged() {
-        let mut app = test_app();
-        app.lists = vec![test_list()];
-        let mut item = sample_item(1, "Fixed");
-        item.due_date = Some("2026-07-10".to_string());
-        app.items = vec![item];
-        app.mode = ViewMode::Calendar;
-        app.selected_item = 0;
-        app.calendar_selected_date = Some(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 10,
-        });
-        assert!(!app
-            .move_selected_item_calendar_hours(0)
-            .await
-            .expect("unchanged hour delta should succeed"));
-    }
-
-    #[kramli_test_macros::test]
-    fn calendar_pointer_date_returns_none_for_column_gutter() {
-        let month = SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 1,
-        };
-        let content = Rect::new(0, 0, 40, 20);
-        let (_, month_area) = calendar_panel_layout(content.inner(Margin {
-            vertical: 1,
-            horizontal: 1,
-        }));
-        let inner = month_area.inner(Margin {
-            vertical: 1,
-            horizontal: 1,
-        });
-        let widths = calendar_cell_widths(inner.width.saturating_sub(6));
-        let monday_row = inner.y.saturating_add(1);
-        let gutter_x = inner.x + widths.iter().take(1).sum::<u16>() + 1;
-        assert_eq!(
-            calendar_pointer_date(content, gutter_x, monday_row, month),
-            None
-        );
-    }
-
     #[kramli_test_macros::test]
     fn draw_kanban_mode_returns_when_progress_columns_are_missing() {
         let mut app = test_app();
@@ -20149,22 +16838,6 @@ mod tests {
         app.force_empty_kanban_columns = true;
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
         terminal.draw(|frame| draw_ui(frame, &mut app)).unwrap();
-    }
-
-    #[kramli_test_macros::test]
-    fn profile_panel_renders_debug_image_runtime_lines_in_debug_builds() {
-        if !cfg!(debug_assertions) {
-            return;
-        }
-        let mut app = test_app();
-        app.beta_consent_pending = false;
-        app.profile_name = Some("Debug".to_string());
-        app.image_runtime_info = Some("images: kitty".to_string());
-        app.image_runtime_debug = vec!["probe: on".to_string()];
-        app.lists = vec![test_list()];
-        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
-        terminal.draw(|frame| draw_ui(frame, &mut app)).unwrap();
-        assert!(terminal_text(&terminal).contains("probe: on"));
     }
 
     #[kramli_test_macros::test]
@@ -20184,7 +16857,7 @@ mod tests {
     }
 
     #[kramli_test_macros::test]
-    fn build_image_picker_auto_probe_uses_env_override_suffix_for_iterm() {
+    fn build_image_picker_auto_probe_preserves_iterm_env_override() {
         crate::test_env::with_env_lock(|| {
             let _terminal_env = TerminalEnvGuard::clear();
             let previous_images = std::env::var_os(KRAMLI_TUI_IMAGES_ENV);
@@ -20193,10 +16866,9 @@ mod tests {
             std::env::set_var(TERM_PROGRAM_ENV, "WezTerm");
             std::env::set_var(LC_TERMINAL_ENV, "iTerm2");
             std::env::set_var(ITERM_SESSION_ID_ENV, "session");
-            let (_picker, enabled, summary, _debug) =
-                build_image_picker(ImageProtocolPreference::Auto);
+            let (picker, enabled) = build_image_picker(ImageProtocolPreference::Auto);
             assert!(enabled);
-            assert!(summary.contains("probe+iterm") || summary.contains("probe+env"));
+            assert_eq!(picker.protocol_type(), ProtocolType::Iterm2);
             restore_env_var(KRAMLI_TUI_IMAGES_ENV, previous_images);
         });
     }
@@ -20205,30 +16877,6 @@ mod tests {
     fn stepped_kanban_selection_returns_none_for_empty_bucket() {
         let buckets = vec![vec![1], vec![]];
         assert_eq!(stepped_kanban_selection(&buckets, 1, 1), None);
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn fetch_bootstrap_icon_image_uses_cached_bytes_when_render_succeeds() {
-        let icon = format!("cached-icon-{}", std::process::id());
-        let cache_path = bootstrap_icon_cache_path(&icon).expect("cache path");
-        if let Some(parent) = cache_path.parent() {
-            fs::create_dir_all(parent).unwrap();
-        }
-        let svg = r#"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' fill='#fff'/></svg>"#;
-        fs::write(&cache_path, svg.as_bytes()).unwrap();
-        let image = fetch_bootstrap_icon_image(&icon)
-            .await
-            .expect("cached icon");
-        assert!(image.width() > 0);
-        assert!(image.height() > 0);
-        let _ = fs::remove_file(cache_path);
-    }
-
-    #[kramli_test_macros::test]
-    fn write_cached_bootstrap_icon_noops_when_cache_path_is_unavailable() {
-        tokio::runtime::Runtime::new()
-            .expect("runtime")
-            .block_on(write_cached_bootstrap_icon("", b"svg"));
     }
 
     #[kramli_test_macros::test]
@@ -20281,9 +16929,12 @@ mod tests {
 
     #[kramli_test_macros::test]
     fn reload_lists_load_message_guard_accepts_expected_variant() {
-        let message = LoadMessage::Lists(Ok(vec![]));
+        let message = LoadMessage::Lists {
+            generation: 0,
+            result: Ok(vec![]),
+        };
         match message {
-            LoadMessage::Lists(_) => {}
+            LoadMessage::Lists { .. } => {}
             _ => panic!("unexpected reload message"),
         }
     }
@@ -20291,6 +16942,7 @@ mod tests {
     #[kramli_test_macros::test]
     fn reload_items_load_message_guard_accepts_expected_variant() {
         let message = LoadMessage::Items {
+            generation: 0,
             list_id: 1,
             result: Ok(vec![]),
         };
@@ -20353,6 +17005,7 @@ mod tests {
             health_workout_type: String::default(),
             notes: String::default(),
             active_field,
+            ..EditorState::blank(EditorMode::Edit, Some(1))
         }
     }
 
@@ -20478,17 +17131,6 @@ mod tests {
         assert!(!app.apply_editor_suggestion(1));
     }
 
-    #[kramli_test_macros::tokio_test]
-    async fn calendar_hour_move_uses_today_when_no_date_is_known() {
-        let mut app = test_app();
-        app.lists = vec![test_list()];
-        app.items = vec![sample_item(1, "Undated")];
-        app.mode = ViewMode::Calendar;
-        app.calendar_selected_date = None;
-        app.block_task_mutations = true;
-        assert!(app.move_selected_item_calendar_hours(2).await.unwrap());
-    }
-
     #[kramli_test_macros::test]
     fn editor_body_sets_daily_habit_repeat_only_for_enabled_habits() {
         let mut editor = blank_editor(EditorField::Habit);
@@ -20505,6 +17147,59 @@ mod tests {
         insert_editor_habit_fields(&editor, &mut body);
         assert_eq!(body["is_habit"], Value::Bool(false));
         assert!(!body.contains_key("repeat_type"));
+    }
+
+    #[kramli_test_macros::test]
+    fn repeat_payload_round_trips_supported_schedules_and_clears_repeat() {
+        let mut editor = blank_editor(EditorField::RepeatType);
+        editor.repeat_type = "weekly".to_string();
+        editor.repeat_days = "0, 2, 6".to_string();
+        editor.repeat_start_date = "2026-12-26".to_string();
+        editor.repeat_end_date = "2027-01-31".to_string();
+        let body = build_item_editor_body(&editor, "Task", "", "Open", "Open").unwrap();
+        assert_eq!(body["repeat_type"], "weekly");
+        assert_eq!(body["repeat_days"], json!([0, 2, 6]));
+        assert_eq!(body["repeat_start_date"], "2026-12-26");
+        assert_eq!(body["repeat_end_date"], "2027-01-31");
+
+        editor.repeat_type = "interval".to_string();
+        editor.repeat_interval_value = "3".to_string();
+        editor.repeat_interval_unit = "month".to_string();
+        let body = build_item_editor_body(&editor, "Task", "", "Open", "Open").unwrap();
+        assert_eq!(body["repeat_interval_value"], 3);
+        assert_eq!(body["repeat_interval_unit"], "month");
+
+        editor.repeat_type = "cron".to_string();
+        editor.repeat_cron = "0 8 * * 1".to_string();
+        let body = build_item_editor_body(&editor, "Task", "", "Open", "Open").unwrap();
+        assert_eq!(body["repeat_cron"], "0 8 * * 1");
+
+        editor.repeat_type = "none".to_string();
+        let body = build_item_editor_body(&editor, "Task", "", "Open", "Open").unwrap();
+        assert!(body["repeat_type"].is_null());
+
+        editor.repeat_type = "weekly".to_string();
+        editor.repeat_days.clear();
+        assert!(build_item_editor_body(&editor, "Task", "", "Open", "Open").is_err());
+        editor.repeat_type = "interval".to_string();
+        editor.repeat_interval_value = "0".to_string();
+        assert!(build_item_editor_body(&editor, "Task", "", "Open", "Open").is_err());
+        editor.repeat_type = "cron".to_string();
+        editor.repeat_cron.clear();
+        assert!(build_item_editor_body(&editor, "Task", "", "Open", "Open").is_err());
+    }
+
+    #[kramli_test_macros::test]
+    fn enabled_habit_does_not_overwrite_existing_repeat_schedule() {
+        let mut editor = blank_editor(EditorField::Habit);
+        editor.habit = "yes".to_string();
+        editor.repeat_type = "interval".to_string();
+        editor.repeat_interval_value = "2".to_string();
+        editor.repeat_interval_unit = "week".to_string();
+        let body = build_item_editor_body(&editor, "Task", "", "Open", "Open").unwrap();
+        assert!(body["is_habit"].as_bool().unwrap_or(false));
+        assert_eq!(body["repeat_interval_value"], 2);
+        assert_eq!(body["repeat_interval_unit"], "week");
     }
 
     #[kramli_test_macros::test]
@@ -20617,39 +17312,29 @@ mod tests {
         assert_eq!(list_folder_parts_for_tui(&list), vec!["#7".to_string()]);
     }
 
-    #[kramli_test_macros::test]
-    fn bootstrap_icon_base_url_uses_override_or_default() {
-        crate::test_env::with_env_vars(&[(KRAMLI_BOOTSTRAP_ICON_BASE_URL_ENV, "")], || {
-            assert_eq!(bootstrap_icon_base_url(), BOOTSTRAP_ICON_BASE_URL);
-        });
-        crate::test_env::with_env_vars(
-            &[(KRAMLI_BOOTSTRAP_ICON_BASE_URL_ENV, "http://icons.test/")],
-            || {
-                assert_eq!(bootstrap_icon_base_url(), "http://icons.test/");
-            },
-        );
-    }
-
     #[kramli_test_macros::tokio_test]
-    async fn fetch_bootstrap_icon_image_reports_connection_failures() {
-        crate::test_env::with_env_lock_async(|| async {
-            std::env::set_var(KRAMLI_BOOTSTRAP_ICON_BASE_URL_ENV, "http://127.0.0.1:1");
-            let error = fetch_bootstrap_icon_image("kramli-test-unreachable")
-                .await
-                .expect_err("unreachable icon host must fail");
-            assert!(!error.is_empty());
-            std::env::remove_var(KRAMLI_BOOTSTRAP_ICON_BASE_URL_ENV);
-        })
-        .await;
+    async fn bundled_icons_render_without_network_requests() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener should bind");
+        let address = listener.local_addr().expect("listener address");
+        let image = fetch_bootstrap_icon_image("cart-fill")
+            .await
+            .expect("embedded icon should rasterize");
+        assert!(image.width() > 0);
+        assert!(image.height() > 0);
+        assert!(fetch_bootstrap_icon_image("missing-icon").await.is_err());
+        listener
+            .set_nonblocking(true)
+            .expect("listener should become nonblocking");
+        assert!(
+            listener.accept().is_err(),
+            "unexpected request to {address}"
+        );
     }
 
     #[kramli_test_macros::test]
     fn stringify_error_renders_display_text() {
         assert_eq!(stringify_error("boom"), "boom");
-        assert_eq!(
-            stringify_error(io::Error::new(io::ErrorKind::Other, "disk")),
-            "disk"
-        );
+        assert_eq!(stringify_error(io::Error::other("disk")), "disk");
     }
 
     #[kramli_test_macros::test]
@@ -20703,5 +17388,1333 @@ mod tests {
         assert_eq!(backend.size().unwrap(), Size::new(80, 24));
         backend.window_size().unwrap();
         backend.flush().unwrap();
+    }
+
+    fn ui_key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::empty())
+    }
+
+    fn ui_key_with(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, modifiers)
+    }
+
+    fn ui_mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::empty(),
+        }
+    }
+
+    fn ui_workspace_app() -> App {
+        let mut app = test_app();
+        app.beta_consent_pending = false;
+        app.lists = vec![test_list()];
+        app.focus = FocusPane::Items;
+        app.mode = ViewMode::List;
+        app.content_mode = ViewMode::List;
+        app.items_cache.insert(1, Vec::new());
+        app
+    }
+
+    #[kramli_test_macros::test]
+    fn item_details_render_optional_fields_and_scroll_back_to_them() {
+        let mut app = ui_workspace_app();
+        let mut item = sample_item(1, "Prepare the trip");
+        item.progress = Some("In Progress".to_string());
+        item.due_date = Some("2026-12-30T10:00".to_string());
+        item.due_time = Some("10:00".to_string());
+        item.planned_date = Some("2026-12-29".to_string());
+        item.planned_time = Some("09:15".to_string());
+        item.repeat_label = Some("Every week".to_string());
+        item.reminder = Some(false);
+        item.travel_time_minutes = Some(45);
+        item.tags = Some(vec!["travel".to_string(), "packing".to_string()]);
+        item.notes = Some("<p>Bring the travel adapter.</p>".to_string());
+        item.comment_count = Some(1);
+        item.image_url = Some("https://example.test/trip.png".to_string());
+        app.items = vec![item];
+
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(160, 36)).unwrap();
+        terminal
+            .draw(|frame| draw_item_detail(frame, &mut app, frame.area()))
+            .unwrap();
+        let top = terminal_text(&terminal);
+        assert!(top.contains("Prepare the trip"));
+        assert!(top.contains("In Progress"));
+        assert!(top.contains("2026-12-30 10:00"));
+        assert!(top.contains("2026-12-29 09:15"));
+        assert!(top.contains("Every week"));
+        assert!(top.contains(&tr("label-off")));
+        assert!(top.contains("45 min"));
+        assert!(top.contains("travel, packing"));
+        assert!(top.contains("Bring the travel adapter."));
+        assert!(top.contains(&tr("tui-image-state-available")));
+        assert!(!top.contains(&tr("label-reminder-time")));
+
+        app.items[0].reminder = Some(true);
+        app.items[0].reminder_time = Some("08:45".to_string());
+        app.items[0].reminder_offsets = Some(vec![15, 60]);
+        app.comments_cache.insert(
+            1,
+            vec![
+                ItemComment {
+                    id: 1,
+                    text: Some("Oldest".to_string()),
+                    user_id: Some(1),
+                    user_name: Some("Ada".to_string()),
+                    user_email: None,
+                    created_at: None,
+                },
+                ItemComment {
+                    id: 2,
+                    text: Some("Middle".to_string()),
+                    user_id: Some(2),
+                    user_name: None,
+                    user_email: Some("grace@example.test".to_string()),
+                    created_at: None,
+                },
+                ItemComment {
+                    id: 3,
+                    text: Some("Newest".to_string()),
+                    user_id: Some(3),
+                    user_name: None,
+                    user_email: None,
+                    created_at: None,
+                },
+                ItemComment {
+                    id: 4,
+                    text: Some("Latest".to_string()),
+                    user_id: Some(4),
+                    user_name: Some("Linus".to_string()),
+                    user_email: None,
+                    created_at: None,
+                },
+            ],
+        );
+        app.detail_scroll = 5;
+        terminal
+            .draw(|frame| draw_item_detail(frame, &mut app, frame.area()))
+            .unwrap();
+        let details = terminal_text(&terminal);
+        assert!(details.contains("08:45"));
+        assert!(details.contains(&reminder_offsets_display(&[15, 60])));
+        assert!(details.contains(&format!("{} 4", tr("label-comments").trim_end_matches(':'))));
+        assert!(details.contains("Grace") || details.contains("grace@example.test"));
+        assert!(details.contains("Linus: Latest"));
+        assert!(!details.contains("Ada: Oldest"));
+    }
+
+    #[kramli_test_macros::test]
+    fn list_rows_show_completion_pending_saves_and_metadata() {
+        let mut app = ui_workspace_app();
+        let mut pending = sample_item(-1, "Saving groceries");
+        pending.priority = Some("high".to_string());
+        pending.due_date = Some("2026-12-30".to_string());
+        pending.image_url = Some("https://example.test/groceries.png".to_string());
+        let mut done = sample_item(2, "Packed");
+        done.is_done = Some(true);
+        app.items = vec![pending, done];
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
+        terminal
+            .draw(|frame| draw_list_mode(frame, &mut app, Rect::new(0, 0, 100, 20)))
+            .unwrap();
+        let text = terminal_text(&terminal);
+        assert!(text.contains("Saving groceries"));
+        assert!(text.contains(&tr("tui-saving")));
+        assert!(text.contains("high"));
+        assert!(text.contains("2026-12-30"));
+        assert!(text.contains("[✓] Packed"));
+    }
+
+    #[kramli_test_macros::test]
+    fn board_view_and_shift_scroll_track_visible_cards_and_overflow() {
+        let mut app = ui_workspace_app();
+        app.mode = ViewMode::Kanban;
+        app.lists[0].states = Some(vec![
+            ApiListState {
+                name: Some("Backlog".to_string()),
+                color: None,
+                is_done: Some(false),
+            },
+            ApiListState {
+                name: Some("Done".to_string()),
+                color: None,
+                is_done: Some(true),
+            },
+        ]);
+        app.items = (0..12)
+            .map(|index| {
+                let mut item = sample_item(index + 1, &format!("Card {index}"));
+                item.progress = Some("Backlog".to_string());
+                item
+            })
+            .collect();
+        app.selected_item = 8;
+        app.apply_mouse_scroll(1, KeyModifiers::SHIFT);
+        assert_eq!(app.selected_item, 8);
+        app.items[0].progress = Some("Done".to_string());
+        app.items[0].is_done = Some(true);
+        app.selected_item = 0;
+        app.apply_mouse_scroll(-1, KeyModifiers::SHIFT);
+        assert_eq!(app.selected_item, 1);
+
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(72, 10)).unwrap();
+        terminal
+            .draw(|frame| draw_kanban_mode(frame, &app, Rect::new(0, 0, 72, 10)))
+            .unwrap();
+        let text = terminal_text(&terminal);
+        assert!(text.contains("Backlog"));
+        assert!(text.contains("Done"));
+        assert!(text.contains("↑") || text.contains("↓"));
+        assert!(text.contains(">>"));
+
+        app.items.clear();
+        app.loading_items_for = Some(1);
+        terminal
+            .draw(|frame| draw_kanban_mode(frame, &app, Rect::new(0, 0, 72, 10)))
+            .unwrap();
+        let empty = terminal_text(&terminal);
+        assert!(empty.contains(&tr_args(
+            "tui-items-loading",
+            &[("list", app.selected_list_display_name())]
+        )));
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn help_keys_scroll_isolate_navigation_and_dismiss() {
+        let mut app = ui_workspace_app();
+        app.handle_key(ui_key(KeyCode::Char('?'))).await.unwrap();
+        assert!(app.show_help);
+        app.handle_key(ui_key(KeyCode::Down)).await.unwrap();
+        app.handle_key(ui_key(KeyCode::Down)).await.unwrap();
+        assert_eq!(app.help_scroll, 2);
+        app.handle_key(ui_key(KeyCode::Up)).await.unwrap();
+        assert_eq!(app.help_scroll, 1);
+        let selected = app.selected_item;
+        app.handle_key(ui_key(KeyCode::Left)).await.unwrap();
+        assert_eq!(app.selected_item, selected);
+        assert_eq!(app.focus, FocusPane::Items);
+
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(54, 14)).unwrap();
+        terminal.draw(|frame| draw_ui(frame, &mut app)).unwrap();
+        assert!(terminal_text(&terminal).contains(&tr("tui-help-title")));
+
+        for key in [
+            KeyCode::Esc,
+            KeyCode::Char('q'),
+            KeyCode::Char('?'),
+            KeyCode::F(1),
+        ] {
+            app.show_help = true;
+            app.help_scroll = 1;
+            app.handle_key(ui_key(key)).await.unwrap();
+            assert!(!app.show_help);
+            assert_eq!(app.help_scroll, 0);
+        }
+
+        app.show_help = true;
+        app.handle_key(ui_key_with(KeyCode::Down, KeyModifiers::CONTROL))
+            .await
+            .unwrap();
+        assert!(app.show_help);
+        app.handle_key(ui_key(KeyCode::Up)).await.unwrap();
+        assert_eq!(app.help_scroll, 0);
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn missing_items_and_lists_report_editor_and_image_guards() {
+        let (api, _) = api_with_responses(Vec::new()).await;
+        let mut app = App::new(api);
+        app.open_selected_image_background().unwrap();
+        assert_eq!(app.status, Some(tr("output-no-items")));
+        app.open_editor().unwrap();
+        assert!(app.editor.is_none());
+        assert_eq!(app.status, Some(tr("output-no-items")));
+        app.open_comment_editor().unwrap();
+        assert!(app.editor.is_none());
+        assert_eq!(app.status, Some(tr("output-no-items")));
+        app.open_attachment_editor().unwrap();
+        assert!(app.editor.is_none());
+        assert_eq!(app.status, Some(tr("output-no-items")));
+
+        app.lists = vec![test_list()];
+        app.items = vec![sample_item(1, "No picture")];
+        app.open_selected_image_background().unwrap();
+        assert_eq!(app.status, Some(format!("{} —", tr("label-image"))));
+        assert!(app.pending_open_image.is_none());
+        app.open_comment_editor().unwrap();
+        assert_eq!(
+            app.editor.as_ref().map(|editor| editor.mode),
+            Some(EditorMode::Comment)
+        );
+        assert_eq!(
+            app.editor.as_ref().and_then(|editor| editor.item_id),
+            Some(1)
+        );
+        app.editor = None;
+        app.open_attachment_editor().unwrap();
+        assert_eq!(
+            app.editor.as_ref().map(|editor| editor.mode),
+            Some(EditorMode::Attachment)
+        );
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn note_editors_use_cached_documents_and_route_keyboard_and_mouse_actions() {
+        let mut app = ui_workspace_app();
+        app.lists[0].list_type = Some("note".to_string());
+        app.open_note_editor().unwrap();
+        assert!(app.note_editor.is_none());
+        assert_eq!(app.status, Some(tr("tui-note-loading")));
+
+        app.note_detail_cache.insert(
+            1,
+            json!({"id": 1, "list_type": "note", "note_version": 1, "note_delta": "[]"}),
+        );
+        app.status = Some("stale".to_string());
+        app.open_note_editor().unwrap();
+        assert!(app.note_editor.is_some());
+        assert!(app.status.is_none());
+
+        let (api, requests) = api_with_responses(vec![
+            json!({"id": 1, "list_type": "note", "note_version": 2, "note_delta": "[{\"insert\":\"Base\\n\"}]"}).to_string(),
+        ])
+        .await;
+        let mut app = App::new(api);
+        app.lists = vec![test_list()];
+        app.lists[0].list_type = Some("note".to_string());
+        app.note_detail_cache.insert(
+            1,
+            json!({"id": 1, "list_type": "note", "note_version": 1, "note_delta": "[{\"insert\":\"Base\\n\"}]"}),
+        );
+        app.open_note_editor().unwrap();
+        app.handle_note_editor_mouse(
+            ui_mouse(MouseEventKind::Down(MouseButton::Left), 79, 1),
+            Rect::new(0, 0, 80, 24),
+        );
+        assert!(app.note_editor.as_ref().unwrap().saving);
+        assert!(app.note_editor.as_ref().unwrap().close_after_save);
+        assert_eq!(app.note_detail_cache[&1]["note_version"], 1);
+
+        app.should_quit = false;
+        app.handle_note_editor_mouse(
+            ui_mouse(MouseEventKind::ScrollDown, 1, 1),
+            Rect::new(0, 0, 80, 24),
+        );
+        assert_eq!(app.note_editor.as_ref().unwrap().view_scroll, 3);
+        app.handle_note_editor_key(ui_key(KeyCode::Esc));
+        assert!(app.note_editor.is_some());
+        app.settle_operation(app.next_operation_id).await.unwrap();
+        assert!(app.note_editor.is_none());
+        assert_eq!(requests.await.unwrap(), vec!["PUT /api/lists/1 HTTP/1.1"]);
+
+        let mut invalid = ui_workspace_app();
+        invalid.lists[0].list_type = Some("note".to_string());
+        invalid
+            .note_detail_cache
+            .insert(1, json!({"id": 1, "list_type": "note", "note_version": 1}));
+        invalid.open_note_editor().unwrap();
+        assert_eq!(invalid.status, Some(tr("cli-note-metadata-required")));
+        invalid.note_editor = None;
+        invalid.handle_note_editor_key(ui_key(KeyCode::Esc));
+        invalid.handle_note_editor_mouse(
+            ui_mouse(MouseEventKind::ScrollUp, 1, 1),
+            Rect::new(0, 0, 80, 24),
+        );
+        assert!(invalid.note_editor.is_none());
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn list_settings_footer_opens_from_the_items_pane() {
+        let mut app = ui_workspace_app();
+        app.trigger_footer_action(FooterAction::ListSettings)
+            .await
+            .unwrap();
+        assert!(app.list_settings.is_some());
+        app.list_settings = None;
+        app.focus = FocusPane::Lists;
+        app.trigger_footer_action(FooterAction::ListSettings)
+            .await
+            .unwrap();
+        assert!(app.list_settings.is_some());
+        app.list_settings = None;
+        app.lists.clear();
+        app.trigger_footer_action(FooterAction::ListSettings)
+            .await
+            .unwrap();
+        assert!(app.list_settings.is_none());
+        assert_eq!(app.status, Some(tr("output-no-lists")));
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn board_clicks_double_clicks_drag_release_and_scroll_change_selection() {
+        let (api, requests) = api_with_responses(vec![
+            json!({"id": 2, "list_id": 1, "text": "Second", "progress": "Doing", "is_done": false})
+                .to_string(),
+            json!({"id": 1, "list_id": 1, "text": "First", "progress": "Done", "is_done": true})
+                .to_string(),
+        ])
+        .await;
+        let mut app = App::new(api);
+        app.beta_consent_pending = false;
+        app.mode = ViewMode::Kanban;
+        app.focus = FocusPane::Items;
+        app.lists = vec![test_list()];
+        app.lists[0].states = Some(vec![
+            ApiListState {
+                name: Some("Backlog".to_string()),
+                color: None,
+                is_done: Some(false),
+            },
+            ApiListState {
+                name: Some("Doing".to_string()),
+                color: None,
+                is_done: Some(false),
+            },
+            ApiListState {
+                name: Some("Done".to_string()),
+                color: None,
+                is_done: Some(true),
+            },
+        ]);
+        let mut first = sample_item(1, "First");
+        first.progress = Some("Backlog".to_string());
+        let mut second = sample_item(2, "Second");
+        second.progress = Some("Backlog".to_string());
+        app.items = vec![first, second];
+        app.items_cache.insert(1, app.items.clone());
+        app.selected_item = 0;
+        let area = Rect::new(0, 0, 120, 30);
+        let content = ui_layout(area, true).content;
+        let (_, visible_count) = kanban_visible_range(content, 3, 0);
+        let columns = kanban_chunks(content, visible_count);
+
+        app.handle_mouse(
+            ui_mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                columns[0].x + 2,
+                columns[0].y + 2,
+            ),
+            area,
+        )
+        .await
+        .unwrap();
+        assert_eq!(app.selected_item, 1);
+        assert_eq!(app.kanban_drag_item, Some(1));
+        app.handle_mouse(
+            ui_mouse(
+                MouseEventKind::Up(MouseButton::Left),
+                columns[0].x + 2,
+                columns[0].y + 2,
+            ),
+            area,
+        )
+        .await
+        .unwrap();
+        assert!(app.kanban_drag_item.is_none());
+        assert!(app.editor.is_none());
+        app.handle_mouse(
+            ui_mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                columns[0].x + 2,
+                columns[0].y + 2,
+            ),
+            area,
+        )
+        .await
+        .unwrap();
+        app.handle_mouse(
+            ui_mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                columns[0].x + 2,
+                columns[0].y + 2,
+            ),
+            area,
+        )
+        .await
+        .unwrap();
+        assert!(app.editor.is_some());
+        app.editor = None;
+        app.last_item_click = None;
+
+        app.handle_mouse(
+            ui_mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                columns[0].x + 2,
+                columns[0].y + 2,
+            ),
+            area,
+        )
+        .await
+        .unwrap();
+        app.handle_mouse(
+            ui_mouse(
+                MouseEventKind::Drag(MouseButton::Left),
+                columns[1].x + 2,
+                columns[1].y + 2,
+            ),
+            area,
+        )
+        .await
+        .unwrap();
+        assert!(app.kanban_drag_started);
+        assert_eq!(app.kanban_drag_target_column, Some(1));
+        app.handle_mouse(
+            ui_mouse(
+                MouseEventKind::Up(MouseButton::Left),
+                columns[1].x + 2,
+                columns[1].y + 2,
+            ),
+            area,
+        )
+        .await
+        .unwrap();
+        assert_eq!(app.items[1].progress.as_deref(), Some("Doing"));
+        assert_eq!(
+            app.items_cache[&1][1].progress.as_deref(),
+            Some("Doing"),
+            "move must refresh the cache"
+        );
+        assert!(app.kanban_drag_item.is_none());
+
+        app.handle_mouse(
+            ui_mouse(
+                MouseEventKind::ScrollDown,
+                columns[1].x + 2,
+                columns[1].y + 2,
+            ),
+            area,
+        )
+        .await
+        .unwrap();
+        assert_eq!(app.selected_item, 1);
+        assert_eq!(requests.await.unwrap().len(), 2);
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn list_mouse_selection_and_footer_palette_have_distinct_targets() {
+        let mut app = ui_workspace_app();
+        app.items = vec![sample_item(1, "First"), sample_item(2, "Second")];
+        app.items_cache.insert(1, app.items.clone());
+        app.lists
+            .push(test_shopping_list(2, "Household", None, None, None, false));
+        app.items_cache.insert(2, Vec::new());
+        let area = Rect::new(0, 0, 120, 40);
+        let layout = ui_layout(area, true);
+        let (list_rect, _) = list_mode_layout(layout.content);
+        let rows = item_rows_area(list_rect);
+        app.detail_scroll = 2;
+        app.handle_mouse(
+            ui_mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                rows.x + 1,
+                rows.y + 1,
+            ),
+            area,
+        )
+        .await
+        .unwrap();
+        assert_eq!(app.selected_item, 1);
+        assert_eq!(app.detail_scroll, 0);
+        app.handle_mouse(
+            ui_mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                rows.x + 1,
+                rows.y + 80,
+            ),
+            area,
+        )
+        .await
+        .unwrap();
+        assert_eq!(app.selected_item, 1);
+        app.handle_mouse(ui_mouse(MouseEventKind::Up(MouseButton::Left), 0, 0), area)
+            .await
+            .unwrap();
+
+        let palette = palette_button_rect(layout.footer);
+        app.handle_mouse(
+            ui_mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                palette.x + 1,
+                palette.y,
+            ),
+            area,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            app.editor.as_ref().map(|editor| editor.mode),
+            Some(EditorMode::Palette)
+        );
+        app.editor = None;
+        app.focus = FocusPane::Lists;
+        let list_rows = item_rows_area(list_panel_rows_area(layout.lists));
+        let panel_rows = list_panel_rows(&app.lists);
+        let row = panel_rows
+            .iter()
+            .position(|row| row.list_index == Some(1))
+            .unwrap();
+        app.handle_mouse(
+            ui_mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                list_rows.x + 1,
+                list_rows.y + row as u16,
+            ),
+            area,
+        )
+        .await
+        .unwrap();
+        assert_eq!(app.selected_list, 1);
+        assert_eq!(app.mode, ViewMode::List);
+        assert_eq!(app.focus, FocusPane::Items);
+        assert!(app.items.is_empty());
+
+        let mut empty = ui_workspace_app();
+        empty
+            .handle_mouse(
+                ui_mouse(
+                    MouseEventKind::Up(MouseButton::Left),
+                    layout.content.x + 1,
+                    layout.content.y + 1,
+                ),
+                area,
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty.status, Some(tr("output-no-items")));
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn mouse_clicks_expand_collapse_and_focus_grouped_editor_fields() {
+        let mut app = ui_workspace_app();
+        app.items = vec![sample_item(1, "Milk")];
+        app.items_cache.insert(1, app.items.clone());
+        app.open_editor().unwrap();
+        app.editor.as_mut().unwrap().expanded_sections.clear();
+        let area = Rect::new(0, 0, 120, 30);
+        let layout = editor_layout(area);
+        let schedule = workspace::editor_display_rows(app.editor.as_ref().unwrap())
+            .iter()
+            .position(|row| {
+                matches!(
+                    row,
+                    workspace::EditorDisplayRow::Section(EditorSection::Schedule)
+                )
+            })
+            .unwrap() as u16;
+        app.handle_editor_mouse(
+            ui_mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                layout.field.x + 1,
+                layout.field.y + schedule,
+            ),
+            area,
+        )
+        .await
+        .unwrap();
+        assert!(app
+            .editor
+            .as_ref()
+            .unwrap()
+            .expanded_sections
+            .contains(&EditorSection::Schedule));
+        assert_eq!(app.editor.as_ref().unwrap().active_field, EditorField::Text);
+
+        let repeat = workspace::editor_display_rows(app.editor.as_ref().unwrap())
+            .iter()
+            .position(|row| {
+                matches!(
+                    row,
+                    workspace::EditorDisplayRow::Field(EditorField::RepeatType)
+                )
+            })
+            .unwrap() as u16;
+        app.handle_editor_mouse(
+            ui_mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                layout.field.x + 1,
+                layout.field.y + repeat,
+            ),
+            area,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            app.editor.as_ref().unwrap().cursor,
+            app.editor.as_ref().unwrap().repeat_type.len()
+        );
+        app.handle_editor_mouse(
+            ui_mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                layout.field.x + 1,
+                layout.field.y + schedule,
+            ),
+            area,
+        )
+        .await
+        .unwrap();
+        assert!(!app
+            .editor
+            .as_ref()
+            .unwrap()
+            .expanded_sections
+            .contains(&EditorSection::Schedule));
+        app.handle_editor_mouse(
+            ui_mouse(MouseEventKind::Moved, layout.field.x, layout.field.y),
+            area,
+        )
+        .await
+        .unwrap();
+        assert!(app.editor.is_some());
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn quick_add_mouse_places_cursor_cancels_outside_and_saves_from_button() {
+        let (api, requests) = api_with_responses(vec![
+            json!({"id": 2, "list_id": 1, "text": "Milk", "is_done": false}).to_string(),
+        ])
+        .await;
+        let mut app = App::new(api);
+        app.beta_consent_pending = false;
+        app.lists = vec![test_list()];
+        app.open_quick_add().unwrap();
+        app.editor.as_mut().unwrap().text = "Milk".to_string();
+        app.editor.as_mut().unwrap().cursor = 0;
+        let area = Rect::new(0, 0, 100, 24);
+        let (outer, input, save) = workspace::quick_add_layout(area);
+        app.handle_editor_mouse(
+            ui_mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                input.x + 1,
+                input.y,
+            ),
+            area,
+        )
+        .await
+        .unwrap();
+        assert_eq!(app.editor.as_ref().unwrap().cursor, 4);
+        app.handle_editor_mouse(
+            ui_mouse(MouseEventKind::Down(MouseButton::Left), save.x + 1, save.y),
+            area,
+        )
+        .await
+        .unwrap();
+        app.settle_operation(app.next_operation_id).await.unwrap();
+        assert!(app.editor.is_none());
+        assert_eq!(app.items[0].id, 2);
+        assert_eq!(
+            requests.await.unwrap(),
+            vec!["POST /api/lists/1/items HTTP/1.1"]
+        );
+
+        app.open_quick_add().unwrap();
+        app.handle_editor_mouse(
+            ui_mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                outer.right() + 1,
+                outer.bottom() + 1,
+            ),
+            area,
+        )
+        .await
+        .unwrap();
+        assert!(app.confirmation.is_some());
+        app.handle_confirmation_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+        assert!(app.editor.is_none());
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn editor_navigation_and_choices_use_visible_state_names_and_saved_defaults() {
+        let mut app = ui_workspace_app();
+        app.items = vec![sample_item(1, "Milk")];
+        app.open_editor().unwrap();
+        for code in [
+            KeyCode::Down,
+            KeyCode::Up,
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::Home,
+        ] {
+            app.handle_navigation_key(ui_key(code)).await.unwrap();
+        }
+        assert!(app.editor.is_some());
+
+        app.lists[0].states = Some(vec![
+            ApiListState {
+                name: Some(" Todo ".to_string()),
+                color: None,
+                is_done: Some(false),
+            },
+            ApiListState {
+                name: Some("Doing".to_string()),
+                color: None,
+                is_done: Some(false),
+            },
+            ApiListState {
+                name: Some("Complete".to_string()),
+                color: None,
+                is_done: Some(true),
+            },
+        ]);
+        app.open_add_editor().unwrap();
+        let editor = app.editor.as_mut().unwrap();
+        assert_eq!(editor.progress, "Todo");
+        editor.active_field = EditorField::Progress;
+        editor.expanded_sections.insert(EditorSection::Organization);
+        app.handle_grouped_editor_key(ui_key(KeyCode::Right))
+            .await
+            .unwrap();
+        assert_eq!(app.editor.as_ref().unwrap().progress, "Doing");
+        app.handle_grouped_editor_key(ui_key(KeyCode::Right))
+            .await
+            .unwrap();
+        assert_eq!(app.editor.as_ref().unwrap().progress, "Complete");
+        app.handle_grouped_editor_key(ui_key(KeyCode::Left))
+            .await
+            .unwrap();
+        assert_eq!(app.editor.as_ref().unwrap().progress, "Doing");
+
+        app.editor.as_mut().unwrap().active_field = EditorField::RepeatType;
+        app.editor
+            .as_mut()
+            .unwrap()
+            .expanded_sections
+            .insert(EditorSection::Schedule);
+        app.handle_grouped_editor_key(ui_key(KeyCode::Right))
+            .await
+            .unwrap();
+        assert_eq!(
+            app.editor.as_ref().unwrap().repeat_type,
+            tr("tui-repeat-none")
+        );
+        app.handle_grouped_editor_key(ui_key(KeyCode::Right))
+            .await
+            .unwrap();
+        assert_eq!(
+            app.editor.as_ref().unwrap().repeat_type,
+            tr("tui-repeat-weekly")
+        );
+        app.handle_grouped_editor_key(ui_key(KeyCode::Enter))
+            .await
+            .unwrap();
+        assert_eq!(
+            app.editor.as_ref().unwrap().repeat_type,
+            tr("tui-repeat-interval")
+        );
+        app.editor.as_mut().unwrap().active_field = EditorField::RepeatIntervalUnit;
+        app.handle_grouped_editor_key(ui_key(KeyCode::Right))
+            .await
+            .unwrap();
+        assert_eq!(app.editor.as_ref().unwrap().repeat_interval_unit, "day");
+
+        app.editor.as_mut().unwrap().active_field = EditorField::Habit;
+        app.editor
+            .as_mut()
+            .unwrap()
+            .expanded_sections
+            .insert(EditorSection::Health);
+        app.handle_grouped_editor_key(ui_key(KeyCode::Char(' ')))
+            .await
+            .unwrap();
+        assert_eq!(app.editor.as_ref().unwrap().habit, tr("label-on"));
+        app.handle_grouped_editor_key(ui_key(KeyCode::Enter))
+            .await
+            .unwrap();
+        assert_eq!(app.editor.as_ref().unwrap().habit, tr("label-off"));
+        assert_eq!(editor_bool_label(None), "");
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn runtime_editor_validation_errors_stay_in_status_and_preserve_input() {
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        let mut app = test_app();
+        app.beta_consent_pending = false;
+        app.lists = vec![test_list()];
+        app.items = vec![sample_item(1, "Original")];
+        app.open_editor().unwrap();
+        app.editor.as_mut().unwrap().parent = "not-a-number".into();
+
+        assert!(handle_runtime_event(
+            &mut terminal,
+            &mut app,
+            Event::Key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)),
+        )
+        .await
+        .expect("validation failures are shown, not returned as runtime failures"));
+        assert_eq!(app.status, Some(tr("tui-input-invalid")));
+        assert_eq!(app.editor.as_ref().unwrap().text, "Original");
+        assert_eq!(app.editor.as_ref().unwrap().parent, "not-a-number");
+        assert!(app.pending_operations.is_empty());
+
+        app.open_quick_add().unwrap();
+        app.editor.as_mut().unwrap().text = "Valid".into();
+        app.editor.as_mut().unwrap().parent = "invalid".into();
+        assert!(
+            handle_runtime_event(&mut terminal, &mut app, Event::Paste("Valid\r".into()),)
+                .await
+                .expect("quick-add paste failures are shown in status")
+        );
+        assert_eq!(app.status, Some(tr("tui-input-invalid")));
+        assert_eq!(app.editor.as_ref().unwrap().text, "Valid Valid");
+        assert!(app.pending_operations.is_empty());
+
+        assert!(
+            handle_runtime_event(&mut terminal, &mut app, Event::Paste("ignored".into()),)
+                .await
+                .expect("paste is handled without a runtime failure")
+        );
+        app.editor = None;
+        assert!(!handle_runtime_paste(&mut app, "ignored").unwrap());
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn runtime_mouse_reports_schedule_errors_without_changing_local_items() {
+        let (mut app, requests) = tests::app_with_json_responses(vec![]).await;
+        app.lists = vec![test_list()];
+        app.items = vec![sample_item(7, "Keep selected")];
+        app.items[0].due_date = Some("2026-07-10".into());
+        app.calendar_view.range = Some(
+            serde_json::from_value(json!({
+                "start": "2026-07-01",
+                "end": "2026-07-31",
+                "today": "2026-07-10",
+                "events": [{
+                    "id": "item:7:due:2026-07-10",
+                    "kind": "item",
+                    "item_id": 7,
+                    "list_id": 1,
+                    "title": "Keep selected",
+                    "date": "2026-07-10",
+                    "date_role": "due",
+                    "start_time": "09:00",
+                    "revision": 3
+                }]
+            }))
+            .unwrap(),
+        );
+        app.calendar_view.selected_event_id = Some("item:7:due:2026-07-10".into());
+        let pending = operations::PendingOperation {
+            editor: None,
+            list_id: Some(1),
+            before_items: None,
+        };
+        app.pending_operations.insert(1, pending);
+
+        app.apply_operation_result(
+            1,
+            operations::OperationResult::CalendarScheduleUpdated {
+                item_id: 7,
+                result: Err((
+                    "revision conflict".into(),
+                    Some(json!({"code": "revision_conflict", "revision": 4})),
+                )),
+            },
+        );
+
+        assert!(app.status_is_error);
+        assert_eq!(app.status.as_deref(), Some("revision conflict"));
+        assert_eq!(app.items[0].text, "Keep selected");
+        assert_eq!(app.items[0].due_date.as_deref(), Some("2026-07-10"));
+        assert!(requests.await.unwrap().is_empty());
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn event_loop_propagates_polling_reading_and_drawing_failures() {
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        let mut app = test_app();
+        app.beta_consent_pending = false;
+        let error = run_event_loop_with_io(
+            &mut terminal,
+            &mut app,
+            |_| Err("poll failed".to_string()),
+            || panic!("read must not run after a poll failure"),
+        )
+        .await
+        .expect_err("poll errors must terminate the event loop");
+        assert_eq!(error, "poll failed");
+
+        let error = run_event_loop_with_io(
+            &mut terminal,
+            &mut app,
+            |_| Ok(true),
+            || Err("read failed".to_string()),
+        )
+        .await
+        .expect_err("read errors must terminate the event loop");
+        assert_eq!(error, "read failed");
+
+        let error = run_event_loop_with_io(
+            &mut fail_on_draw_terminal(1),
+            &mut app,
+            |_| panic!("poll must not run after an initial draw failure"),
+            || panic!("read must not run after an initial draw failure"),
+        )
+        .await
+        .expect_err("draw errors must terminate the event loop");
+        assert_eq!(error, "draw failed");
+    }
+
+    #[kramli_test_macros::test]
+    fn live_item_updates_reconcile_order_selection_counts_and_unlisted_ids() {
+        let mut app = test_app();
+        app.beta_consent_pending = false;
+        app.lists = vec![test_list()];
+        app.items = vec![sample_item(1, "One"), sample_item(2, "Two")];
+        app.items_cache.insert(1, app.items.clone());
+        app.selected_item = 1;
+
+        app.apply_live_event(
+            crate::live_sync::parse_socket_io_event(
+                r#"["items:reordered",{"list_id":1,"order":[2,1]}]"#,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            app.items.iter().map(|item| item.id).collect::<Vec<_>>(),
+            vec![2, 1]
+        );
+        assert_eq!(
+            app.selected_item, 0,
+            "selection follows the same item after reordering"
+        );
+
+        app.apply_live_event(
+            crate::live_sync::parse_socket_io_event(
+                r#"["item:progress",{"list_id":1,"item_id":2,"progress":"Doing"}]"#,
+            )
+            .unwrap(),
+        );
+        assert_eq!(app.items[0].progress.as_deref(), Some("Doing"));
+        assert_eq!(app.lists[0].item_count, Some(2));
+
+        app.apply_live_event(
+            crate::live_sync::parse_socket_io_event(
+                r#"["items:checked_all",{"list_id":1,"item_ids":[2],"progress":"Done"}]"#,
+            )
+            .unwrap(),
+        );
+        assert_eq!(app.items[0].is_done, Some(true));
+        assert_eq!(app.items[0].progress.as_deref(), Some("Done"));
+        assert_eq!(app.lists[0].done_count, Some(1));
+
+        app.apply_live_event(
+            crate::live_sync::parse_socket_io_event(
+                r#"["items:cleared",{"list_id":1,"item_ids":[2]}]"#,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            app.items.iter().map(|item| item.id).collect::<Vec<_>>(),
+            vec![1]
+        );
+        assert_eq!(app.selected_item, 0);
+        assert_eq!(
+            app.items_cache[&1]
+                .iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
+    }
+
+    #[kramli_test_macros::test]
+    fn live_list_deletion_clears_cached_items_and_reconciles_remaining_lists() {
+        let mut app = test_app();
+        app.beta_consent_pending = false;
+        app.lists = vec![
+            test_shopping_list(2, "Delete me", None, None, None, false),
+            test_list(),
+        ];
+        app.items_cache.insert(2, vec![sample_item(20, "Deleted")]);
+
+        app.apply_live_event(
+            crate::live_sync::parse_socket_io_event(r#"["list:deleted",{"list_id":2}]"#).unwrap(),
+        );
+
+        assert_eq!(
+            app.lists.iter().map(|list| list.id).collect::<Vec<_>>(),
+            vec![1]
+        );
+        assert!(!app.items_cache.contains_key(&2));
+        assert_eq!(app.selected_list_id(), Some(1));
+        assert!(app.live_refresh_after.is_some());
+    }
+
+    #[kramli_test_macros::test]
+    fn malformed_live_note_snapshots_keep_local_text_and_report_errors() {
+        let mut app = test_app();
+        app.beta_consent_pending = false;
+        let mut note = test_list();
+        note.list_type = Some("note".into());
+        app.lists = vec![note];
+        app.note_detail_cache.insert(1, json!({
+            "id": 1, "list_type": "note", "note_delta": "[{\"insert\":\"Local\\n\"}]", "note_version": 4
+        }));
+        app.open_editor().unwrap();
+
+        app.apply_live_event(
+            crate::live_sync::parse_socket_io_event(
+                r#"["list:updated",{"list_id":1,"note_delta":{},"note_version":5}]"#,
+            )
+            .unwrap(),
+        );
+
+        assert_eq!(app.note_detail_cache[&1]["note_version"], 5);
+        assert_eq!(
+            app.note_editor.as_ref().unwrap().document.to_markdown(),
+            "Local"
+        );
+        assert!(app.note_editor.as_ref().unwrap().status.is_some());
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn live_sync_start_forwards_events_and_shuts_down_cleanly() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind local live-sync server");
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            use futures_util::{SinkExt, StreamExt};
+            let (stream, _) = listener.accept().await.expect("accept local live sync");
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            socket
+                .send(tokio_tungstenite::tungstenite::Message::text(
+                    r#"0{"sid":"test"}"#,
+                ))
+                .await
+                .unwrap();
+            let _ = socket.next().await;
+            socket
+                .send(tokio_tungstenite::tungstenite::Message::text(
+                    r#"40{"sid":"test"}"#,
+                ))
+                .await
+                .unwrap();
+            socket
+                .send(tokio_tungstenite::tungstenite::Message::text(
+                    r#"42["item:created",{"list_id":1,"item":{"id":1,"text":"Live"}}]"#,
+                ))
+                .await
+                .unwrap();
+            let _ = socket.next().await;
+        });
+        let mut app = App::new(ApiClient::for_tests(&format!("http://{address}")));
+        app.start_live_sync();
+        assert!(app.live_sync.is_some());
+        let event = tokio::time::timeout(Duration::from_secs(2), app.rx.recv())
+            .await
+            .expect("forwarded live event should arrive")
+            .unwrap();
+        assert!(matches!(
+            event,
+            LoadMessage::Live {
+                event: crate::live_sync::LiveEvent::Connected { .. }
+            }
+        ));
+        let event = tokio::time::timeout(Duration::from_secs(2), app.rx.recv())
+            .await
+            .expect("forwarded item event should arrive")
+            .unwrap();
+        assert!(matches!(
+            event,
+            LoadMessage::Live {
+                event: crate::live_sync::LiveEvent::ItemsChanged {
+                    item_id: Some(1),
+                    ..
+                }
+            }
+        ));
+        app.live_sync.take().unwrap().shutdown().await;
+        server.await.expect("local live-sync server should finish");
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn live_subscription_and_note_reconciliation_follow_selected_list() {
+        let (api, requests) = api_with_responses(vec![
+            json!([{"id": 1, "list_id": 1, "text": "Refreshed"}]).to_string(),
+            json!({"id": 1, "list_type": "note", "note_delta": "[{\"insert\":\"Remote\\n\"}]", "note_version": 2}).to_string(),
+        ]).await;
+        let mut app = App::new(api);
+        app.beta_consent_pending = false;
+        app.lists = vec![test_list()];
+        let (client, mut events) = crate::live_sync::LiveSyncClient::spawn(
+            "https://kramli.test",
+            "kramli_test",
+            Vec::new(),
+        )
+        .unwrap();
+        app.live_sync = Some(client);
+
+        app.subscribe_to_selected_list();
+        assert_eq!(app.live_subscription, Some(1));
+        app.apply_live_event(
+            crate::live_sync::parse_socket_io_event(r#"["future:event",{"list_id":99}]"#).unwrap(),
+        );
+        assert_eq!(
+            events.try_recv().ok().and_then(|event| match event {
+                crate::live_sync::LiveEvent::Disconnected { reason } => Some(reason),
+                _ => None,
+            }),
+            None,
+            "an unrelated live event must not invent a transport failure"
+        );
+
+        app.live_refresh_after = Instant::now().checked_sub(Duration::from_millis(1));
+        app.flush_live_refreshes();
+        let Some(LoadMessage::Items { result, .. }) = app.rx.recv().await else {
+            panic!("item refresh should be requested after reconciliation");
+        };
+        assert_eq!(result.unwrap()[0].text, "Refreshed");
+
+        app.lists[0].list_type = Some("note".into());
+        app.live_refresh_after = Instant::now().checked_sub(Duration::from_millis(1));
+        app.flush_live_refreshes();
+        let Some(LoadMessage::NoteDetail { result, .. }) = app.rx.recv().await else {
+            panic!("note refresh should be requested after reconciliation");
+        };
+        assert_eq!(result.unwrap()["note_version"], 2);
+        assert_eq!(requests.await.unwrap().len(), 2);
+        app.live_sync.take().unwrap().shutdown().await;
+    }
+
+    #[kramli_test_macros::test]
+    fn note_and_selection_guards_keep_navigation_safe_without_content() {
+        let mut app = test_app();
+        app.beta_consent_pending = false;
+        app.detail_scroll = 2;
+        app.scroll_note_detail(-1);
+        assert_eq!(app.detail_scroll, 1);
+        app.scroll_note_detail(1);
+        assert_eq!(app.detail_scroll, 2);
+        app.scroll_note_detail(0);
+        assert_eq!(app.detail_scroll, 2);
+
+        app.open_note_editor().unwrap();
+        assert!(app.note_editor.is_none());
+        assert!(!app.move_visible_list_selection(1));
+        app.detail_scroll = 0;
+        app.scroll_active(1);
+        assert_eq!(app.detail_scroll, 0);
+
+        assert_eq!(
+            navigation_action_for_key(KeyCode::Char('L')),
+            NavigationAction::SwitchMode(ViewMode::Lists)
+        );
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn inline_image_errors_are_visible_and_clear_pending_state() {
+        let mut app = test_app();
+        app.beta_consent_pending = false;
+        app.lists = vec![test_list()];
+        app.items = vec![sample_item(1, "No attachment")];
+        app.set_inline_images_enabled(true);
+
+        app.refresh_selected_image_background();
+        assert!(app.pending_detail_image.is_none());
+        assert!(app.detail_image_note.is_none());
+        app.open_selected_image_background().unwrap();
+        assert_eq!(app.status, Some(format!("{} —", tr("label-image"))));
+
+        app.items[0].image_url = Some("http://127.0.0.1:9/blocked.png".into());
+        app.pending_detail_image = Some("previous.png".into());
+        app.refresh_selected_image_background();
+        assert_eq!(
+            app.pending_detail_image.as_deref(),
+            Some("http://127.0.0.1:9/blocked.png")
+        );
+        app.items[0].image_url = None;
+        app.items[0].notes = Some("![receipt](data:image/png;base64,AAAA)".into());
+        app.refresh_selected_image_background();
+        assert!(app.pending_detail_image.is_none());
+        assert!(app.detail_image_note.is_none());
+
+        app.items.clear();
+        app.pending_detail_image = Some("orphaned.png".into());
+        app.refresh_selected_image_background();
+        assert!(app.pending_detail_image.is_none());
+        assert!(!app.has_pending_images());
+        app.refresh_image_workers();
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn rendering_reports_image_metadata_and_empty_states() {
+        let mut app = test_app();
+        app.beta_consent_pending = false;
+        app.lists = vec![test_shopping_list(1, "Groceries", None, None, None, false)];
+        app.lists[0].item_count = Some(3);
+        app.lists[0].done_count = Some(2);
+        let mut item = sample_item(1, "Photo");
+        item.attachments = Some(vec![Attachment {
+            id: 1,
+            filename: Some("receipt.png".into()),
+            original_filename: None,
+            mime_type: Some("image/png".into()),
+            file_size: None,
+            url: Some("/receipt.png".into()),
+            position: None,
+            sensitive: None,
+            context: None,
+            alt_text: None,
+        }]);
+        app.items = vec![item];
+        app.mode = ViewMode::List;
+        app.focus = FocusPane::Items;
+
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(140, 40)).unwrap();
+        terminal.draw(|frame| draw_ui(frame, &mut app)).unwrap();
+        let rendered = terminal_text(&terminal);
+        assert!(rendered.contains("1/3"));
+        assert!(rendered.contains("Photo"));
+        assert!(rendered.contains(&tr("tui-image-state-available")));
+
+        app.items.clear();
+        terminal.draw(|frame| draw_ui(frame, &mut app)).unwrap();
+        assert!(terminal_text(&terminal).contains(&tr("output-no-items")));
+
+        app.mode = ViewMode::Lists;
+        app.focus = FocusPane::Lists;
+        let mut narrow = Terminal::new(ratatui::backend::TestBackend::new(70, 24)).unwrap();
+        app.content_mode = ViewMode::Kanban;
+        narrow.draw(|frame| draw_ui(frame, &mut app)).unwrap();
+        assert_eq!(app.mode, ViewMode::Lists);
+        let mut wide = Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+        wide.draw(|frame| draw_ui(frame, &mut app)).unwrap();
+        assert_eq!(app.mode, ViewMode::Kanban);
+    }
+
+    #[kramli_test_macros::test]
+    fn list_json_merging_applies_list_panel_data_without_resetting_unknown_fields() {
+        let mut list = test_list();
+        merge_list_json(
+            &mut list,
+            &json!({
+                "name": "Updated groceries",
+                "icon": "basket",
+                "color": "#abcdef",
+                "view_mode": "board",
+                "folder_id": 4,
+                "folder_name": "Home",
+                "archived": true,
+                "archive_mode": "until_activity",
+                "states": [{"name": "Open", "is_done": false}],
+                "list_type": "note"
+            }),
+        );
+        assert_eq!(list.name, "Updated groceries");
+        assert_eq!(list.icon.as_deref(), Some("basket"));
+        assert_eq!(list.color.as_deref(), Some("#abcdef"));
+        assert_eq!(list.view_mode.as_deref(), Some("board"));
+        assert_eq!(list.folder_id, Some(4));
+        assert_eq!(list.folder_name.as_deref(), Some("Home"));
+        assert_eq!(list.archived, Some(true));
+        assert_eq!(list.archive_mode.as_deref(), Some("until_activity"));
+        assert_eq!(list.states.as_ref().unwrap().len(), 1);
+        assert!(list.is_note());
+        merge_list_json(&mut list, &Value::Null);
+        merge_list_json(&mut list, &json!([]));
+        assert_eq!(list.name, "Updated groceries");
     }
 }

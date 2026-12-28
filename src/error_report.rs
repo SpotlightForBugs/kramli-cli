@@ -20,6 +20,8 @@ pub(crate) struct ErrorInfo {
     /// Exact error text returned to the caller; used to match the record to
     /// the error that finally reached `main`.
     pub rendered: String,
+    /// Original JSON error response, retained for structured conflict UI.
+    pub payload: Option<Value>,
 }
 
 static ALREADY_REPORTED: AtomicBool = AtomicBool::new(false);

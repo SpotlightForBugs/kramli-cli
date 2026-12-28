@@ -16,7 +16,6 @@ use image::{DynamicImage, ImageFormat};
 use ratatui_image::picker::ProtocolType;
 use tokio::task::JoinSet;
 
-use crate::config::Config;
 use crate::models::{Folder, SearchListHit, ShoppingList};
 use crate::tui::{self, ImageProtocolPreference};
 
@@ -32,6 +31,7 @@ pub(crate) const DEFAULT_LIST_ICON_ASSET: &str = "tag";
 pub(crate) enum InlineProtocol {
     Iterm2,
     Kitty,
+    Sixel,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -80,7 +80,8 @@ pub(crate) fn select_protocol(
     match protocol {
         ProtocolType::Iterm2 => Some(InlineProtocol::Iterm2),
         ProtocolType::Kitty => Some(InlineProtocol::Kitty),
-        ProtocolType::Halfblocks | ProtocolType::Sixel => None,
+        ProtocolType::Sixel => Some(InlineProtocol::Sixel),
+        ProtocolType::Halfblocks => None,
     }
 }
 
@@ -96,10 +97,7 @@ fn environment_allows_inline_icons(
             .is_none_or(|value| value.is_empty() || value.eq_ignore_ascii_case("auto"))
 }
 
-fn active_protocol(config: &Config) -> Option<InlineProtocol> {
-    if !config.bootstrap_icons_enabled() {
-        return None;
-    }
+fn active_protocol() -> Option<InlineProtocol> {
     let style = std::env::var(KRAMLI_ICON_STYLE_ENV).ok();
     let multiplexed = std::env::var_os(TMUX_ENV).is_some() || std::env::var_os(STY_ENV).is_some();
     if !environment_allows_inline_icons(
@@ -131,7 +129,15 @@ pub(crate) fn encode_sequence(protocol: InlineProtocol, png: &[u8]) -> String {
             png.len()
         ),
         InlineProtocol::Kitty => encode_kitty(&payload),
+        InlineProtocol::Sixel => encode_sixel(png),
     }
+}
+
+fn encode_sixel(png: &[u8]) -> String {
+    let image = image::load_from_memory(png).unwrap_or_else(|_| DynamicImage::new_rgba8(1, 1));
+    ratatui_image::protocol::sixel::Sixel::new(image, (ICON_CELLS, 1).into(), false)
+        .map(|protocol| protocol.data)
+        .unwrap_or_default()
 }
 
 fn encode_kitty(payload: &str) -> String {
@@ -156,7 +162,7 @@ fn encode_kitty(payload: &str) -> String {
 }
 
 async fn prepare(assets: Vec<String>) {
-    let Some(protocol) = active_protocol(&Config::load()) else {
+    let Some(protocol) = active_protocol() else {
         return;
     };
     let mut seen = HashSet::new();
@@ -269,7 +275,7 @@ mod tests {
         );
         assert_eq!(
             select_protocol(ImageProtocolPreference::Auto, Some(ProtocolType::Sixel)),
-            None
+            Some(InlineProtocol::Sixel)
         );
         assert_eq!(select_protocol(ImageProtocolPreference::Auto, None), None);
         assert_eq!(
@@ -345,6 +351,35 @@ mod tests {
     }
 
     #[kramli_test_macros::test]
+    fn sixel_sequence_contains_actual_sixel_artwork() {
+        let sequence = encode_sequence(InlineProtocol::Sixel, &sample_png());
+        assert!(
+            sequence.contains("\x1bP") && sequence.contains('q'),
+            "{sequence:?}"
+        );
+        assert!(sequence.ends_with("\x1b\\"), "{sequence:?}");
+        assert!(!sequence.is_empty());
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn prepared_sequences_deduplicate_assets_and_survive_invalid_images() {
+        crate::test_env::with_env_vars_async(&[("KRAMLI_TUI_IMAGE_PROTOCOL", "off")], || async {
+            prepare_for_folders(&[]).await;
+            prepare_for_search_lists(&[]).await;
+        })
+        .await;
+        assert!(encode_png(&DynamicImage::new_rgba8(4, 4)).is_ok());
+        let fallback = encode_sixel(b"invalid");
+        assert!(fallback.contains("\x1bP") && fallback.ends_with("\x1b\\"));
+        store_sequence_for_test("inline-repeated", Some("cached"));
+        assert_eq!(
+            sequence_for(Some("bi-inline-repeated"), IconKind::List).as_deref(),
+            Some("cached")
+        );
+        store_sequence_for_test("inline-repeated", None);
+    }
+
+    #[kramli_test_macros::test]
     fn sequence_for_uses_the_stored_asset() {
         store_sequence_for_test("inline-test-icon", Some("SEQ"));
         assert_eq!(
@@ -359,7 +394,18 @@ mod tests {
     }
 
     #[kramli_test_macros::tokio_test]
-    async fn prepare_fetches_nothing_when_bootstrap_icons_are_disabled() {
+    async fn legacy_opt_out_does_not_change_protocol_selection() {
+        crate::test_env::with_env_vars_async(&[("KRAMLI_BOOTSTRAP_ICONS", "0")], || async {
+            assert_eq!(
+                select_protocol(ImageProtocolPreference::Forced(ProtocolType::Iterm2), None),
+                Some(InlineProtocol::Iterm2)
+            );
+        })
+        .await;
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn bundled_icons_are_prepared_even_with_legacy_opt_out_value() {
         store_sequence_for_test("inline-skip-icon", None);
         let lists = vec![serde_json::from_value::<ShoppingList>(serde_json::json!({
             "id": 1,
@@ -367,9 +413,15 @@ mod tests {
             "icon": "bi-inline-skip-icon"
         }))
         .expect("list parses")];
-        crate::test_env::with_env_vars_async(&[("KRAMLI_BOOTSTRAP_ICONS", "0")], || async {
-            prepare_for_lists(&lists).await;
-        })
+        crate::test_env::with_env_vars_async(
+            &[
+                ("KRAMLI_BOOTSTRAP_ICONS", "0"),
+                ("KRAMLI_TUI_IMAGE_PROTOCOL", "off"),
+            ],
+            || async {
+                prepare_for_lists(&lists).await;
+            },
+        )
         .await;
         assert_eq!(
             sequence_for(Some("bi-inline-skip-icon"), IconKind::List),

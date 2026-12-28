@@ -2,20 +2,30 @@
 
 mod api;
 mod attachments;
+mod bundled_icons;
+mod calendar;
+mod calendar_events;
 mod cli;
 mod config;
 mod error_report;
 mod i18n;
+mod icon_images;
 mod inline_icons;
 mod internal_links;
+mod live_sync;
 mod mcp;
+mod mermaid;
 mod models;
 mod note;
+mod note_editor;
 mod output;
+mod schedule_text;
 mod telemetry;
 #[cfg(test)]
 mod test_env;
+mod time_tracking;
 mod tui;
+mod tui_cache;
 
 #[cfg(not(test))]
 use clap::Parser;
@@ -31,7 +41,6 @@ use std::process::ExitCode;
 const CLICOLOR_FORCE_ENV: &str = "CLICOLOR_FORCE";
 const NO_COLOR_ENV: &str = "NO_COLOR";
 const TERM_ENV: &str = "TERM";
-const KRAMLI_ICON_STYLE_ENV: &str = "KRAMLI_ICON_STYLE";
 
 #[cfg(not(test))]
 fn main() -> ExitCode {
@@ -182,6 +191,7 @@ fn init_telemetry_when(enabled: bool) -> Option<sentry::ClientInitGuard> {
                 auto_session_tracking: false,
                 traces_sample_rate: telemetry::traces_sample_rate(),
                 before_send: Some(std::sync::Arc::new(telemetry::scrub_event)),
+                transport: Some(std::sync::Arc::new(telemetry::ScrubbingTransportFactory)),
                 ..sentry::ClientOptions::default()
             },
         ))
@@ -235,17 +245,6 @@ where
         println!("{}", tr("main-consent-telemetry-change"));
         let enabled = ask_confirm(&tr("main-consent-telemetry-prompt"), true)?;
         cfg.set_telemetry_enabled(enabled);
-        changed = true;
-    }
-
-    let icon_style_chosen = std::env::var(KRAMLI_ICON_STYLE_ENV)
-        .ok()
-        .is_some_and(|value| !value.trim().is_empty());
-    if cli.interactive && !icon_style_chosen && !cfg.bootstrap_icons_preference_set() {
-        println!();
-        println!("{}", tr("main-consent-bootstrap-body"));
-        let enabled = ask_confirm(&tr("main-consent-bootstrap-prompt"), true)?;
-        cfg.set_bootstrap_icons_enabled(enabled);
         changed = true;
     }
 
@@ -525,9 +524,6 @@ mod tests {
                 ("DO_NOT_TRACK", ""),
                 ("KRAMLI_NO_TELEMETRY", ""),
                 ("KRAMLI_TELEMETRY", ""),
-                ("KRAMLI_BOOTSTRAP_ICONS", ""),
-                ("KRAMLI_TUI_BOOTSTRAP_ICONS", ""),
-                ("KRAMLI_LOAD_BOOTSTRAP_ICONS", ""),
             ],
             || {
                 let cli = cli_for(Some(Commands::Status));
@@ -543,7 +539,7 @@ mod tests {
 
                 let saved = Config::load();
                 assert!(saved.telemetry_preference_set());
-                assert!(!saved.bootstrap_icons_preference_set());
+
                 assert!(!saved.telemetry_enabled());
 
                 let _ = std::fs::remove_file(Config::path());
@@ -562,7 +558,7 @@ mod tests {
     }
 
     #[kramli_test_macros::test]
-    fn first_run_prompt_only_asks_bootstrap_when_telemetry_is_saved() {
+    fn first_run_prompt_does_not_ask_for_local_icons() {
         let config_root = std::env::temp_dir().join(format!(
             "kramli-main-bootstrap-only-{}-{}",
             std::process::id(),
@@ -594,7 +590,7 @@ mod tests {
                         .to_str()
                         .expect("config path should be valid utf-8"),
                 ),
-                (KRAMLI_ICON_STYLE_ENV, ""),
+                (crate::output::KRAMLI_ICON_STYLE_ENV, ""),
             ],
             || {
                 let mut cli = cli_for(Some(Commands::Status));
@@ -604,15 +600,25 @@ mod tests {
                     prompts.push((prompt.to_string(), default));
                     confirm_true(prompt, default)
                 })
-                .expect("bootstrap-only prompt should succeed");
+                .expect("local icons should not prompt");
 
-                assert_eq!(prompts.len(), 1);
-                assert!(prompts[0].0.contains("Bootstrap") || prompts[0].0.contains("bootstrap"));
+                assert!(prompts.is_empty());
+                assert!(!saved_icons_prompt_seen(&prompts));
+                assert!(saved_icons_prompt_seen(&[(
+                    "2,078 Bootstrap icons".into(),
+                    true
+                )]));
                 let saved = Config::load();
                 assert!(saved.telemetry_enabled());
-                assert!(saved.bootstrap_icons_enabled());
             },
         );
+    }
+
+    fn saved_icons_prompt_seen(prompts: &[(String, bool)]) -> bool {
+        prompts.iter().any(|(prompt, _)| {
+            let prompt = prompt.to_ascii_lowercase();
+            prompt.contains("bootstrap") || prompt.contains("2078") || prompt.contains("2.078")
+        })
     }
 
     #[kramli_test_macros::test]
@@ -683,9 +689,6 @@ mod tests {
                 ("DO_NOT_TRACK", ""),
                 ("KRAMLI_NO_TELEMETRY", ""),
                 ("KRAMLI_TELEMETRY", ""),
-                ("KRAMLI_BOOTSTRAP_ICONS", ""),
-                ("KRAMLI_TUI_BOOTSTRAP_ICONS", ""),
-                ("KRAMLI_LOAD_BOOTSTRAP_ICONS", ""),
             ],
             || {
                 let cli = cli_for(Some(Commands::Status));
@@ -709,7 +712,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&config_root).expect("temp config root should exist");
         let config_path = config_root.join("config.json");
-        std::fs::write(&config_path, r#"{"telemetry_enabled":true}"#).expect("seed config");
+        std::fs::write(&config_path, r#"{"telemetry_enabled":null}"#).expect("seed config");
         let mut permissions = std::fs::metadata(&config_path)
             .expect("config metadata")
             .permissions();
@@ -724,7 +727,7 @@ mod tests {
                         .to_str()
                         .expect("config path should be valid utf-8"),
                 ),
-                (KRAMLI_ICON_STYLE_ENV, ""),
+                (crate::output::KRAMLI_ICON_STYLE_ENV, ""),
             ],
             || {
                 let mut cli = cli_for(Some(Commands::Status));
@@ -738,6 +741,12 @@ mod tests {
         let mut permissions = std::fs::metadata(&config_path)
             .expect("config metadata")
             .permissions();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            permissions.set_mode(0o600);
+        }
+        #[cfg(not(unix))]
         permissions.set_readonly(false);
         let _ = std::fs::set_permissions(&config_path, permissions);
         let _ = std::fs::remove_dir_all(config_root);

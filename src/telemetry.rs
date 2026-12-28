@@ -7,8 +7,11 @@
 
 use crate::config::Config;
 use sentry::protocol::{Context, Event, Frame, Map, SpanStatus, Stacktrace, Value};
+use sentry::transports::DefaultTransportFactory;
+use sentry::{Envelope, Transport, TransportFactory, TransportOptions};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 const SAFE_TAG_KEYS: &[&str] = &[
     "action",
@@ -20,6 +23,7 @@ const SAFE_TAG_KEYS: &[&str] = &[
     "error.category",
     "mode",
     "operation",
+    "note.conflict",
     "outcome",
     "surface",
     "view",
@@ -370,6 +374,103 @@ pub(crate) fn scrub_event(mut event: Event<'static>) -> Option<Event<'static>> {
     Some(event)
 }
 
+/// Sanitize every envelope at the transport boundary, including transactions,
+/// which do not necessarily pass through `before_send` in this SDK version.
+pub(crate) fn scrub_envelope(envelope: Envelope) -> Envelope {
+    let items = envelope.into_items().filter_map(|item| match item {
+        sentry::protocol::EnvelopeItem::Event(event) => {
+            scrub_event(event).map(sentry::protocol::EnvelopeItem::Event)
+        }
+        sentry::protocol::EnvelopeItem::Transaction(transaction) => Some(
+            sentry::protocol::EnvelopeItem::Transaction(scrub_transaction(transaction)),
+        ),
+        _ => None,
+    });
+    let mut scrubbed = Envelope::new();
+    for item in items {
+        scrubbed.add_item(item);
+    }
+    scrubbed
+}
+
+fn scrub_transaction(
+    mut transaction: sentry::protocol::Transaction<'static>,
+) -> sentry::protocol::Transaction<'static> {
+    transaction.name = transaction
+        .name
+        .take()
+        .filter(|name| is_safe_metric_label(name));
+    transaction.server_name = None;
+    transaction.environment = None;
+    transaction.request = None;
+    transaction.user = None;
+    transaction.sdk = None;
+    transaction
+        .tags
+        .retain(|key, value| is_safe_tag(key, value));
+    transaction
+        .extra
+        .retain(|key, value| is_safe_extra_key(key) && is_safe_extra_value(value));
+    transaction.contexts.retain(|key, _| key == "trace");
+    for span in &mut transaction.spans {
+        span.description = span
+            .description
+            .take()
+            .filter(|description| is_safe_metric_label(description));
+        span.op = span
+            .op
+            .take()
+            .filter(|operation| is_safe_metric_label(operation));
+        span.data.retain(|key, value| {
+            matches!(
+                key.as_str(),
+                "argument.count"
+                    | "api.query_count"
+                    | "api.rate_limit_wait_ms"
+                    | "api.request_bytes"
+                    | "api.response_bytes"
+                    | "api.retry_count"
+                    | "cli.has_command"
+                    | "conflict.count"
+                    | "note_version"
+                    | "save.revision"
+                    | "socket.reconnect_attempt"
+            ) && matches!(value, Value::Number(_) | Value::Bool(_))
+        });
+        span.tags.retain(|key, value| is_safe_tag(key, value));
+    }
+    transaction
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct ScrubbingTransportFactory;
+
+impl TransportFactory for ScrubbingTransportFactory {
+    fn create_transport_with_options(&self, options: TransportOptions) -> Arc<dyn Transport> {
+        Arc::new(ScrubbingTransport {
+            inner: DefaultTransportFactory.create_transport_with_options(options),
+        })
+    }
+}
+
+struct ScrubbingTransport {
+    inner: Arc<dyn Transport>,
+}
+
+impl Transport for ScrubbingTransport {
+    fn send_envelope(&self, envelope: Envelope) {
+        self.inner.send_envelope(scrub_envelope(envelope));
+    }
+
+    fn flush(&self, timeout: Duration) -> bool {
+        self.inner.flush(timeout)
+    }
+
+    fn shutdown(&self, timeout: Duration) -> bool {
+        self.inner.shutdown(timeout)
+    }
+}
+
 /// RAII wrapper around a Sentry transaction.
 pub(crate) struct TraceTransaction {
     inner: Option<sentry::Transaction>,
@@ -652,6 +753,17 @@ fn is_static_route_segment(segment: &str) -> bool {
             | "continue"
             | "continue-on-device"
             | "done"
+            | "focus"
+            | "active"
+            | "sessions"
+            | "recording-settings"
+            | "task-suggestions"
+            | "pause"
+            | "resume"
+            | "next-phase"
+            | "stop"
+            | "discard"
+            | "time"
             | "folders"
             | "handoff"
             | "invite-link"
@@ -1232,6 +1344,153 @@ mod tests {
             "Request failed"
         );
         assert_eq!(body_prefix("No body here"), "No body here");
+    }
+
+    #[kramli_test_macros::test]
+    fn transport_scrubs_transaction_and_preserves_safe_measurements() {
+        let transaction = sentry::protocol::Transaction {
+            name: Some("cli.command".into()),
+            server_name: Some("host".into()),
+            environment: Some("production".into()),
+            user: Some(sentry::protocol::User {
+                email: Some("person@example.com".into()),
+                ..Default::default()
+            }),
+            tags: Map::from_iter([
+                ("command".into(), "notes".into()),
+                ("email".into(), "person@example.com".into()),
+            ]),
+            extra: Map::from_iter([("note_delta".into(), Value::from("secret text"))]),
+            request: Some(sentry::protocol::Request {
+                url: Some("https://example.com/private".parse().unwrap()),
+                ..Default::default()
+            }),
+            spans: vec![sentry::protocol::Span {
+                op: Some("http.client".into()),
+                description: Some("GET secret note".into()),
+                status: Some(SpanStatus::Ok),
+                data: Map::from_iter([
+                    ("note_delta".into(), Value::from("secret text")),
+                    ("api.retry_count".into(), Value::from(2)),
+                ]),
+                tags: Map::from_iter([("api.route".into(), "/lists/{id}".into())]),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut envelope = Envelope::new();
+        envelope.add_item(transaction);
+        let mut bytes = Vec::new();
+        scrub_envelope(envelope).to_writer(&mut bytes).unwrap();
+        let rendered = String::from_utf8(bytes).unwrap();
+        assert!(rendered.contains("cli.command"));
+        assert!(rendered.contains("http.client"));
+        assert!(rendered.contains("api.retry_count"));
+        assert!(rendered.contains("/lists/{id}"));
+        for secret in [
+            "host",
+            "production",
+            "person@example.com",
+            "secret text",
+            "private",
+            "GET secret note",
+        ] {
+            assert!(!rendered.contains(secret), "leaked {secret}: {rendered}");
+        }
+    }
+
+    #[kramli_test_macros::test]
+    fn transport_wrapper_scrubs_envelopes_and_delegates_lifecycle() {
+        #[derive(Default)]
+        struct Recorder {
+            envelopes: Mutex<Vec<Envelope>>,
+        }
+        impl Transport for Recorder {
+            fn send_envelope(&self, envelope: Envelope) {
+                self.envelopes.lock().unwrap().push(envelope);
+            }
+            fn flush(&self, _: Duration) -> bool {
+                true
+            }
+            fn shutdown(&self, _: Duration) -> bool {
+                true
+            }
+        }
+        let recorder = Arc::new(Recorder::default());
+        let transport = ScrubbingTransport {
+            inner: recorder.clone(),
+        };
+        transport.send_envelope(Envelope::new());
+        let mut event_envelope = Envelope::new();
+        event_envelope.add_item(Event {
+            message: Some("user@example.com".into()),
+            ..Default::default()
+        });
+        transport.send_envelope(event_envelope);
+        assert!(transport.flush(Duration::ZERO));
+        assert!(transport.shutdown(Duration::ZERO));
+        let envelopes = recorder.envelopes.lock().unwrap();
+        assert_eq!(envelopes.len(), 2);
+        let mut rendered = Vec::new();
+        envelopes[1].to_writer(&mut rendered).unwrap();
+        let text = String::from_utf8(rendered).unwrap();
+        assert!(text.contains("[REDACTED_EMAIL]"));
+        assert!(!text.contains("user@example.com"));
+    }
+
+    #[kramli_test_macros::test]
+    fn transport_discards_non_event_envelope_items() {
+        for item in [
+            sentry::protocol::EnvelopeItem::SessionUpdate(sentry::protocol::SessionUpdate {
+                session_id: sentry::protocol::Uuid::nil(),
+                distinct_id: None,
+                sequence: None,
+                timestamp: None,
+                started: std::time::SystemTime::now(),
+                init: false,
+                duration: None,
+                status: sentry::protocol::SessionStatus::Ok,
+                errors: 0,
+                attributes: sentry::protocol::SessionAttributes {
+                    release: "test".into(),
+                    environment: None,
+                    ip_address: None,
+                    user_agent: None,
+                },
+            }),
+            sentry::protocol::EnvelopeItem::Attachment(sentry::protocol::Attachment {
+                buffer: b"private attachment".to_vec(),
+                ..Default::default()
+            }),
+        ] {
+            let mut envelope = Envelope::new();
+            envelope.add_item(item);
+            let mut rendered = Vec::new();
+            scrub_envelope(envelope).to_writer(&mut rendered).unwrap();
+            assert!(!String::from_utf8(rendered)
+                .unwrap()
+                .contains("private attachment"));
+        }
+    }
+
+    #[kramli_test_macros::test]
+    fn scrub_event_does_not_cover_transaction_protocol_fields() {
+        let event = Event {
+            message: Some("safe".into()),
+            ..Default::default()
+        };
+        let scrubbed = scrub_event(event).expect("message retained");
+        assert_eq!(scrubbed.message.as_deref(), Some("safe"));
+        let transaction = sentry::protocol::Transaction {
+            request: Some(sentry::protocol::Request {
+                query_string: Some("token=secret".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(transaction.request.is_some());
+        let scrubbed = scrub_transaction(transaction);
+        assert!(scrubbed.request.is_none());
     }
 
     #[kramli_test_macros::test]

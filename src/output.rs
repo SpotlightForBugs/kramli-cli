@@ -9,12 +9,12 @@ use crate::models::{
     ActivityEntry, Folder, ItemComment, ListItem, Member, SearchResults, ShoppingList,
 };
 
-const KRAMLI_ICON_STYLE_ENV: &str = "KRAMLI_ICON_STYLE";
+pub(crate) const KRAMLI_ICON_STYLE_ENV: &str = "KRAMLI_ICON_STYLE";
 
-#[derive(Copy, Clone)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum IconStyle {
+    Font,
     Label,
-    Emoji,
     Raw,
 }
 
@@ -25,9 +25,9 @@ fn icon_style() -> IconStyle {
         .to_ascii_lowercase()
         .as_str()
     {
-        "emoji" => IconStyle::Emoji,
+        "label" | "text" => IconStyle::Label,
         "raw" => IconStyle::Raw,
-        _ => IconStyle::Label,
+        _ => IconStyle::Font,
     }
 }
 
@@ -88,22 +88,8 @@ fn normalize_bootstrap_icon_name(candidate: &str) -> Option<String> {
     .then(|| icon.to_string())
 }
 
-fn map_bootstrap_icon_emoji(icon: &str, fallback: &str) -> String {
-    match icon {
-        "cart-fill" => "🛒".to_string(),
-        "egg-fried" => "🍳".to_string(),
-        "people-fill" => "👥".to_string(),
-        "tag" => "🏷️".to_string(),
-        "tools" => "🛠️".to_string(),
-        "paperclip" => "📎".to_string(),
-        "book-fill" => "📚".to_string(),
-        "check-circle-fill" => "✅".to_string(),
-        "fire" => "🔥".to_string(),
-        "bug" => "🐛".to_string(),
-        "cup-hot" => "☕".to_string(),
-        "folder2" | "folder2-open" => "📁".to_string(),
-        _ => fallback.to_string(),
-    }
+fn map_bootstrap_icon_glyph(icon: &str) -> Option<String> {
+    crate::bundled_icons::bootstrap_codepoint(icon).map(|glyph| glyph.to_string())
 }
 
 fn map_bootstrap_icon_label(icon: &str, fallback_name: &str) -> String {
@@ -127,10 +113,12 @@ fn map_bootstrap_icon_label(icon: &str, fallback_name: &str) -> String {
 
 fn fallback_icon(style: IconStyle, fallback_name: &str) -> String {
     match style {
-        IconStyle::Emoji => match fallback_name {
-            "folder" => "📁".to_string(),
-            _ => "📋".to_string(),
-        },
+        IconStyle::Font => map_bootstrap_icon_glyph(if fallback_name == "folder" {
+            "folder2"
+        } else {
+            "tag"
+        })
+        .unwrap_or_else(|| format!("[{fallback_name}]")),
         IconStyle::Raw | IconStyle::Label => format!("[{fallback_name}]"),
     }
 }
@@ -143,9 +131,8 @@ fn display_icon(raw: Option<&str>, fallback_name: &str) -> String {
 
     if let Some(asset) = bootstrap_icon_asset_name(icon) {
         return match style {
-            IconStyle::Emoji => {
-                map_bootstrap_icon_emoji(&asset, &fallback_icon(style, fallback_name))
-            }
+            IconStyle::Font => map_bootstrap_icon_glyph(&asset)
+                .unwrap_or_else(|| fallback_icon(style, fallback_name)),
             IconStyle::Raw => format!("bi-{asset}"),
             IconStyle::Label => map_bootstrap_icon_label(&asset, fallback_name),
         };
@@ -1287,9 +1274,9 @@ mod tests {
     use super::{
         activity_action_label, activity_detail_text, assignee_name, bootstrap_icon_asset_name,
         char_display_width, color_dot, colorize_bold_text, colorize_text, date_with_time,
-        display_icon, fallback_icon, folder_icon_cell, folder_path_parts, human_size,
+        display_icon, fallback_icon, folder_icon_cell, folder_path_parts, human_size, icon_style,
         item_status_parts, list_display_name_with_folder, list_folder_parts, list_icon_cell,
-        map_bootstrap_icon_emoji, map_bootstrap_icon_label, member_type_label, parse_hex_color,
+        map_bootstrap_icon_glyph, map_bootstrap_icon_label, member_type_label, parse_hex_color,
         print_activity, print_folders, print_item_detail, print_items, print_items_for_list,
         print_link_previews, print_list_detail, print_lists, print_members, print_search,
         print_wrapped_item_line, reminder_offsets_label, role_label, schedule_lines, strip_html,
@@ -1332,6 +1319,13 @@ mod tests {
             planned_date: None,
             planned_time: None,
             repeat_label: None,
+            repeat_type: None,
+            repeat_days: None,
+            repeat_interval_value: None,
+            repeat_interval_unit: None,
+            repeat_cron: None,
+            repeat_start_date: None,
+            repeat_end_date: None,
             reminder: None,
             reminder_time: None,
             reminder_days_before: None,
@@ -1360,6 +1354,10 @@ mod tests {
             health_goal: None,
             health_last_value: None,
             health_last_sync_at: None,
+            revision: None,
+            end_date: None,
+            end_time: None,
+            duration_minutes: None,
         }
     }
 
@@ -1573,29 +1571,17 @@ mod tests {
     }
 
     #[kramli_test_macros::test]
-    fn icon_style_helpers_cover_raw_emoji_and_fallback_branches() {
-        assert_eq!(fallback_icon(IconStyle::Emoji, "folder"), "📁");
-        assert_eq!(fallback_icon(IconStyle::Emoji, "list"), "📋");
+    fn icon_style_helpers_use_official_font_glyphs_and_text_fallbacks() {
+        assert_eq!(fallback_icon(IconStyle::Font, "folder"), "\u{f3d9}");
+        assert_eq!(fallback_icon(IconStyle::Font, "list"), "\u{f5b0}");
         assert_eq!(fallback_icon(IconStyle::Raw, "list"), "[list]");
         assert_eq!(map_bootstrap_icon_label("", "list"), "[list]");
-
-        for (icon, emoji) in [
-            ("cart-fill", "🛒"),
-            ("egg-fried", "🍳"),
-            ("people-fill", "👥"),
-            ("tag", "🏷️"),
-            ("tools", "🛠️"),
-            ("paperclip", "📎"),
-            ("book-fill", "📚"),
-            ("check-circle-fill", "✅"),
-            ("fire", "🔥"),
-            ("bug", "🐛"),
-            ("cup-hot", "☕"),
-            ("folder2", "📁"),
-        ] {
-            assert_eq!(map_bootstrap_icon_emoji(icon, "fallback"), emoji);
-        }
-        assert_eq!(map_bootstrap_icon_emoji("unknown", "fallback"), "fallback");
+        assert_eq!(
+            map_bootstrap_icon_glyph("cart-fill").as_deref(),
+            Some("\u{f23d}")
+        );
+        assert_eq!(map_bootstrap_icon_glyph("unknown"), None);
+        assert_eq!(icon_style(), IconStyle::Font);
 
         with_icon_style("raw", || {
             assert_eq!(display_icon(Some("bi-cart-fill"), "list"), "bi-cart-fill");
@@ -1603,11 +1589,17 @@ mod tests {
         with_existing_icon_style("raw", || {
             assert_eq!(display_icon(Some("bi-fire"), "list"), "bi-fire");
         });
+        with_icon_style("font", || {
+            assert_eq!(display_icon(Some("bi-cart-fill"), "list"), "\u{f23d}");
+            assert_eq!(display_icon(Some("bi-unknown-icon"), "list"), "\u{f5b0}");
+            assert_eq!(display_icon(None, "folder"), "\u{f3d9}");
+        });
         with_icon_style("emoji", || {
-            assert_eq!(display_icon(Some("bi-cart-fill"), "list"), "🛒");
-            assert_eq!(display_icon(Some("bi-unknown-icon"), "list"), "📋");
-            assert_eq!(display_icon(Some("bi-unknown-icon"), "folder"), "📁");
-            assert_eq!(display_icon(None, "list"), "📋");
+            assert_eq!(icon_style(), IconStyle::Font);
+            assert_eq!(display_icon(Some("bi-cart-fill"), "list"), "\u{f23d}");
+        });
+        with_icon_style("text", || {
+            assert_eq!(display_icon(Some("bi-cart-fill"), "list"), "[cart]");
         });
         assert_eq!(display_icon(Some("Raw icon!"), "list"), "Raw icon!");
     }
