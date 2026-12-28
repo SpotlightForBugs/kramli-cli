@@ -3171,6 +3171,7 @@ mod tests {
         let mut renderer = MermaidRenderer::default();
         let backend = ratatui::backend::TestBackend::new(80, 24);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        editor.view_scroll = 100;
         terminal
             .draw(|frame| {
                 draw_note_editor_with_images(
