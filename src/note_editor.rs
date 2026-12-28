@@ -361,13 +361,26 @@ impl NoteEditorState {
         }
     }
 
+    fn collapse_selection_for_horizontal_movement(&mut self, select: bool, left: bool) -> bool {
+        let (start, end) = self.selection();
+        if select || start == end {
+            return false;
+        }
+        self.anchor = None;
+        self.cursor = if left { start } else { end };
+        true
+    }
+
     fn move_left(&mut self, select: bool, word: bool) {
+        if self.collapse_selection_for_horizontal_movement(select, true) {
+            return;
+        }
         self.keep_anchor(select);
         if word {
-            self.cursor = self
-                .text()
+            let prefix = self.text().chars().take(self.cursor).collect::<String>();
+            let word_prefix = prefix.trim_end_matches(char::is_whitespace);
+            self.cursor = word_prefix
                 .chars()
-                .take(self.cursor)
                 .collect::<Vec<_>>()
                 .iter()
                 .rposition(|ch| ch.is_whitespace())
@@ -378,17 +391,21 @@ impl NoteEditorState {
     }
 
     fn move_right(&mut self, select: bool, word: bool) {
+        if self.collapse_selection_for_horizontal_movement(select, false) {
+            return;
+        }
         self.keep_anchor(select);
         let len = plain_document_length(&self.document);
         if word {
-            self.cursor = self
-                .text()
-                .chars()
-                .enumerate()
-                .skip(self.cursor)
-                .find(|(_, ch)| ch.is_whitespace())
-                .map_or(len, |(index, _)| index + 1)
-                .min(len);
+            let chars = self.text().chars().collect::<Vec<_>>();
+            let mut position = self.cursor;
+            while position < len && !chars[position].is_whitespace() {
+                position += 1;
+            }
+            while position < len && chars[position].is_whitespace() {
+                position += 1;
+            }
+            self.cursor = position;
         } else {
             self.cursor = next_grapheme_boundary(&self.text(), self.cursor, len);
         }
@@ -488,8 +505,11 @@ impl NoteEditorState {
         let lines = self.document.quill_lines();
         if start == end {
             if button == ToolbarButton::Link {
-                // Link removal remains available even when this cursor's
-                // insertion attributes have not been set explicitly.
+                if let Some(attributes) = self.document.collapsed_insertion_attributes() {
+                    if attributes.contains_key("a") || attributes.contains_key("link") {
+                        return true;
+                    }
+                }
             } else if let Some(attributes) = self.document.collapsed_insertion_attributes() {
                 return match button {
                     ToolbarButton::Bold => {
@@ -915,11 +935,11 @@ impl NoteEditorState {
         if self.selection().0 == self.selection().1 {
             let text = self.text();
             if forward {
-                self.anchor = Some(next_grapheme_boundary(
-                    &text,
-                    self.cursor,
-                    plain_document_length(&self.document),
-                ));
+                let start = self.cursor;
+                let end =
+                    next_grapheme_boundary(&text, start, plain_document_length(&self.document));
+                self.anchor = Some(start);
+                self.cursor = end.min(text.chars().count());
             } else if self.cursor > 0 {
                 self.anchor = Some(previous_grapheme_boundary(&text, self.cursor));
             }
@@ -1724,7 +1744,7 @@ mod tests {
     }
 
     fn plain_editor(text: &str) -> NoteEditorState {
-        let delta = serde_json::to_string(text).unwrap();
+        let delta = serde_json::to_string(&format!("{text}\n")).unwrap();
         NoteEditorState::new(
             1,
             NoteDocument::from_delta(&format!("[{{\"insert\":{delta}}}]"), 1).unwrap(),
@@ -1821,6 +1841,7 @@ mod tests {
     }
 
     #[kramli_test_macros::test]
+    #[cfg(unix)]
     fn mermaid_halfblocks_render_after_worker_completion() {
         let script =
             std::env::temp_dir().join(format!("kramli-editor-mermaid-{}", std::process::id()));
@@ -1930,12 +1951,12 @@ mod tests {
         control(&mut editor, 'a');
         control(&mut editor, 'x');
         assert_eq!(clipboard.text(), "yone\n");
-        assert_eq!(editor.text(), "\n");
+        assert_eq!(editor.text(), "");
         control(&mut editor, 'v');
-        assert_eq!(editor.text(), "yone\n\n");
+        assert_eq!(editor.text(), "yone\n");
         assert_eq!(
             editor.document.to_delta_json().unwrap(),
-            "[{\"insert\":\"yone\\n\\n\"}]"
+            "[{\"insert\":\"yone\\n\"}]"
         );
     }
 
@@ -2113,11 +2134,19 @@ mod tests {
 
     #[kramli_test_macros::test]
     fn end_and_vertical_navigation_respect_unterminated_graphemes_and_diagrams() {
-        let mut editor = plain_editor("A👩‍👩‍👧‍👧");
+        let mut editor = NoteEditorState::new(
+            1,
+            NoteDocument::from_delta("[{\"insert\":\"A👩‍👩‍👧‍👧\"}]", 1).unwrap(),
+        );
         editor.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::empty()));
         assert_eq!(editor.cursor, editor.text().chars().count());
         editor.document.replace_quill_ops_json("[{\"insert\":\"flowchart LR\"},{\"insert\":\"\\n\",\"attributes\":{\"block\":\"code\"}},{\"insert\":\"A-->B\"},{\"insert\":\"\\n\",\"attributes\":{\"block\":\"code\"}},{\"insert\":\"after\\n\"}]").unwrap();
         let after = editor.document.quill_lines()[2].start;
+        editor.cursor = after;
+        editor.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::empty()));
+        let above = editor.cursor;
+        editor.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::empty()));
+        assert!(editor.cursor > above);
         editor.cursor = after;
         let before = editor.cursor;
         editor.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::empty()));
@@ -2146,12 +2175,12 @@ mod tests {
         let mut editor = plain_editor("copy");
         control(&mut editor, 'a');
         editor.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::SUPER));
-        assert_eq!(editor.selected_text(), "copy");
+        assert_eq!(editor.selected_text(), "copy\n");
         editor.handle_key(KeyEvent::new(
             KeyCode::Char('C'),
             KeyModifiers::CONTROL | KeyModifiers::SHIFT,
         ));
-        assert_eq!(editor.text(), "copy");
+        assert_eq!(editor.text(), "copy\n");
         assert_eq!(control(&mut editor, 'c'), NoteEditorAction::Quit);
     }
 
@@ -2170,5 +2199,770 @@ mod tests {
             editor.apply_toolbar(ToolbarButton::Save),
             NoteEditorAction::SaveAndClose
         ));
+    }
+
+    fn event(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::empty())
+    }
+
+    fn modified(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, modifiers)
+    }
+
+    fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::empty(),
+        }
+    }
+
+    #[kramli_test_macros::test]
+    fn history_deduplicates_bounds_undo_redo_and_restores_insertion_state() {
+        let mut editor = plain_editor("");
+        editor.record_history();
+        let history = editor.history.len();
+        editor.record_history();
+        assert_eq!(editor.history.len(), history);
+        control(&mut editor, 'z');
+        control(&mut editor, 'y');
+        for ch in "abcdefghijklmnopqrstuvwxyz"
+            .chars()
+            .cycle()
+            .take(HISTORY_LIMIT + 2)
+        {
+            key(&mut editor, ch);
+        }
+        assert_eq!(editor.history.len(), HISTORY_LIMIT);
+        assert_eq!(editor.redo.len(), 0);
+        editor.close_after_save = true;
+        control(&mut editor, 'z');
+        assert!(!editor.close_after_save);
+        let restored_revision = editor.revision;
+        let snapshot = Snapshot {
+            cursor: usize::MAX,
+            anchor: Some(0),
+            delta: "not-json".to_string(),
+            insertion_attributes: None,
+        };
+        editor.restore(snapshot);
+        assert!(editor.status.is_some());
+        assert!(editor.cursor <= plain_document_length(&editor.document));
+        assert_eq!(editor.revision, restored_revision + 1);
+    }
+
+    #[kramli_test_macros::test]
+    fn paste_cut_and_clipboard_fallback_respect_mode_and_empty_selection() {
+        struct UnavailableClipboard;
+        impl TextClipboard for UnavailableClipboard {
+            fn read(&mut self) -> Option<String> {
+                None
+            }
+
+            fn write(&mut self, _text: &str) {}
+        }
+        let mut editor = plain_editor("copy");
+        editor.system_clipboard = Box::new(UnavailableClipboard);
+        assert_eq!(editor.copy_selection(false), "");
+        control(&mut editor, 'a');
+        editor.copy_selection(false);
+        control(&mut editor, 'v');
+        assert_eq!(editor.text(), "copy\n");
+        editor.mode = NoteEditorMode::Conflict;
+        editor.paste("ignored");
+        assert_eq!(editor.text(), "copy\n");
+        editor.mode = NoteEditorMode::Hybrid;
+        editor.link_editing = true;
+        editor.link_buffer = "ab".into();
+        editor.link_cursor = 1;
+        editor.paste("\r\nX");
+        assert_eq!(editor.link_buffer, "a\nXb");
+        assert_eq!(editor.link_cursor, 3);
+        let mut system = SystemClipboard {
+            clipboard: Some(None),
+        };
+        assert_eq!(system.read(), None);
+        system.write("ignored without a system clipboard");
+        let mut system = SystemClipboard::default();
+        let _ = system.read();
+        system.write("clipboard write should remain non-fatal when unavailable");
+        control(&mut editor, 'z');
+        control(&mut editor, 'y');
+        editor.handle_key(event(KeyCode::Delete));
+        let mut protected = NoteEditorState::new(
+            1,
+            NoteDocument::from_delta("[{\"insert\":{\"image\":\"x\"}},{\"insert\":\"\\n\"}]", 1)
+                .unwrap(),
+        );
+        protected.replace_selection("blocked");
+        assert!(protected.status.is_some());
+    }
+
+    #[kramli_test_macros::test]
+    fn word_navigation_visual_positions_and_format_activity_match_the_cursor() {
+        let mut editor = plain_editor("one two\nthree");
+        editor.handle_key(modified(KeyCode::Right, KeyModifiers::CONTROL));
+        assert_eq!(editor.cursor, 4);
+        editor.handle_key(modified(KeyCode::Left, KeyModifiers::CONTROL));
+        assert_eq!(editor.cursor, 0);
+        editor.handle_key(modified(KeyCode::Right, KeyModifiers::CONTROL));
+        editor.handle_key(modified(
+            KeyCode::Left,
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ));
+        assert_eq!(editor.selection(), (0, 4));
+        editor.handle_key(event(KeyCode::Left));
+        assert_eq!((editor.cursor, editor.selection()), (0, (0, 0)));
+        editor.handle_key(modified(KeyCode::Right, KeyModifiers::SHIFT));
+        editor.handle_key(modified(KeyCode::Right, KeyModifiers::SHIFT));
+        editor.handle_key(modified(KeyCode::Right, KeyModifiers::SHIFT));
+        editor.handle_key(modified(KeyCode::Right, KeyModifiers::SHIFT));
+        assert_eq!(editor.selection(), (0, 4));
+        editor.handle_key(event(KeyCode::Right));
+        assert_eq!((editor.cursor, editor.selection()), (4, (4, 4)));
+        editor.handle_key(modified(KeyCode::Right, KeyModifiers::SUPER));
+        assert_eq!(editor.cursor, 8);
+        editor.handle_key(modified(KeyCode::Right, KeyModifiers::SUPER));
+        assert_eq!(editor.cursor, 14);
+        editor.handle_key(modified(KeyCode::Left, KeyModifiers::SUPER));
+        assert_eq!(editor.cursor, 8);
+        editor.handle_key(modified(KeyCode::Left, KeyModifiers::SUPER));
+        assert_eq!(editor.cursor, 4);
+        editor.handle_key(modified(KeyCode::Right, KeyModifiers::SUPER));
+        editor.handle_key(modified(KeyCode::Right, KeyModifiers::SUPER));
+        assert_eq!(editor.cursor, 14);
+        editor.document.set_insertion_attributes(None);
+        let mut linked_cursor = plain_editor("plain");
+        linked_cursor
+            .document
+            .set_insertion_attributes(Some(serde_json::Map::from_iter([(
+                "a".into(),
+                serde_json::Value::String("https://example.com".into()),
+            )])));
+        assert!(linked_cursor.format_active(ToolbarButton::Link));
+        linked_cursor
+            .document
+            .set_insertion_attributes(Some(serde_json::Map::from_iter([(
+                "link".into(),
+                serde_json::Value::String("https://example.com".into()),
+            )])));
+        assert!(linked_cursor.format_active(ToolbarButton::Link));
+        assert_eq!(
+            editor.position_for_visual_cell(99, 0),
+            plain_document_length(&editor.document)
+        );
+        assert_eq!(editor.position_for_visual_cell(0, 0), 0);
+        assert_eq!(editor.visual_cursor(), (2, 0));
+        editor
+            .document
+            .set_insertion_attributes(Some(serde_json::Map::from_iter([
+                ("b".into(), serde_json::Value::Bool(true)),
+                ("i".into(), serde_json::Value::Bool(true)),
+                ("u".into(), serde_json::Value::Bool(true)),
+            ])));
+        editor.anchor = None;
+        for button in [
+            ToolbarButton::Bold,
+            ToolbarButton::Italic,
+            ToolbarButton::Underline,
+        ] {
+            assert!(editor.format_active(button), "{button:?}");
+        }
+        assert!(!editor.format_active(ToolbarButton::Link));
+        assert!(!editor.format_active(ToolbarButton::Heading1));
+        editor.document.set_insertion_attributes(None);
+        editor
+            .document
+            .apply_quill_edit(
+                0,
+                0,
+                "",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(QuillBlockStyle::Heading(1)),
+            )
+            .unwrap();
+        editor.cursor = 0;
+        assert!(editor.format_active(ToolbarButton::Heading1));
+        assert!(!editor.format_active(ToolbarButton::Link));
+        editor.anchor = Some(0);
+        editor.cursor = 3;
+        assert!(!editor.format_active(ToolbarButton::Link));
+        editor
+            .document
+            .apply_quill_edit(
+                0,
+                3,
+                "one",
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("https://example.com".into()),
+                None,
+            )
+            .unwrap();
+        assert!(editor.format_active(ToolbarButton::Link));
+    }
+
+    #[kramli_test_macros::test]
+    fn inline_and_block_toolbar_actions_toggle_styles_and_reject_protected_content() {
+        let mut editor = plain_editor("style");
+        control(&mut editor, 'a');
+        for (button, key) in [
+            (ToolbarButton::Italic, "i"),
+            (ToolbarButton::Underline, "u"),
+        ] {
+            editor.apply_toolbar(button);
+            assert!(editor
+                .document
+                .to_delta_json()
+                .unwrap()
+                .contains(&format!("\"{key}\":true")));
+            editor.apply_toolbar(button);
+            assert!(!editor
+                .document
+                .to_delta_json()
+                .unwrap()
+                .contains(&format!("\"{key}\":true")));
+        }
+        editor.apply_inline_format(ToolbarButton::Code);
+        assert_eq!(
+            editor.document.to_delta_json().unwrap(),
+            "[{\"insert\":\"style\\n\"}]"
+        );
+        editor.apply_block_format(ToolbarButton::Bold);
+        for (button, block) in [
+            (ToolbarButton::Heading2, QuillBlockStyle::Heading(2)),
+            (ToolbarButton::Bullet, QuillBlockStyle::Bullet),
+            (ToolbarButton::Ordered, QuillBlockStyle::Ordered),
+            (ToolbarButton::Quote, QuillBlockStyle::Quote),
+            (ToolbarButton::Code, QuillBlockStyle::Code),
+        ] {
+            editor.apply_toolbar(button);
+            assert!(editor
+                .document
+                .quill_lines()
+                .iter()
+                .any(|line| line.block == block));
+            editor.apply_toolbar(button);
+            assert!(editor
+                .document
+                .quill_lines()
+                .iter()
+                .all(|line| line.block != block));
+        }
+        editor.mode = NoteEditorMode::Conflict;
+        assert_eq!(
+            editor.apply_toolbar(ToolbarButton::Bold),
+            NoteEditorAction::None
+        );
+        editor.mode = NoteEditorMode::Hybrid;
+        let document =
+            NoteDocument::from_delta("[{\"insert\":{\"image\":\"x\"}},{\"insert\":\"\\n\"}]", 1)
+                .unwrap();
+        let mut protected = NoteEditorState::new(1, document);
+        protected.apply_toolbar(ToolbarButton::Heading1);
+        assert!(protected.status.is_some());
+        protected.sync_document();
+        assert_eq!(protected.status, None);
+    }
+
+    #[kramli_test_macros::test]
+    fn modified_shortcuts_cover_save_focus_link_cut_copy_and_ignored_keys() {
+        let mut editor = plain_editor("shortcuts");
+        assert_eq!(control(&mut editor, 's'), NoteEditorAction::Save);
+        control(&mut editor, 'i');
+        assert_eq!(
+            editor.document.collapsed_insertion_attributes().unwrap()["i"],
+            true
+        );
+        control(&mut editor, 'u');
+        assert_eq!(
+            editor.document.collapsed_insertion_attributes().unwrap()["u"],
+            true
+        );
+        editor.handle_key(event(KeyCode::Enter));
+        assert_eq!(editor.text(), "\nshortcuts\n");
+        assert_eq!(
+            editor.handle_key(modified(KeyCode::Enter, KeyModifiers::CONTROL)),
+            NoteEditorAction::SaveAndClose
+        );
+        control(&mut editor, 'a');
+        editor.handle_key(modified(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert!(editor.link_editing);
+        editor.handle_key(event(KeyCode::Esc));
+        editor.handle_key(modified(KeyCode::Tab, KeyModifiers::CONTROL));
+        assert!(editor.toolbar_focus);
+        assert_eq!(editor.toolbar_selection, 1);
+        editor.handle_key(modified(KeyCode::BackTab, KeyModifiers::CONTROL));
+        assert_eq!(editor.toolbar_selection, 0);
+        editor.toolbar_selection = 0;
+        editor.handle_key(modified(KeyCode::BackTab, KeyModifiers::CONTROL));
+        assert_eq!(editor.toolbar_selection, TOOLBAR_BUTTONS.len() - 1);
+        editor.handle_key(modified(KeyCode::Char('?'), KeyModifiers::CONTROL));
+        editor.toolbar_focus = false;
+        editor.handle_key(modified(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        assert_eq!(editor.text(), "");
+        editor.handle_key(modified(
+            KeyCode::Char('C'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ));
+    }
+
+    #[kramli_test_macros::test]
+    fn toolbar_keyboard_navigation_wraps_focus_and_activates_both_accept_keys() {
+        let mut editor = plain_editor("text");
+        editor.handle_key(event(KeyCode::BackTab));
+        assert!(editor.toolbar_focus);
+        assert_eq!(editor.toolbar_selection, TOOLBAR_BUTTONS.len() - 1);
+        editor.handle_key(event(KeyCode::Right));
+        assert_eq!(editor.toolbar_selection, TOOLBAR_BUTTONS.len() - 1);
+        editor.handle_key(event(KeyCode::Char(' ')));
+        assert!(!editor.toolbar_focus);
+        editor.handle_key(event(KeyCode::Esc));
+        editor.handle_key(event(KeyCode::Tab));
+        assert_eq!(editor.toolbar_selection, 0);
+        editor.handle_key(event(KeyCode::Left));
+        assert_eq!(editor.toolbar_selection, 0);
+        editor.handle_key(event(KeyCode::Enter));
+        assert!(editor.document.collapsed_insertion_attributes().is_some());
+        editor
+            .document
+            .set_insertion_attributes(Some(serde_json::Map::new()));
+        editor.cursor = 0;
+        editor.anchor = Some(5);
+        for (button, active_key) in [
+            (ToolbarButton::Bold, "b"),
+            (ToolbarButton::Italic, "i"),
+            (ToolbarButton::Underline, "u"),
+        ] {
+            editor.apply_toolbar(button);
+            assert!(editor
+                .document
+                .to_delta_json()
+                .unwrap()
+                .contains(&format!("\"{active_key}\":true")));
+            editor.apply_toolbar(button);
+            assert!(!editor
+                .document
+                .to_delta_json()
+                .unwrap()
+                .contains(&format!("\"{active_key}\":true")));
+        }
+        editor
+            .document
+            .apply_quill_edit(
+                0,
+                5,
+                "style",
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("https://example.com".into()),
+                None,
+            )
+            .unwrap();
+        editor.apply_toolbar(ToolbarButton::Link);
+        assert!(!editor
+            .document
+            .to_delta_json()
+            .unwrap()
+            .contains("example.com"));
+        editor.apply_toolbar(ToolbarButton::Link);
+        assert!(editor.link_editing);
+        editor.handle_key(event(KeyCode::Esc));
+        for code in [KeyCode::Tab, KeyCode::BackTab, KeyCode::Esc] {
+            editor.toolbar_focus = true;
+            editor.handle_key(modified(code, KeyModifiers::SHIFT));
+            assert!(!editor.toolbar_focus);
+        }
+        editor.toolbar_focus = true;
+        editor.handle_key(event(KeyCode::Char('?')));
+        assert!(editor.toolbar_focus);
+    }
+
+    #[kramli_test_macros::test]
+    fn document_keys_handle_home_end_scroll_delete_boundaries_and_discard_confirmation() {
+        let mut editor = plain_editor("one\ntwo");
+        editor.cursor = 5;
+        editor.handle_key(modified(KeyCode::Home, KeyModifiers::SHIFT));
+        assert_eq!(editor.selection(), (4, 5));
+        editor.handle_key(event(KeyCode::End));
+        assert_eq!(editor.cursor, 7);
+        editor.handle_key(event(KeyCode::PageDown));
+        editor.handle_key(event(KeyCode::PageUp));
+        assert_eq!(editor.view_scroll, 0);
+        editor.handle_key(event(KeyCode::Backspace));
+        assert_eq!(editor.text(), "one\ntw\n");
+        assert_eq!(
+            editor.document.to_delta_json().unwrap(),
+            "[{\"insert\":\"one\\ntw\\n\"}]"
+        );
+        editor.handle_key(event(KeyCode::Delete));
+        assert_eq!(editor.text(), "one\ntw");
+        editor.handle_key(modified(KeyCode::Char('x'), KeyModifiers::ALT));
+        assert_eq!(editor.text(), "one\ntw");
+        editor.handle_key(event(KeyCode::F(1)));
+        editor.handle_key(modified(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL | KeyModifiers::SUPER,
+        ));
+        editor.cursor = 0;
+        editor.handle_key(event(KeyCode::Backspace));
+        editor.cursor = plain_document_length(&editor.document);
+        editor.handle_key(event(KeyCode::Delete));
+        assert_eq!(editor.text(), "one\ntw");
+        editor.pending_discard = true;
+        editor.handle_key(event(KeyCode::Char('x')));
+        assert!(editor.pending_discard);
+        assert_eq!(
+            editor.handle_key(event(KeyCode::Enter)),
+            NoteEditorAction::Close
+        );
+        editor.pending_discard = false;
+        editor.saving = true;
+        assert_eq!(editor.request_close(), NoteEditorAction::None);
+        assert!(editor.close_after_save);
+        editor.saving = false;
+        editor
+            .document
+            .replace_quill_ops_json(&editor.document.base_delta_json())
+            .unwrap();
+        assert_eq!(editor.request_close(), NoteEditorAction::Close);
+    }
+
+    #[kramli_test_macros::test]
+    fn conflict_keyboard_choices_accept_local_server_and_report_invalid_merged_delta() {
+        let server = serde_json::json!({
+            "list_type": "note", "note_content": "server", "note_version": 2,
+            "note_delta": "[{\"insert\":\"server\\n\"}]"
+        });
+        let hunk = ConflictHunk {
+            start_line: 0,
+            end_line: 1,
+            base: "base".into(),
+            local: "local".into(),
+            server: "server".into(),
+        };
+        let mut editor = plain_editor("local");
+        editor.apply_merge_outcome(
+            crate::note::MergeOutcome {
+                markdown: "local".into(),
+                merged_delta: Some("[{\"insert\":\"merged\\n\"}]".into()),
+                conflicts: vec![hunk.clone()],
+            },
+            server.clone(),
+        );
+        assert_eq!(editor.mode, NoteEditorMode::Conflict);
+        editor.handle_key(event(KeyCode::Left));
+        assert_eq!(editor.conflict_choice, ConflictChoice::Server);
+        editor.handle_key(event(KeyCode::Right));
+        assert_eq!(editor.conflict_choice, ConflictChoice::Merged);
+        editor.merged_markdown = Some("not-json".into());
+        editor.handle_key(event(KeyCode::Enter));
+        assert!(editor.status.is_some());
+        editor.handle_key(event(KeyCode::Tab));
+        assert_eq!(editor.conflict_choice, ConflictChoice::Local);
+        editor.handle_key(event(KeyCode::Enter));
+        assert_eq!(editor.mode, NoteEditorMode::Hybrid);
+        editor.conflicts = vec![hunk.clone()];
+        editor.mode = NoteEditorMode::Conflict;
+        editor.conflict_choice = ConflictChoice::Server;
+        editor.server_payload = Some(serde_json::json!({"list_type":"tasks"}));
+        editor.handle_key(event(KeyCode::Enter));
+        assert_eq!(editor.mode, NoteEditorMode::Conflict);
+        editor.server_payload = None;
+        editor.conflict_choice = ConflictChoice::Merged;
+        editor.merged_markdown = None;
+        editor.handle_key(event(KeyCode::Enter));
+        assert_eq!(editor.mode, NoteEditorMode::Conflict);
+        editor.handle_key(event(KeyCode::F(1)));
+        assert_eq!(editor.mode, NoteEditorMode::Conflict);
+        editor.conflict_choice = ConflictChoice::Server;
+        editor.server_payload = Some(server);
+        editor.handle_key(event(KeyCode::Enter));
+        assert_eq!(editor.text(), "server\n");
+        editor.mode = NoteEditorMode::Conflict;
+        editor.conflicts = vec![hunk];
+        editor.handle_key(event(KeyCode::Esc));
+        assert!(editor.pending_discard);
+        editor.apply_merge_outcome(
+            crate::note::MergeOutcome {
+                markdown: "clean".into(),
+                merged_delta: Some("ignored-without-conflicts".into()),
+                conflicts: vec![],
+            },
+            serde_json::Value::Null,
+        );
+        assert_eq!(editor.mode, NoteEditorMode::Hybrid);
+        assert_eq!(editor.merged_markdown, None);
+        editor.sync_document();
+        assert_eq!(editor.status, None);
+    }
+
+    #[kramli_test_macros::test]
+    fn link_editor_handles_cancellation_invalid_urls_empty_input_and_control_characters() {
+        let mut editor = plain_editor("link");
+        control(&mut editor, 'a');
+        editor.apply_toolbar(ToolbarButton::Link);
+        editor.handle_key(event(KeyCode::Esc));
+        assert!(!editor.link_editing);
+        assert!(editor.link_buffer.is_empty());
+        for url in ["   ", "javascript:alert(1)"] {
+            editor.link_editing = true;
+            editor.link_buffer = url.into();
+            editor.link_cursor = editor.link_buffer.chars().count();
+            editor.handle_key(event(KeyCode::Enter));
+            assert!(!editor.link_editing);
+            if url.starts_with("javascript") {
+                assert!(editor.status.is_some());
+            }
+        }
+        editor.link_editing = true;
+        editor.link_buffer = "éx".into();
+        editor.link_cursor = 1;
+        editor.handle_key(event(KeyCode::Right));
+        assert_eq!(editor.link_cursor, 2);
+        editor.handle_key(event(KeyCode::Left));
+        assert_eq!(editor.link_cursor, 1);
+        editor.handle_key(event(KeyCode::Char('ü')));
+        assert_eq!(editor.link_buffer, "éüx");
+        editor.handle_key(modified(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert_eq!(editor.link_buffer, "éüx");
+        editor.handle_key(event(KeyCode::Backspace));
+        assert_eq!(editor.link_buffer, "éx");
+        editor.link_cursor = 0;
+        editor.handle_key(event(KeyCode::Backspace));
+        assert_eq!(editor.link_buffer, "éx");
+        editor.handle_key(event(KeyCode::F(1)));
+        assert!(editor.link_editing);
+    }
+
+    #[kramli_test_macros::test]
+    fn mouse_routes_scroll_header_toolbar_status_and_ignored_events() {
+        let mut editor = plain_editor("mouse");
+        let area = Rect::new(0, 0, 80, 24);
+        editor.view_scroll = 2;
+        editor.handle_mouse(mouse(MouseEventKind::ScrollUp, 10, 10), area);
+        assert_eq!(editor.view_scroll, 0);
+        editor.handle_mouse(mouse(MouseEventKind::ScrollDown, 10, 10), area);
+        assert_eq!(editor.view_scroll, 3);
+        assert_eq!(
+            editor.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 0, 0), area),
+            NoteEditorAction::Close
+        );
+        assert_eq!(
+            editor.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 79, 1), area),
+            NoteEditorAction::SaveAndClose
+        );
+        assert_eq!(
+            editor.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 10, 0), area),
+            NoteEditorAction::None
+        );
+        let toolbar = editor_layout(area).toolbar;
+        assert_eq!(
+            editor.handle_mouse(
+                mouse(MouseEventKind::Down(MouseButton::Left), 79, toolbar.y),
+                area
+            ),
+            NoteEditorAction::None
+        );
+        assert_eq!(
+            editor.handle_mouse(
+                mouse(MouseEventKind::Down(MouseButton::Right), 2, toolbar.y),
+                area
+            ),
+            NoteEditorAction::None
+        );
+        assert_eq!(
+            editor.handle_mouse(mouse(MouseEventKind::Moved, 10, 23), area),
+            NoteEditorAction::None
+        );
+        editor.mouse_selecting = true;
+        editor.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 10, 2), area);
+        assert!(!editor.mouse_selecting);
+        editor.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 10, 2), area);
+        editor.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Right), 10, 2), area);
+    }
+
+    #[kramli_test_macros::test]
+    fn toolbar_metadata_icons_and_labels_stay_aligned_with_every_button() {
+        let buttons = [
+            ToolbarButton::Bold,
+            ToolbarButton::Italic,
+            ToolbarButton::Underline,
+            ToolbarButton::Link,
+            ToolbarButton::Heading1,
+            ToolbarButton::Heading2,
+            ToolbarButton::Bullet,
+            ToolbarButton::Ordered,
+            ToolbarButton::Quote,
+            ToolbarButton::Code,
+            ToolbarButton::Back,
+            ToolbarButton::Save,
+        ];
+        for button in buttons {
+            assert!(!button.icon().is_empty());
+            assert!(!button.text_fallback().is_empty());
+            assert!(!button.label().is_empty());
+            assert_eq!(button.is_block_format(), block_for_button(button).is_some());
+        }
+        let mut editor = plain_editor("x");
+        editor.toolbar_selection = TOOLBAR_BUTTONS.len();
+        assert_eq!(editor.toolbar_label(), "");
+        editor.toolbar_selection = 0;
+        assert_eq!(editor.toolbar_label(), ToolbarButton::Bold.label());
+        assert_eq!(editor.toolbar_glyph(ToolbarButton::Link), "Link");
+        assert!(editor
+            .toolbar_protocol(ToolbarButton::Bold, None, Rect::new(0, 0, 4, 1))
+            .is_none());
+        let picker = Picker::halfblocks();
+        assert!(editor
+            .toolbar_protocol(ToolbarButton::Bold, Some(&picker), Rect::new(0, 0, 4, 1))
+            .is_none());
+        editor.refresh_images();
+        let _ = editor.has_pending_images();
+        assert_eq!(char_to_byte("éx", 1), 2);
+        assert_eq!(next_grapheme_boundary("", 0, 0), 0);
+        assert_eq!(grapheme_width(""), 1);
+    }
+
+    #[kramli_test_macros::test]
+    fn rendering_handles_conflicts_statuses_small_areas_opaque_lines_and_scroll_positions() {
+        let mut editor = plain_editor("text");
+        editor
+            .document
+            .replace_quill_ops_json(concat!(
+                "[{\"insert\":\"plain\"},{\"insert\":\"\\n\",\"attributes\":{\"heading\":3}},",
+                "{\"insert\":\"bullet\"},{\"insert\":\"\\n\",\"attributes\":{\"block\":\"ul\"}},",
+                "{\"insert\":\"ordered\"},{\"insert\":\"\\n\",\"attributes\":{\"block\":\"ol\"}},",
+                "{\"insert\":\"quote\"},{\"insert\":\"\\n\",\"attributes\":{\"block\":\"quote\"}},",
+                "{\"insert\":{\"image\":\"future\"}},{\"insert\":\"\\n\"}]"
+            ))
+            .unwrap();
+        editor.anchor = Some(0);
+        editor.cursor = 5;
+        editor.view_scroll = 100;
+        let content = text(&rendered(&mut editor));
+        assert!(content.contains("Note") || content.contains("embed"));
+        editor.view_scroll = 0;
+        for state in ["link", "discard", "error", "saving"] {
+            editor.link_editing = state == "link";
+            editor.pending_discard = state == "discard";
+            editor.status = (state == "error").then(|| "error".into());
+            editor.saving = state == "saving";
+            let _ = rendered(&mut editor);
+        }
+        editor.link_editing = false;
+        editor.pending_discard = false;
+        editor.status = None;
+        editor.saving = false;
+        editor.mode = NoteEditorMode::Conflict;
+        editor.conflicts = vec![ConflictHunk {
+            start_line: 0,
+            end_line: 1,
+            base: "base".into(),
+            local: "local".into(),
+            server: "server".into(),
+        }];
+        for choice in [
+            ConflictChoice::Local,
+            ConflictChoice::Server,
+            ConflictChoice::Merged,
+        ] {
+            editor.conflict_choice = choice;
+            assert!(text(&rendered(&mut editor)).contains("base"));
+        }
+        editor.view_scroll = 1;
+        editor.link_editing = true;
+        editor.document.replace_quill_ops_json(concat!(
+            "[{\"insert\":\"flowchart LR\"},{\"insert\":\"\\n\",\"attributes\":{\"block\":\"code\"}},",
+            "{\"insert\":\"A-->B\"},{\"insert\":\"\\n\",\"attributes\":{\"block\":\"code\"}}]"
+        )).unwrap();
+        let picker = Picker::halfblocks();
+        let mut renderer = MermaidRenderer::default();
+        let backend = ratatui::backend::TestBackend::new(80, 24);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| {
+                draw_note_editor_with_images(
+                    frame,
+                    &mut editor,
+                    "Notes",
+                    Some((&picker, &mut renderer)),
+                )
+            })
+            .unwrap();
+        let backend = ratatui::backend::TestBackend::new(20, 1);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw_note_editor_with_images(frame, &mut editor, "Notes", None))
+            .unwrap();
+    }
+
+    #[kramli_test_macros::test]
+    fn rich_run_styles_and_mermaid_mapping_cover_non_diagram_and_out_of_range_rows() {
+        let run = QuillRun {
+            start: 0,
+            end: 1,
+            text: "x".into(),
+            bold: true,
+            italic: true,
+            underline: true,
+            strike: true,
+            code: true,
+            link: Some("https://example.com".into()),
+        };
+        let selected = run_style(&run, QuillBlockStyle::Heading(3), true);
+        assert!(selected.add_modifier.contains(Modifier::BOLD));
+        assert!(selected.add_modifier.contains(Modifier::ITALIC));
+        assert!(selected.add_modifier.contains(Modifier::UNDERLINED));
+        assert!(selected.add_modifier.contains(Modifier::CROSSED_OUT));
+        assert_eq!(selected.bg, Some(SELECTED));
+        for (level, color) in [(1, ACCENT), (2, Color::Cyan), (3, Color::Magenta)] {
+            assert_eq!(
+                run_style(&run, QuillBlockStyle::Heading(level), false).fg,
+                Some(color)
+            );
+        }
+        let mut editor = plain_editor("plain");
+        editor.document.replace_quill_ops_json(concat!(
+            "[{\"insert\":\"not a diagram\"},{\"insert\":\"\\n\",\"attributes\":{\"block\":\"code\"}},",
+            "{\"insert\":\"flowchart LR\"},{\"insert\":\"\\n\",\"attributes\":{\"block\":\"code\"}},",
+            "{\"insert\":\"A-->B\"},{\"insert\":\"\\n\",\"attributes\":{\"block\":\"code\"}},",
+            "{\"insert\":{\"future\":\"opaque\"}},{\"insert\":\"\\n\",\"attributes\":{\"block\":\"code\"}}]"
+        )).unwrap();
+        let lines = editor.document.quill_lines();
+        assert!(mermaid_ranges(&lines)
+            .iter()
+            .all(|range| range.start_row >= 1));
+        assert_eq!(
+            source_row_for_visual_row(&lines, usize::MAX),
+            lines.len() - 1
+        );
+        assert!(line_prefix(&lines[0]).is_none());
+        let picker = Picker::halfblocks();
+        let mut renderer = MermaidRenderer::default();
+        let backend = ratatui::backend::TestBackend::new(40, 4);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| {
+                draw_note_editor_with_images(
+                    frame,
+                    &mut editor,
+                    "Notes",
+                    Some((&picker, &mut renderer)),
+                )
+            })
+            .unwrap();
     }
 }

@@ -377,36 +377,6 @@ impl App {
     }
 
     #[cfg(test)]
-    pub(crate) async fn toggle_selected_done(&mut self) -> Result<(), String> {
-        self.start_toggle_done();
-        let operation_id = self.next_operation_id;
-        #[cfg(test)]
-        tokio::task::yield_now().await;
-        if !self.pending_operations.contains_key(&operation_id) {
-            return Ok(());
-        }
-        self.settle_operation(operation_id).await
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn delete_selected_item(&mut self) -> Result<(), String> {
-        if !self.task_mutation_allowed() {
-            return Ok(());
-        }
-        let Some(item_id) = self.selected_item().map(|item| item.id) else {
-            return Ok(());
-        };
-        self.delete_confirmed_item(item_id);
-        let operation_id = self.next_operation_id;
-        #[cfg(test)]
-        tokio::task::yield_now().await;
-        if !self.pending_operations.contains_key(&operation_id) {
-            return Ok(());
-        }
-        self.settle_operation(operation_id).await
-    }
-
-    #[cfg(test)]
     pub(crate) async fn show_members_summary(&mut self) -> Result<(), String> {
         self.start_members_summary();
         let operation_id = self.next_operation_id;
@@ -1338,6 +1308,411 @@ mod tests {
         assert_eq!(requests[1].1["planned_date"], "");
         assert_eq!(requests[1].1["planned_time"], "");
         assert_eq!(app.items.last().map(|item| item.id), Some(92));
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn editor_save_routes_modes_and_preserves_quick_capture() {
+        let (api, requests) = quick_add_api_with_body_capture(vec![
+            (
+                200,
+                json!({"id": 1, "list_id": 1, "text": "new", "is_done": false}),
+            ),
+            (
+                200,
+                json!({"id": 2, "list_id": 1, "text": "created", "is_done": false}),
+            ),
+            (
+                200,
+                json!({"id": 3, "list_id": 1, "text": "quick", "is_done": false}),
+            ),
+        ])
+        .await;
+        let mut app = App::new(api);
+        app.start_save_editor().unwrap();
+        app.editor = Some(EditorState::blank(EditorMode::Filter, None));
+        app.start_save_editor().unwrap();
+        app.editor = Some(EditorState::blank(EditorMode::Palette, None));
+        app.start_save_editor().unwrap();
+        app.editor = Some(EditorState::blank(EditorMode::FolderName, Some(1)));
+        app.start_save_editor().unwrap();
+        app.settle_operation(app.next_operation_id).await.unwrap();
+        app.editor = Some(EditorState::blank(EditorMode::Note, Some(1)));
+        app.start_save_editor().unwrap();
+        app.editor = Some(EditorState::blank(EditorMode::Attachment, Some(1)));
+        app.start_save_editor().unwrap();
+        app.block_task_mutations = true;
+        app.editor = Some(EditorState::blank(EditorMode::Create, None));
+        app.start_save_editor().unwrap();
+        assert!(app.editor.is_none());
+        app.block_task_mutations = false;
+        app.editor = Some(EditorState::blank(EditorMode::Comment, Some(1)));
+        app.start_save_editor().unwrap();
+        assert_eq!(
+            app.editor_status.as_deref(),
+            Some(tr("label-text").as_str())
+        );
+        app.editor.as_mut().unwrap().text = "Comment".into();
+        app.start_save_editor().unwrap();
+        app.settle_operation(app.next_operation_id).await.unwrap();
+        app.lists = vec![crate::tui::tests::test_list()];
+        app.items = vec![crate::tui::tests::sample_item(1, "old")];
+        let mut edit = EditorState::blank(EditorMode::Edit, Some(1));
+        edit.text = "new".into();
+        edit.due_date = "2026-12-27".into();
+        edit.due_time = "12:00".into();
+        edit.planned_date = "2026-12-28".into();
+        edit.planned_time = "13:00".into();
+        edit.notes = "notes".into();
+        edit.repeat_type = "weekly".into();
+        edit.repeat_days = "1".into();
+        edit.priority = "high".into();
+        edit.progress = "Open".into();
+        app.editor = Some(edit);
+        app.start_save_editor().unwrap();
+        app.settle_operation(app.next_operation_id).await.unwrap();
+        assert_eq!(app.items[0].text, "new");
+        app.editor = Some(EditorState::blank(EditorMode::Edit, None));
+        app.start_save_editor().unwrap();
+        app.settle_operation(app.next_operation_id).await.unwrap();
+        app.editor = Some(EditorState::blank(EditorMode::Create, None));
+        app.start_save_editor().unwrap();
+        assert!(app.editor_status.is_some());
+        app.editor = Some(EditorState::blank(EditorMode::QuickAdd, None));
+        app.start_save_editor().unwrap();
+        app.settle_operation(app.next_operation_id).await.unwrap();
+        app.editor = Some(EditorState::blank(EditorMode::QuickAdd, None));
+        app.pending_operations.insert(
+            99,
+            super::operations::PendingOperation {
+                editor: app.editor.clone(),
+                list_id: Some(1),
+                before_items: None,
+            },
+        );
+        app.start_save_editor().unwrap();
+        app.pending_operations.clear();
+        app.mode = ViewMode::Calendar;
+        app.calendar_selected_date = Some(SimpleDate {
+            year: 2026,
+            month: 12,
+            day: 27,
+        });
+        app.editor = Some(EditorState::blank(EditorMode::QuickAdd, None));
+        app.editor.as_mut().unwrap().text = "Milk".into();
+        app.start_save_editor().unwrap();
+        app.settle_operation(app.next_operation_id).await.unwrap();
+        assert_eq!(requests.await.unwrap().len(), 3);
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn editor_navigation_confirmation_and_schedule_helpers_cover_remaining_paths() {
+        fn key(code: KeyCode) -> KeyEvent {
+            KeyEvent::new(code, KeyModifiers::empty())
+        }
+        let mut app = App::new(ApiClient::for_tests("http://127.0.0.1:9"));
+        app.open_quick_add().unwrap();
+        assert!(app.status.is_some());
+        app.lists = vec![crate::tui::tests::test_list()];
+        app.open_quick_add().unwrap();
+        assert_eq!(
+            app.editor.as_ref().map(|editor| editor.mode),
+            Some(EditorMode::QuickAdd)
+        );
+        app.request_editor_close();
+        assert!(app.confirmation.is_some());
+        app.confirmation = None;
+        app.editor = Some(EditorState::blank(EditorMode::Palette, None));
+        app.request_editor_close();
+        assert!(app.editor.is_none());
+        app.request_quit();
+        assert!(app.should_quit);
+        app.should_quit = false;
+        app.editor = Some(EditorState::blank(EditorMode::Create, None).finish());
+        app.editor.as_mut().unwrap().text = "changed".into();
+        app.request_quit();
+        assert_eq!(app.confirmation, Some(ConfirmationKind::Quit));
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::empty());
+        assert!(app.handle_confirmation_key(esc));
+        app.confirmation = Some(ConfirmationKind::DiscardEditor);
+        app.handle_confirmation_key(esc);
+        app.confirmation = Some(ConfirmationKind::Quit);
+        app.handle_confirmation_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+        assert!(app.should_quit);
+        app.confirmation = Some(ConfirmationKind::DeleteFolder {
+            folder_id: 1,
+            name: "Folder".into(),
+        });
+        app.handle_confirmation_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+        app.set_error_status("error");
+        assert!(app.status_is_error);
+        app.set_status_text("ok");
+        assert!(!app.status_is_error);
+        app.editor = None;
+        assert!(app
+            .handle_workspace_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL))
+            .unwrap());
+        app.handle_grouped_editor_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL))
+            .await
+            .unwrap();
+        app.editor = Some(EditorState::blank(EditorMode::Palette, None));
+        app.editor.as_mut().unwrap().palette = Some(interaction::CommandPalette::default());
+        app.handle_grouped_editor_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()))
+            .await
+            .unwrap();
+        app.handle_grouped_editor_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()))
+            .await
+            .unwrap();
+        app.handle_grouped_editor_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::empty()))
+            .await
+            .unwrap();
+        app.editor = None;
+        app.handle_grouped_editor_key(key(KeyCode::Esc))
+            .await
+            .unwrap();
+        app.editor = Some(EditorState::blank(EditorMode::Create, None));
+        app.handle_grouped_editor_key(key(KeyCode::Down))
+            .await
+            .unwrap();
+        app.editor.as_mut().unwrap().active_field = EditorField::Progress;
+        app.handle_grouped_editor_key(KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL))
+            .await
+            .unwrap();
+        app.editor.as_mut().unwrap().active_field = EditorField::Tags;
+        app.handle_grouped_editor_key(KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL))
+            .await
+            .unwrap();
+        app.editor.as_mut().unwrap().active_field = EditorField::Text;
+        app.handle_grouped_editor_key(key(KeyCode::Esc))
+            .await
+            .unwrap();
+        assert!(apply_grouped_editor_input(
+            &mut EditorState::blank(EditorMode::Note, None),
+            EditorMode::Note,
+            key(KeyCode::Enter),
+            &[],
+            &[]
+        ));
+        assert!(!should_submit_editor_key(
+            EditorMode::Create,
+            Some(EditorField::Text),
+            key(KeyCode::Esc)
+        ));
+        assert!(should_submit_editor_key(
+            EditorMode::QuickAdd,
+            None,
+            key(KeyCode::Enter)
+        ));
+        assert!(should_submit_editor_key(
+            EditorMode::Filter,
+            None,
+            key(KeyCode::Enter)
+        ));
+        assert!(should_submit_editor_key(
+            EditorMode::FolderName,
+            None,
+            key(KeyCode::Enter)
+        ));
+        assert!(should_submit_editor_key(
+            EditorMode::Create,
+            Some(EditorField::Text),
+            key(KeyCode::Enter)
+        ));
+        assert!(apply_grouped_editor_input(
+            &mut EditorState {
+                active_field: EditorField::Reminder,
+                ..EditorState::blank(EditorMode::Create, None)
+            },
+            EditorMode::Create,
+            KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL),
+            &[],
+            &[]
+        ));
+        assert!(!apply_grouped_editor_input(
+            &mut EditorState::blank(EditorMode::Create, None),
+            EditorMode::Create,
+            key(KeyCode::Esc),
+            &[],
+            &[]
+        ));
+        for text in [
+            "Dentist 12:30",
+            "Dentist @home",
+            "Dentist 12/30",
+            "Dentist 5 pm",
+            "Dentist 5 am",
+            "Dentist ١٢",
+        ] {
+            assert!(quick_add_schedule_candidate(text));
+        }
+        let mut body = Map::new();
+        apply_sentence_schedule(
+            &mut body,
+            SentenceSchedule {
+                field: "due".into(),
+                date: "2026-12-27".into(),
+                time: Some("12:00".into()),
+                end_date: Some("2026-12-28".into()),
+                end_time: Some("13:00".into()),
+            },
+        );
+        assert_eq!(body["due_date"], "2026-12-27");
+        assert_eq!(body["end_time"], "13:00");
+        apply_sentence_schedule(
+            &mut body,
+            SentenceSchedule {
+                field: "planned".into(),
+                date: "2026-12-29".into(),
+                time: None,
+                end_date: None,
+                end_time: None,
+            },
+        );
+        assert_eq!(body["planned_date"], "2026-12-29");
+        let editor = EditorState::blank(EditorMode::Create, None);
+        assert_eq!(
+            section_summary(&editor, EditorSection::Health),
+            tr("tui-section-empty")
+        );
+        assert!(!section_has_content(&editor, EditorSection::Content));
+        assert!(!repeat_type_choices().is_empty());
+        assert_eq!(repeat_unit_choices().len(), 3);
+        assert!(!editor_values(&editor).is_empty());
+        let mut scroll_editor = editor.clone();
+        scroll_editor.expanded_sections.clear();
+        scroll_editor.active_field = EditorField::HealthMetric;
+        ensure_active_field_visible(&mut scroll_editor, Rect::new(0, 0, 40, 2));
+        assert!(scroll_editor.scroll > 0);
+        let mut mouse_editor = editor.clone();
+        let area = Rect::new(0, 0, 40, 4);
+        let mouse = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 1,
+            row: 1,
+            modifiers: KeyModifiers::empty(),
+        };
+        let _ = editor_field_at_mouse(&mouse_editor, area, mouse);
+        let _ = editor_section_at_mouse(&mouse_editor, area, mouse);
+        mouse_editor.scroll = 99;
+        let _ = editor_field_at_mouse(&mouse_editor, area, mouse);
+        let _ = editor_section_at_mouse(&mouse_editor, area, mouse);
+    }
+
+    #[kramli_test_macros::test]
+    fn editor_rendering_and_palette_hit_testing_cover_modes() {
+        let mut app = App::new(ApiClient::for_tests("http://127.0.0.1:9"));
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+        terminal
+            .draw(|frame| draw_workspace_editor(frame, &mut app))
+            .unwrap();
+        for mode in [
+            EditorMode::Create,
+            EditorMode::Edit,
+            EditorMode::Note,
+            EditorMode::Comment,
+            EditorMode::Filter,
+            EditorMode::Attachment,
+            EditorMode::QuickAdd,
+            EditorMode::FolderName,
+        ] {
+            app.editor = Some(EditorState::blank(mode, Some(1)));
+            app.editor.as_mut().unwrap().text = "Example".into();
+            app.editor_status = Some("status".into());
+            terminal
+                .draw(|frame| draw_workspace_editor(frame, &mut app))
+                .unwrap();
+        }
+        app.editor_status = None;
+        app.saving_editor = true;
+        app.status_is_error = true;
+        terminal
+            .draw(|frame| draw_workspace_editor(frame, &mut app))
+            .unwrap();
+        app.open_palette();
+        terminal
+            .draw(|frame| draw_workspace_editor(frame, &mut app))
+            .unwrap();
+        let area = Rect::new(0, 0, 120, 40);
+        let (outer, _input, actions) = palette_layout(area);
+        let mouse = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: actions.x,
+            row: actions.y,
+            modifiers: KeyModifiers::empty(),
+        };
+        assert!(palette_action_at_mouse(&mut app, area, mouse).is_some());
+        assert!(palette_action_at_mouse(
+            &mut app,
+            area,
+            MouseEvent {
+                row: outer.y,
+                ..mouse
+            }
+        )
+        .is_none());
+        assert!(palette_action_at_mouse(
+            &mut app,
+            area,
+            MouseEvent {
+                row: outer.y + outer.height + 1,
+                ..mouse
+            }
+        )
+        .is_none());
+        app.editor = None;
+        assert!(palette_action_at_mouse(&mut app, area, mouse).is_none());
+        for confirmation in [
+            ConfirmationKind::DeleteItem {
+                item_id: 1,
+                text: "Milk".into(),
+            },
+            ConfirmationKind::DeleteList {
+                list_id: 1,
+                name: "List".into(),
+            },
+            ConfirmationKind::DeleteFolder {
+                folder_id: 1,
+                name: "Folder".into(),
+            },
+            ConfirmationKind::DiscardEditor,
+            ConfirmationKind::Quit,
+        ] {
+            app.confirmation = Some(confirmation);
+            terminal
+                .draw(|frame| draw_confirmation(frame, &app))
+                .unwrap();
+        }
+        app.confirmation = None;
+        terminal
+            .draw(|frame| draw_confirmation(frame, &app))
+            .unwrap();
+        assert!(quick_add_layout(Rect::new(0, 0, 4, 4)).0.width > 0);
+        let _ = confirmation_layout(Rect::new(0, 0, 4, 4));
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn editor_settling_helpers_apply_pending_messages() {
+        let mut app = App::new(ApiClient::for_tests("http://127.0.0.1:9"));
+        app.next_operation_id = 1;
+        app.pending_operations.insert(
+            1,
+            super::operations::PendingOperation {
+                editor: None,
+                list_id: None,
+                before_items: None,
+            },
+        );
+        app.tx
+            .send(LoadMessage::Operation {
+                operation_id: 1,
+                result: Box::new(OperationResult::Undo {
+                    result: Ok(Value::Null),
+                }),
+            })
+            .unwrap();
+        app.settle_next_operation().await.unwrap();
+        app.settle_operation(99).await.unwrap();
+        app.lists = vec![crate::tui::tests::test_list()];
+        app.settle_operation(app.next_operation_id).await.unwrap();
     }
 
     #[kramli_test_macros::test]

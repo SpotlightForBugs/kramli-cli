@@ -1389,6 +1389,45 @@ mod tests {
     }
 
     #[kramli_test_macros::test]
+    fn transport_wrapper_scrubs_envelopes_and_delegates_lifecycle() {
+        #[derive(Default)]
+        struct Recorder {
+            envelopes: Mutex<Vec<Envelope>>,
+        }
+        impl Transport for Recorder {
+            fn send_envelope(&self, envelope: Envelope) {
+                self.envelopes.lock().unwrap().push(envelope);
+            }
+            fn flush(&self, _: Duration) -> bool {
+                true
+            }
+            fn shutdown(&self, _: Duration) -> bool {
+                true
+            }
+        }
+        let recorder = Arc::new(Recorder::default());
+        let transport = ScrubbingTransport {
+            inner: recorder.clone(),
+        };
+        transport.send_envelope(Envelope::new());
+        let mut event_envelope = Envelope::new();
+        event_envelope.add_item(Event {
+            message: Some("user@example.com".into()),
+            ..Default::default()
+        });
+        transport.send_envelope(event_envelope);
+        assert!(transport.flush(Duration::ZERO));
+        assert!(transport.shutdown(Duration::ZERO));
+        let envelopes = recorder.envelopes.lock().unwrap();
+        assert_eq!(envelopes.len(), 2);
+        let mut rendered = Vec::new();
+        envelopes[1].to_writer(&mut rendered).unwrap();
+        let text = String::from_utf8(rendered).unwrap();
+        assert!(text.contains("[REDACTED_EMAIL]"));
+        assert!(!text.contains("user@example.com"));
+    }
+
+    #[kramli_test_macros::test]
     fn scrub_event_does_not_cover_transaction_protocol_fields() {
         let event = Event {
             message: Some("safe".into()),

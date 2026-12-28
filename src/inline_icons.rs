@@ -361,6 +361,23 @@ mod tests {
         assert!(!sequence.is_empty());
     }
 
+    #[kramli_test_macros::tokio_test]
+    async fn prepared_sequences_deduplicate_assets_and_survive_invalid_images() {
+        crate::test_env::with_env_vars_async(&[("KRAMLI_TUI_IMAGE_PROTOCOL", "off")], || async {
+            prepare_for_folders(&[]).await;
+            prepare_for_search_lists(&[]).await;
+        })
+        .await;
+        let fallback = encode_sixel(b"invalid");
+        assert!(fallback.contains("\x1bP") && fallback.ends_with("\x1b\\"));
+        store_sequence_for_test("inline-repeated", Some("cached"));
+        assert_eq!(
+            sequence_for(Some("bi-inline-repeated"), IconKind::List).as_deref(),
+            Some("cached")
+        );
+        store_sequence_for_test("inline-repeated", None);
+    }
+
     #[kramli_test_macros::test]
     fn sequence_for_uses_the_stored_asset() {
         store_sequence_for_test("inline-test-icon", Some("SEQ"));

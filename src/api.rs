@@ -1680,6 +1680,34 @@ mod tests {
     }
 
     #[kramli_test_macros::tokio_test]
+    async fn put_note_preserves_success_conflict_and_invalid_response_contracts() {
+        let (api, server) = api_with_responses(vec![
+            TestResponse::json(json!({"id": 1, "note_version": 2, "note_delta": "[]"})),
+            TestResponse::status(
+                409,
+                br#"{"error":"conflict","note_version":3,"note_delta":"[]"}"#.to_vec(),
+            ),
+            TestResponse::bytes(b"not json".to_vec()),
+            TestResponse::status(500, b"unavailable".to_vec()),
+        ])
+        .await;
+        let updated = api
+            .put_note("/lists/1", &json!({"note_delta": "[]"}))
+            .await
+            .unwrap();
+        assert_eq!(updated["note_version"], 2);
+        let (_, conflict) = api.put_note("/lists/1", &json!({})).await.unwrap_err();
+        assert_eq!(conflict.unwrap()["note_version"], 3);
+        assert!(api.put_note("/lists/1", &json!({})).await.is_err());
+        let (_, conflict) = api.put_note("/lists/1", &json!({})).await.unwrap_err();
+        assert!(conflict.is_none());
+        server.await.expect("server finished");
+        let offline = test_client("http://127.0.0.1:1");
+        let (_, conflict) = offline.put_note("/lists/1", &json!({})).await.unwrap_err();
+        assert!(conflict.is_none());
+    }
+
+    #[kramli_test_macros::tokio_test]
     async fn api_network_errors_record_network_code_for_json_output() {
         let api = test_client("http://127.0.0.1:1");
         crate::error_report::clear();

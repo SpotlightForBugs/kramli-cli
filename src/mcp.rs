@@ -3717,7 +3717,7 @@ mod tests {
     async fn tool_errors_without_an_api_response_use_the_generic_code() {
         let result = handle_tool_call(&json!({"name": "list_items", "arguments": {}}))
             .await
-            .unwrap_or_else(|message| super::tool_error_result(message));
+            .unwrap_or_else(super::tool_error_result);
         assert_eq!(result["isError"].as_bool(), Some(true));
         assert_eq!(result["structuredContent"]["error"]["status"], Value::Null);
     }

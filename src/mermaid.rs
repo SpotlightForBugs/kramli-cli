@@ -189,8 +189,6 @@ impl MermaidRenderer {
 
     /// Move completed worker results into the UI-owned cache.
     pub(crate) fn refresh(&mut self) {
-        self.dirty
-            .store(false, std::sync::atomic::Ordering::Release);
         while let Ok(completed) = self.results.try_recv() {
             if !self.pending.contains_key(&completed.source) {
                 continue;
@@ -267,7 +265,7 @@ impl MermaidRenderer {
     }
 
     pub(crate) fn needs_redraw(&mut self) -> bool {
-        self.dirty.load(std::sync::atomic::Ordering::Acquire) || !self.pending.is_empty()
+        self.dirty.swap(false, std::sync::atomic::Ordering::AcqRel) || !self.pending.is_empty()
     }
 
     #[cfg(test)]
@@ -615,6 +613,275 @@ mod tests {
     #[kramli_test_macros::test]
     fn rasterize_svg_rejects_invalid_content() {
         assert!(rasterize_svg(b"not an SVG").is_err());
+        assert!(rasterize_svg(&vec![b'x'; MAX_SVG_BYTES + 1]).is_err());
+        assert!(rasterize_svg(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="0" height="0"></svg>"#
+        )
+        .is_err());
+        assert!(rasterize_svg(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="5000" height="5000"></svg>"#
+        )
+        .is_err());
+        for source in [
+            "flowchart LR\nA-->B",
+            "graph TD\nA-->B",
+            "sequenceDiagram\nA->B",
+            "classDiagram\nA",
+            "stateDiagram\nA",
+            "erDiagram\nA",
+            "gantt\nA",
+            "pie\nA",
+            "mindmap\nA",
+            "timeline\nA",
+        ] {
+            assert!(looks_like_mermaid(source));
+        }
+        assert!(!looks_like_mermaid("ordinary text"));
+    }
+
+    #[kramli_test_macros::test]
+    fn renderer_ignores_empty_and_oversized_requests_and_resets_owner() {
+        let mut renderer = MermaidRenderer::default();
+        assert!(renderer
+            .image("", &Picker::halfblocks(), Rect::new(0, 0, 0, 0))
+            .is_none());
+        assert!(renderer
+            .image(
+                &"x".repeat(MAX_SOURCE_BYTES + 1),
+                &Picker::halfblocks(),
+                Rect::new(0, 0, 1, 1)
+            )
+            .is_none());
+        renderer.set_owner(Some(1));
+        renderer.set_owner(Some(1));
+        renderer.set_owner(Some(2));
+        renderer.refresh();
+        assert!(!renderer.needs_redraw());
+        let protocol = Picker::halfblocks().new_resize_protocol(DynamicImage::new_rgba8(2, 2));
+        assert!(render_request(
+            "unused",
+            Rect::new(0, 0, 4, 2),
+            &Picker::halfblocks(),
+            Some(protocol)
+        )
+        .is_ok());
+        let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
+        let protocol = picker.new_resize_protocol(DynamicImage::new_rgba8(2, 2));
+        assert!(render_request("unused", Rect::new(0, 0, 4, 2), &picker, Some(protocol)).is_ok());
+    }
+
+    #[kramli_test_macros::test]
+    fn executable_rejects_missing_and_invalid_sources() {
+        let missing = PathBuf::from("/definitely/missing/mmdc");
+        assert!(render_with_executable(&missing, "").is_err());
+        assert!(render_with_executable(&missing, &"x".repeat(MAX_SOURCE_BYTES + 1)).is_err());
+        assert!(render_with_executable(&missing, "flowchart LR\nA-->B").is_err());
+        let script = std::env::temp_dir().join(format!(
+            "kramli-mermaid-not-executable-{}",
+            std::process::id()
+        ));
+        std::fs::write(&script, "#!/bin/sh\n").expect("mock file");
+        assert!(render_with_executable(&script, "flowchart LR\nA-->B").is_err());
+        let _ = std::fs::remove_file(script);
+    }
+
+    #[kramli_test_macros::test]
+    #[cfg(unix)]
+    fn executable_reports_stderr_and_missing_svg() {
+        for (index, output) in ["failure\n", "ordinary text\n"].into_iter().enumerate() {
+            let script = std::env::temp_dir().join(format!(
+                "kramli-mermaid-failure-{}-{index}",
+                std::process::id()
+            ));
+            std::fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\ncat >/dev/null\nprintf '{output}' >&2\nprintf '{output}'\nexit 1\n"
+                ),
+            )
+            .expect("mock renderer");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            assert!(render_with_executable(&script, "flowchart LR\nA-->B").is_err());
+            let _ = std::fs::remove_file(script);
+        }
+        let root =
+            std::env::temp_dir().join(format!("kramli-mermaid-config-{}", std::process::id()));
+        let root_text = root.to_string_lossy().into_owned();
+        std::fs::create_dir_all(&root).expect("Mermaid test config directory");
+        crate::test_env::with_env_vars(
+            &[
+                (CONFIG_ENV, root_text.as_str()),
+                (PUPPETEER_ENV, root_text.as_str()),
+            ],
+            || {
+                assert_eq!(mermaid_config_arguments().unwrap().len(), 2);
+                assert_eq!(puppeteer_arguments().unwrap().len(), 2);
+            },
+        );
+        crate::test_env::with_env_vars(&[(CONFIG_ENV, ""), (PUPPETEER_ENV, "")], || {
+            assert_eq!(mermaid_config_arguments().unwrap().len(), 2);
+            assert_eq!(puppeteer_arguments().unwrap().len(), 2);
+        });
+    }
+
+    #[kramli_test_macros::test]
+    fn local_configuration_and_browser_discovery_use_only_existing_paths() {
+        let root = std::env::temp_dir();
+        let config = root.join("kramli-test-config.json");
+        let puppeteer = root.join("kramli-test-puppeteer.json");
+        crate::test_env::with_env_vars(
+            &[
+                (CONFIG_ENV, config.to_str().unwrap()),
+                (PUPPETEER_ENV, puppeteer.to_str().unwrap()),
+            ],
+            || {
+                assert_eq!(
+                    mermaid_config_arguments().unwrap(),
+                    vec!["--configFile", config.to_string_lossy().as_ref()]
+                );
+                assert_eq!(
+                    puppeteer_arguments().unwrap(),
+                    vec![
+                        "--puppeteerConfigFile",
+                        puppeteer.to_string_lossy().as_ref()
+                    ]
+                );
+            },
+        );
+        crate::test_env::with_env_vars(&[(CHROME_ENV, "/definitely/missing/chrome")], || {
+            assert!(chrome_executable().is_none());
+            assert!(puppeteer_arguments().is_err());
+        });
+        crate::test_env::with_env_vars(&[("PATH", "/definitely/missing")], || {
+            assert!(executable_in_path("missing-browser").is_none());
+        });
+        assert!(!mermaid_executable().as_os_str().is_empty());
+    }
+
+    fn completed_protocol() -> StatefulProtocol {
+        Picker::halfblocks().new_resize_protocol(DynamicImage::new_rgba8(2, 2))
+    }
+
+    fn queue_result(
+        renderer: &mut MermaidRenderer,
+        source: &str,
+        area: Rect,
+        result: Result<StatefulProtocol, String>,
+    ) {
+        let (sender, receiver) = mpsc::channel();
+        renderer.results = receiver;
+        renderer
+            .dirty
+            .store(true, std::sync::atomic::Ordering::Release);
+        renderer.pending.insert(source.to_string(), area);
+        sender
+            .send(MermaidResult {
+                source: source.to_string(),
+                area,
+                result,
+            })
+            .expect("queue completed Mermaid render");
+    }
+
+    #[kramli_test_macros::test]
+    fn renderer_reconciles_success_failure_and_stale_worker_results() {
+        let area = Rect::new(0, 0, 12, 4);
+        let mut renderer = MermaidRenderer::default();
+        queue_result(&mut renderer, "stale", area, Ok(completed_protocol()));
+        renderer.pending.clear();
+        renderer.refresh();
+        assert!(renderer.images.is_empty());
+
+        queue_result(&mut renderer, "ready", area, Ok(completed_protocol()));
+        renderer.refresh();
+        assert_eq!(renderer.encoded_areas.get("ready"), Some(&area));
+        assert!(renderer.needs_redraw());
+
+        queue_result(&mut renderer, "ready", area, Err("renderer failed".into()));
+        renderer.refresh();
+        assert!(renderer.failed("ready"));
+        assert!(!renderer.images.contains_key("ready"));
+        assert!(!renderer.encoded_areas.contains_key("ready"));
+    }
+
+    #[kramli_test_macros::test]
+    fn renderer_eviction_drops_cached_images_but_preserves_pending_work() {
+        let area = Rect::new(0, 0, 12, 4);
+        let mut renderer = MermaidRenderer::default();
+        for index in 0..MAX_CACHED_IMAGES {
+            let source = format!("diagram-{index}");
+            queue_result(&mut renderer, &source, area, Ok(completed_protocol()));
+            renderer.refresh();
+        }
+        assert_eq!(renderer.images.len(), MAX_CACHED_IMAGES);
+        queue_result(&mut renderer, "new", area, Ok(completed_protocol()));
+        renderer.pending.insert("diagram-0".into(), area);
+        renderer.refresh();
+        assert!(renderer.pending.contains_key("diagram-0"));
+        assert!(!renderer.images.contains_key("diagram-1"));
+        assert!(renderer.images.contains_key("diagram-0"));
+        assert_eq!(renderer.images.len(), MAX_CACHED_IMAGES);
+        assert!(renderer.recent.len() <= MAX_CACHED_IMAGES + 1);
+    }
+
+    #[kramli_test_macros::test]
+    #[cfg(unix)]
+    fn renderer_throttles_new_work_when_every_recent_source_is_pending() {
+        let picker = Picker::halfblocks();
+        let area = Rect::new(0, 0, 12, 4);
+        let mut renderer = MermaidRenderer::default();
+        for index in 0..MAX_CACHED_IMAGES {
+            let source = format!("diagram-{index}");
+            renderer.pending.insert(source.clone(), area);
+            renderer.remember(&source);
+        }
+        assert_eq!(renderer.recent.len(), MAX_CACHED_IMAGES);
+        renderer.remember("pending-new");
+        assert!(renderer.recent.len() <= MAX_CACHED_IMAGES + 1);
+        assert!(renderer.image("another", &picker, area).is_none());
+        assert!(!renderer.pending.contains_key("another"));
+    }
+
+    #[kramli_test_macros::test]
+    #[cfg(unix)]
+    fn executable_rejects_empty_success_and_oversized_output() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "kramli-mermaid-output-contract-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).expect("test directory");
+        let empty = root.join("empty.sh");
+        std::fs::write(&empty, "#!/bin/sh\ncat >/dev/null\nexit 0\n").unwrap();
+        let oversized = root.join("oversized.sh");
+        std::fs::write(
+            &oversized,
+            "#!/bin/sh\ncat >/dev/null\nprintf 'x%.0s' {1..8388609}\n",
+        )
+        .unwrap();
+        for script in [&empty, &oversized] {
+            std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        crate::test_env::with_env_vars(
+            &[
+                (CONFIG_ENV, root.to_str().unwrap()),
+                (PUPPETEER_ENV, root.to_str().unwrap()),
+            ],
+            || {
+                let error = render_with_executable(&empty, "flowchart LR\nA-->B").unwrap_err();
+                assert!(error.contains("no SVG"), "{error}");
+                let error = render_with_executable(&oversized, "flowchart LR\nA-->B").unwrap_err();
+                assert!(error.contains("too large"), "{error}");
+                let missing = PathBuf::from("kramli-no-such-mermaid-executable");
+                assert!(render_with_executable(&missing, "flowchart LR\nA-->B").is_err());
+            },
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[kramli_test_macros::test]
@@ -635,6 +902,8 @@ mod tests {
     }
 
     #[kramli_test_macros::test]
+    #[kramli_test_macros::test]
+    #[cfg(unix)]
     fn executable_returns_only_the_svg_payload() {
         let script =
             std::env::temp_dir().join(format!("kramli-mermaid-test-{}", std::process::id()));

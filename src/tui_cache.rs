@@ -57,19 +57,6 @@ impl TuiCache {
         cache
     }
 
-    /// Replace a previous snapshot with newly fetched server data and restamp it.
-    pub(crate) fn replace_snapshot(
-        &mut self,
-        profile_name: Option<String>,
-        lists: Vec<ShoppingList>,
-        items_by_list: BTreeMap<i64, Vec<ListItem>>,
-    ) {
-        self.profile_name = profile_name;
-        self.lists = lists;
-        self.items_by_list = items_by_list;
-        self.touch();
-    }
-
     /// Path beside the Kramli configuration file.
     pub(crate) fn path() -> PathBuf {
         Config::path().with_file_name(CACHE_FILE_NAME)
@@ -129,23 +116,6 @@ impl TuiCache {
     /// All cached item snapshots for callers pre-caching every known list.
     pub(crate) fn all_list_items(&self) -> &BTreeMap<i64, Vec<ListItem>> {
         &self.items_by_list
-    }
-
-    /// Insert or replace one list's item snapshot without changing other lists.
-    ///
-    /// This updates `saved_at`; call [`Self::save`] to persist the change.
-    pub(crate) fn set_list_items(&mut self, list_id: i64, items: Vec<ListItem>) {
-        self.items_by_list.insert(list_id, items);
-        self.touch();
-    }
-
-    /// Remove cached items for a deleted or inaccessible list.
-    pub(crate) fn remove_list_items(&mut self, list_id: i64) -> Option<Vec<ListItem>> {
-        let removed = self.items_by_list.remove(&list_id);
-        if removed.is_some() {
-            self.touch();
-        }
-        removed
     }
 
     fn touch(&mut self) {
@@ -370,6 +340,62 @@ mod tests {
             assert_eq!(loaded.saved_at, 0);
         })
         .await;
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn temporary_cache_file_recovers_from_name_collisions() {
+        let directory = TestDirectory::new("collision");
+        let destination = directory.0.join(CACHE_FILE_NAME);
+        TEMP_FILE_SEQUENCE.store(0, Ordering::Relaxed);
+        let collision = directory
+            .0
+            .join(format!(".{CACHE_FILE_NAME}.{}.0.tmp", std::process::id()));
+        fs::write(&collision, b"existing temporary file").expect("write collision fixture");
+        let temporary = TemporaryCacheFile::create(&destination).expect("retry a collision");
+        temporary
+            .write_and_rename(b"new snapshot", &destination)
+            .expect("write replacement");
+        assert_eq!(fs::read(&destination).unwrap(), b"new snapshot");
+        assert_eq!(fs::read(&collision).unwrap(), b"existing temporary file");
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn temporary_cache_file_errors_preserve_existing_data() {
+        let directory = TestDirectory::new("temporary-errors");
+        let destination = directory.0.join(CACHE_FILE_NAME);
+        fs::write(&destination, b"old snapshot").expect("write old cache");
+        TEMP_FILE_SEQUENCE.store(0, Ordering::Relaxed);
+        for _ in 0..16 {
+            let path = directory.0.join(format!(
+                ".{CACHE_FILE_NAME}.{}.{}.tmp",
+                std::process::id(),
+                TEMP_FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::write(path, b"collision").expect("write collision fixture");
+        }
+        TEMP_FILE_SEQUENCE.store(0, Ordering::Relaxed);
+        let error = match TemporaryCacheFile::create(&destination) {
+            Ok(_) => panic!("all temporary names should be occupied"),
+            Err(error) => error,
+        };
+        assert!(error.contains("could not allocate a temporary TUI cache"));
+        assert_eq!(fs::read(&destination).unwrap(), b"old snapshot");
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn closed_temporary_cache_file_reports_an_error_and_cleans_up() {
+        let directory = TestDirectory::new("closed-file");
+        let destination = directory.0.join(CACHE_FILE_NAME);
+        let mut temporary =
+            TemporaryCacheFile::create(&destination).expect("create temporary file");
+        let temporary_path = temporary.path.clone();
+        temporary.file = None;
+        let error = temporary
+            .write_and_rename(b"data", &destination)
+            .expect_err("closed file should fail");
+        assert!(error.contains("could not atomically save TUI cache"));
+        assert!(!temporary_path.exists());
+        assert!(!destination.exists());
     }
 
     #[kramli_test_macros::tokio_test]

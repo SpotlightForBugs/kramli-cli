@@ -37,6 +37,7 @@ pub(crate) enum OperationResult {
     NoteSaved {
         list_id: i64,
         editor_instance_id: u64,
+        operation_id: u64,
         submitted_revision: u64,
         document: NoteDocument,
         result: Result<Value, (String, Option<Value>)>,
@@ -146,12 +147,14 @@ impl App {
             OperationResult::NoteSaved {
                 list_id,
                 editor_instance_id,
+                operation_id,
                 submitted_revision,
                 document,
                 result: Ok(updated),
             } => self.apply_note_saved(
                 list_id,
                 editor_instance_id,
+                operation_id,
                 submitted_revision,
                 document,
                 updated,
@@ -218,8 +221,14 @@ impl App {
         let note_conflict = failed_note_conflict(&result);
         let failed_note = failed_note_identity(&result);
         let error = operation_result_error(result);
-        if let Some((list_id, editor_instance_id, payload)) = note_conflict {
-            self.apply_note_save_conflict(list_id, editor_instance_id, payload, &error);
+        if let Some((list_id, editor_instance_id, operation_id, payload)) = note_conflict {
+            self.apply_note_save_conflict(
+                list_id,
+                editor_instance_id,
+                operation_id,
+                payload,
+                &error,
+            );
         }
         if let Some((list_id, before)) = pending.before_items {
             self.items_cache.insert(list_id, before.clone());
@@ -228,12 +237,12 @@ impl App {
             }
             self.mark_cache_dirty();
         }
-        if let Some((list_id, instance_id)) = failed_note {
-            if let Some(editor) = self
-                .note_editor
-                .as_mut()
-                .filter(|editor| editor.list_id == list_id && editor.instance_id == instance_id)
-            {
+        if let Some((list_id, instance_id, operation_id)) = failed_note {
+            if let Some(editor) = self.note_editor.as_mut().filter(|editor| {
+                editor.list_id == list_id
+                    && editor.instance_id == instance_id
+                    && editor.pending_operation_id == Some(operation_id)
+            }) {
                 editor.saving = false;
                 editor.pending_operation_id = None;
                 editor.save_again = false;
@@ -255,6 +264,7 @@ impl App {
         &mut self,
         list_id: i64,
         editor_instance_id: u64,
+        operation_id: u64,
         payload: Value,
         error: &str,
     ) {
@@ -278,12 +288,13 @@ impl App {
         if incoming.is_some_and(|version| cached.is_none_or(|cached| version >= cached)) {
             self.note_detail_cache.insert(list_id, payload.clone());
         }
-        if let Some(editor) = self
-            .note_editor
-            .as_mut()
-            .filter(|editor| editor.list_id == list_id && editor.instance_id == editor_instance_id)
-        {
+        if let Some(editor) = self.note_editor.as_mut().filter(|editor| {
+            editor.list_id == list_id
+                && editor.instance_id == editor_instance_id
+                && editor.pending_operation_id == Some(operation_id)
+        }) {
             editor.saving = false;
+            editor.pending_operation_id = None;
             match editor.document.rebase_remote(&payload) {
                 Ok(outcome) => {
                     editor.apply_merge_outcome(outcome, payload);
@@ -357,6 +368,7 @@ impl App {
         &mut self,
         list_id: i64,
         editor_instance_id: u64,
+        operation_id: u64,
         submitted_revision: u64,
         document: NoteDocument,
         updated: Value,
@@ -376,11 +388,11 @@ impl App {
         let mut close_requested = false;
         let mut save_again = false;
         let mut acknowledgement_failed = None;
-        if let Some(editor) = self
-            .note_editor
-            .as_mut()
-            .filter(|editor| editor.list_id == list_id && editor.instance_id == editor_instance_id)
-        {
+        if let Some(editor) = self.note_editor.as_mut().filter(|editor| {
+            editor.list_id == list_id
+                && editor.instance_id == editor_instance_id
+                && editor.pending_operation_id == Some(operation_id)
+        }) {
             editor.saving = false;
             editor.pending_operation_id = None;
             save_again = editor.save_again;
@@ -531,13 +543,15 @@ impl App {
             }
         };
         editor.saving = true;
-        editor.pending_operation_id = Some(self.next_operation_id.wrapping_add(1));
+        let operation_id = self.next_operation_id.wrapping_add(1);
+        editor.pending_operation_id = Some(operation_id);
         let api = self.api.clone();
         self.spawn_operation(None, async move {
             let result = api.put_note(&format!("/lists/{list_id}"), &payload).await;
             OperationResult::NoteSaved {
                 list_id,
                 editor_instance_id,
+                operation_id,
                 submitted_revision,
                 document,
                 result,
@@ -686,10 +700,11 @@ fn operation_result_failed(result: &OperationResult) -> bool {
     }
 }
 
-fn failed_note_conflict(result: &OperationResult) -> Option<(i64, u64, Value)> {
+fn failed_note_conflict(result: &OperationResult) -> Option<(i64, u64, u64, Value)> {
     let OperationResult::NoteSaved {
         list_id,
         editor_instance_id,
+        operation_id,
         result: Err((_, error_payload)),
         ..
     } = result
@@ -699,17 +714,18 @@ fn failed_note_conflict(result: &OperationResult) -> Option<(i64, u64, Value)> {
     error_payload
         .as_ref()
         .and_then(live_sync::note_conflict_payload)
-        .map(|payload| (*list_id, *editor_instance_id, payload))
+        .map(|payload| (*list_id, *editor_instance_id, *operation_id, payload))
 }
 
-fn failed_note_identity(result: &OperationResult) -> Option<(i64, u64)> {
+fn failed_note_identity(result: &OperationResult) -> Option<(i64, u64, u64)> {
     match result {
         OperationResult::NoteSaved {
             list_id,
             editor_instance_id,
+            operation_id,
             result: Err(_),
             ..
-        } => Some((*list_id, *editor_instance_id)),
+        } => Some((*list_id, *editor_instance_id, *operation_id)),
         _ => None,
     }
 }
@@ -787,5 +803,491 @@ fn members_summary(members: &[Member]) -> String {
             members.len(),
             preview
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::tests::{sample_item, test_app, test_list};
+
+    fn pending(app: &mut App, editor: Option<EditorState>) -> u64 {
+        app.next_operation_id += 1;
+        let id = app.next_operation_id;
+        app.pending_operations.insert(
+            id,
+            PendingOperation {
+                editor,
+                list_id: Some(1),
+                before_items: Some((1, vec![sample_item(1, "before")])),
+            },
+        );
+        id
+    }
+
+    fn note_document() -> NoteDocument {
+        NoteDocument::from_payload(&serde_json::json!({
+            "id": 1,
+            "list_type": "note",
+            "note_version": 1,
+            "note_delta": "[{\"insert\":\"Base\\n\"}]"
+        }))
+        .expect("note document")
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn completed_operations_update_items_comments_folders_and_status() {
+        let mut app = test_app();
+        app.lists = vec![test_list()];
+        app.items = vec![sample_item(1, "before")];
+        let id = pending(
+            &mut app,
+            Some(EditorState::blank(EditorMode::QuickAdd, None)),
+        );
+        app.editor = app.pending_operations[&id].editor.clone();
+        let updated = sample_item(1, "after");
+        app.apply_operation_result(
+            id,
+            OperationResult::ItemSaved {
+                mode: EditorMode::QuickAdd,
+                result: Ok(updated),
+            },
+        );
+        assert_eq!(app.items[0].text, "after");
+        assert!(app.editor.is_none());
+        app.selected_list = 2;
+        app.apply_item_saved(
+            EditorMode::Edit,
+            sample_item(2, "other"),
+            PendingOperation {
+                editor: None,
+                list_id: Some(1),
+                before_items: None,
+            },
+        );
+        assert!(app.items_cache[&1].iter().any(|item| item.text == "other"));
+        let id = pending(&mut app, None);
+        app.apply_operation_result(
+            id,
+            OperationResult::ItemToggled {
+                item_id: 1,
+                result: Ok(sample_item(1, "done")),
+            },
+        );
+        let id = pending(&mut app, None);
+        app.apply_operation_result(
+            id,
+            OperationResult::ItemDeleted {
+                item_id: 1,
+                result: Ok(Value::Null),
+            },
+        );
+        app.apply_item_deleted(999, true);
+        let id = pending(
+            &mut app,
+            Some(EditorState::blank(EditorMode::Comment, Some(1))),
+        );
+        app.editor = app.pending_operations[&id].editor.clone();
+        let comment: ItemComment =
+            serde_json::from_value(serde_json::json!({"id": 3, "text": "Looks good"})).unwrap();
+        app.apply_operation_result(
+            id,
+            OperationResult::CommentAdded {
+                item_id: 1,
+                result: Ok(comment),
+            },
+        );
+        assert!(app.editor.is_none());
+        let id = pending(&mut app, None);
+        app.apply_operation_result(
+            id,
+            OperationResult::AttachmentUploaded {
+                item_id: 1,
+                result: Ok(serde_json::from_value(
+                    serde_json::json!({"id": 8, "original_filename": "image.png"}),
+                )
+                .unwrap()),
+            },
+        );
+        let id = pending(&mut app, None);
+        app.apply_operation_result(
+            id,
+            OperationResult::Folders {
+                result: Ok(Vec::new()),
+            },
+        );
+        assert!(app.folders_loaded);
+        let id = pending(&mut app, None);
+        app.apply_operation_result(
+            id,
+            OperationResult::Invite {
+                result: Ok(serde_json::json!({"url": "https://kram.li/i/example"})),
+            },
+        );
+        let id = pending(&mut app, None);
+        app.apply_operation_result(
+            id,
+            OperationResult::Undo {
+                result: Ok(Value::Null),
+            },
+        );
+        app.apply_operation_result(
+            999,
+            OperationResult::Undo {
+                result: Ok(Value::Null),
+            },
+        );
+        assert!(app.pending_operations.is_empty());
+    }
+
+    #[kramli_test_macros::test]
+    fn operation_errors_restore_pending_state_and_prior_items() {
+        let mut app = test_app();
+        app.lists = vec![test_list()];
+        let id = pending(&mut app, Some(EditorState::blank(EditorMode::Create, None)));
+        app.apply_operation_result(
+            id,
+            OperationResult::ItemSaved {
+                mode: EditorMode::Create,
+                result: Err("failed".into()),
+            },
+        );
+        assert!(app.editor.is_some());
+        assert!(app.status_is_error);
+        let id = pending(&mut app, None);
+        app.apply_operation_result(
+            id,
+            OperationResult::ItemToggled {
+                item_id: 1,
+                result: Err("failed".into()),
+            },
+        );
+        let id = pending(&mut app, None);
+        app.apply_operation_result(
+            id,
+            OperationResult::ItemDeleted {
+                item_id: 1,
+                result: Err("failed".into()),
+            },
+        );
+        let id = pending(&mut app, None);
+        app.apply_operation_result(
+            id,
+            OperationResult::CommentAdded {
+                item_id: 1,
+                result: Err("failed".into()),
+            },
+        );
+        let id = pending(&mut app, None);
+        app.apply_operation_result(
+            id,
+            OperationResult::AttachmentUploaded {
+                item_id: 1,
+                result: Err("failed".into()),
+            },
+        );
+        let id = pending(&mut app, None);
+        app.apply_operation_result(
+            id,
+            OperationResult::Members {
+                result: Err("failed".into()),
+            },
+        );
+        let id = pending(&mut app, None);
+        app.apply_operation_result(
+            id,
+            OperationResult::Invite {
+                result: Err("failed".into()),
+            },
+        );
+        let id = pending(&mut app, None);
+        app.apply_operation_result(
+            id,
+            OperationResult::Undo {
+                result: Err("failed".into()),
+            },
+        );
+        let id = pending(&mut app, None);
+        app.apply_operation_result(
+            id,
+            OperationResult::Folders {
+                result: Err("failed".into()),
+            },
+        );
+        for mutation in [
+            WorkspaceMutation::ListSaved {
+                create: false,
+                select_view: false,
+                archive: None,
+                result: Err("failed".into()),
+            },
+            WorkspaceMutation::ListDeleted {
+                list_id: 1,
+                result: Err("failed".into()),
+            },
+            WorkspaceMutation::FolderSaved {
+                result: Err("failed".into()),
+            },
+            WorkspaceMutation::FolderDeleted {
+                folder_id: 1,
+                result: Err("failed".into()),
+            },
+            WorkspaceMutation::ViewModeSaved {
+                list_id: 1,
+                result: Err("failed".into()),
+            },
+        ] {
+            let id = pending(&mut app, None);
+            app.apply_operation_result(id, OperationResult::WorkspaceMutation(mutation));
+        }
+        assert_eq!(app.items[0].text, "before");
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn note_save_conflicts_and_failures_keep_the_matching_editor_open() {
+        let mut app = test_app();
+        let document = note_document();
+        app.note_editor = Some(NoteEditorState::new(1, document.clone()));
+        let instance_id = app.note_editor.as_ref().unwrap().instance_id;
+        app.note_editor.as_mut().unwrap().saving = true;
+        app.note_editor.as_mut().unwrap().pending_operation_id = Some(2);
+        app.note_editor.as_mut().unwrap().save_again = true;
+        let id = pending(&mut app, None);
+        app.apply_operation_result(
+            id,
+            OperationResult::NoteSaved {
+                list_id: 1,
+                editor_instance_id: instance_id,
+                operation_id: 1,
+                submitted_revision: 0,
+                document: document.clone(),
+                result: Err((
+                    "stale conflict".into(),
+                    Some(serde_json::json!({
+                        "code": "note_conflict",
+                        "server_version": 2,
+                        "server_delta": "[{\"insert\":\"Remote\\n\"}]"
+                    })),
+                )),
+            },
+        );
+        assert!(app.note_editor.as_ref().unwrap().saving);
+        assert_eq!(
+            app.note_editor.as_ref().unwrap().pending_operation_id,
+            Some(2)
+        );
+        assert!(app.note_editor.as_ref().unwrap().save_again);
+        assert_eq!(app.note_editor.as_ref().unwrap().text(), "Base\n");
+        assert_eq!(app.note_detail_cache[&1]["note_version"], 2);
+        let id = pending(&mut app, None);
+        app.apply_operation_result(
+            id,
+            OperationResult::NoteSaved {
+                list_id: 1,
+                editor_instance_id: instance_id,
+                operation_id: 2,
+                submitted_revision: 0,
+                document: document.clone(),
+                result: Err((
+                    "conflict".into(),
+                    Some(serde_json::json!({
+                        "code": "note_conflict",
+                        "server_version": 3,
+                        "server_delta": "[{\"insert\":\"Remote\\n\"}]"
+                    })),
+                )),
+            },
+        );
+        assert!(app.note_editor.is_some());
+        assert!(app.status_is_error);
+        let id = pending(&mut app, None);
+        app.apply_operation_result(
+            id,
+            OperationResult::NoteSaved {
+                list_id: 1,
+                editor_instance_id: instance_id,
+                operation_id: 2,
+                submitted_revision: 0,
+                document: document.clone(),
+                result: Err((
+                    "conflict".into(),
+                    Some(serde_json::json!({
+                        "note_version": 3,
+                        "note_delta": "not valid delta"
+                    })),
+                )),
+            },
+        );
+        let id = pending(&mut app, None);
+        app.apply_operation_result(
+            id,
+            OperationResult::NoteSaved {
+                list_id: 1,
+                editor_instance_id: instance_id,
+                operation_id: 2,
+                submitted_revision: 0,
+                document,
+                result: Err(("network".into(), None)),
+            },
+        );
+        assert_eq!(
+            app.note_editor.as_ref().map(|editor| editor.saving),
+            Some(false)
+        );
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn conflict_rebase_and_save_validation_preserve_pending_editor_state() {
+        let mut app = test_app();
+        let document = note_document();
+        app.note_editor = Some(NoteEditorState::new(1, document.clone()));
+        let instance_id = app.note_editor.as_ref().unwrap().instance_id;
+        let payload = serde_json::json!({
+            "id": 1,
+            "list_type": "note",
+            "note_version": 3,
+            "note_delta": "[{\"insert\":\"Remote\\n\"}]"
+        });
+        app.note_detail_cache.insert(1, payload.clone());
+        app.apply_note_save_conflict(1, instance_id, 1, payload.clone(), "conflict");
+        assert_eq!(app.note_detail_cache[&1]["note_version"], 3);
+        assert!(app
+            .note_editor
+            .as_ref()
+            .is_some_and(|editor| !editor.saving));
+        app.apply_note_save_conflict(1, instance_id, 1, payload, "still conflict");
+        app.apply_operation_result(
+            999,
+            OperationResult::NoteSaved {
+                list_id: 1,
+                editor_instance_id: instance_id,
+                operation_id: 2,
+                submitted_revision: 0,
+                document: document.clone(),
+                result: Ok(serde_json::json!({
+                    "id": 1,
+                    "list_type": "note",
+                    "note_version": 3,
+                    "note_delta": "[{\"insert\":\"Remote\\n\"}]"
+                })),
+            },
+        );
+        app.simulate_missing_deleted_item = true;
+        app.items = vec![sample_item(1, "before")];
+        app.apply_item_deleted(1, false);
+        assert!(app.items.is_empty());
+        app.note_editor = Some(NoteEditorState::new(1, document));
+        app.note_detail_cache.insert(
+            1,
+            serde_json::json!({
+                "id": 1,
+                "list_type": "note",
+                "note_version": 3,
+                "note_delta": "[{\"insert\":\"Remote\\n\"}]"
+            }),
+        );
+        app.save_note_editor(&EditorState::blank(EditorMode::Note, Some(1)));
+        while let Some(id) = app.pending_operations.keys().next().copied() {
+            app.settle_operation(id).await.unwrap();
+        }
+        app.save_rich_note_editor_with_close(true);
+        app.note_editor.as_mut().unwrap().status = Some("invalid".into());
+        app.save_rich_note_editor();
+        app.note_editor.as_mut().unwrap().acknowledgement_failed = true;
+        app.save_rich_note_editor();
+        app.note_editor.as_mut().unwrap().acknowledgement_failed = false;
+        app.note_editor.as_mut().unwrap().status = None;
+        app.note_editor.as_mut().unwrap().conflicts = vec![crate::note::ConflictHunk {
+            start_line: 0,
+            end_line: 1,
+            base: String::new(),
+            local: String::new(),
+            server: String::new(),
+        }];
+        app.save_rich_note_editor();
+        app.start_toggle_done();
+        app.request_delete_item();
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn note_acknowledgement_closes_only_after_a_clean_save() {
+        let mut app = test_app();
+        let document = note_document();
+        let mut editor = NoteEditorState::new(1, document.clone());
+        let instance_id = editor.instance_id;
+        editor.close_after_save = true;
+        editor.saving = true;
+        editor.pending_operation_id = Some(1);
+        app.note_editor = Some(editor);
+        let id = pending(&mut app, None);
+        let updated = serde_json::json!({"id": 1, "list_type": "note", "note_version": 2, "note_delta": document.to_delta_json().unwrap()});
+        app.apply_operation_result(
+            id,
+            OperationResult::NoteSaved {
+                list_id: 1,
+                editor_instance_id: instance_id,
+                operation_id: 1,
+                submitted_revision: app.note_editor.as_ref().map_or(0, |editor| editor.revision),
+                document: document.clone(),
+                result: Ok(updated),
+            },
+        );
+        assert!(app.note_editor.is_none());
+        app.note_editor = Some(NoteEditorState::new(1, document.clone()));
+        let instance_id = app.note_editor.as_ref().unwrap().instance_id;
+        app.note_editor.as_mut().unwrap().saving = true;
+        app.note_editor.as_mut().unwrap().pending_operation_id = Some(2);
+        let id = pending(&mut app, None);
+        app.apply_operation_result(
+            id,
+            OperationResult::NoteSaved {
+                list_id: 1,
+                editor_instance_id: instance_id,
+                operation_id: 2,
+                submitted_revision: 0,
+                document,
+                result: Ok(serde_json::json!({"note_version": 2, "note_delta": "invalid"})),
+            },
+        );
+        assert!(app.status_is_error);
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn operation_starters_cover_validation_and_member_summary() {
+        let mut app = test_app();
+        app.start_attachment_upload(&EditorState::blank(EditorMode::Attachment, None));
+        let mut editor = EditorState::blank(EditorMode::Attachment, Some(1));
+        app.start_attachment_upload(&editor);
+        editor.text = " ".into();
+        app.start_attachment_upload(&editor);
+        assert!(app.editor_status.is_some());
+        app.start_toggle_done();
+        app.request_delete_item();
+        app.start_members_summary();
+        app.start_invite_link();
+        app.start_undo();
+        assert!(app.pending_operations.is_empty());
+        app.lists = vec![test_list()];
+        app.items = vec![sample_item(1, "task")];
+        app.start_toggle_done();
+        app.request_delete_item();
+        assert!(app.confirmation.is_some());
+        app.start_members_summary();
+        app.start_invite_link();
+        app.start_undo();
+        while let Some(id) = app.pending_operations.keys().next().copied() {
+            app.settle_operation(id).await.unwrap();
+        }
+        assert_eq!(members_summary(&[]), tr("output-no-members"));
+        let members: Vec<Member> = (1..=4)
+            .map(|id| {
+                serde_json::from_value(
+                    serde_json::json!({"user_id": id, "display_name": format!("Member {id}")}),
+                )
+                .unwrap()
+            })
+            .collect();
+        assert!(members_summary(&members).contains("+1"));
+        assert!(members_summary(&members[..2]).contains("Member 1"));
     }
 }

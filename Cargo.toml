@@ -69,3 +69,4 @@ lto = "thin"
 [dev-dependencies]
 http = "1"
 kramli-test-macros = { path = "kramli-test-macros" }
+tokio = { version = "1", features = ["full", "test-util"] }

@@ -593,3 +593,233 @@ fn view_mode_title(mode: ViewMode) -> String {
         ViewMode::Calendar => tr("view-calendar"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::tests::{sample_item, test_app, test_list};
+
+    fn mouse(column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::empty(),
+        }
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn list_settings_controls_update_name_folder_view_and_archive() {
+        let mut app = test_app();
+        app.lists = vec![test_list()];
+        app.open_list_settings();
+        assert!(app.list_settings.is_some());
+        app.open_list_settings();
+        app.handle_list_settings_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::empty()));
+        app.handle_list_settings_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::empty()));
+        app.handle_list_settings_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::empty()));
+        app.handle_list_settings_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::empty()));
+        assert_eq!(
+            app.list_settings.as_ref().map(|state| state.mode),
+            Some(ListDialogMode::CreateList)
+        );
+        app.handle_list_settings_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::empty()));
+        app.handle_list_settings_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::empty()));
+        assert_eq!(
+            app.editor.as_ref().map(|editor| editor.mode),
+            Some(EditorMode::FolderName)
+        );
+        app.handle_list_settings_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::empty()));
+        assert!(app.confirmation.is_some());
+        app.confirmation = None;
+        app.handle_list_settings_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()));
+        assert!(app.list_settings.is_none());
+        let mut app = test_app();
+        app.open_list_settings();
+        assert_eq!(app.status.as_deref(), Some(tr("output-no-lists").as_str()));
+        app.handle_list_settings_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()));
+        app.handle_list_settings_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert!(app.pending_operations.is_empty());
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn folder_selection_and_folder_dialog_preserve_the_selected_folder() {
+        let mut app = test_app();
+        app.lists = vec![test_list()];
+        app.folders = vec![serde_json::from_value(json!({"id": 4, "name": "Home"})).unwrap()];
+        app.open_list_settings();
+        app.handle_list_settings_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::empty()));
+        assert_eq!(
+            app.list_settings.as_ref().and_then(|state| state.folder_id),
+            Some(4)
+        );
+        app.handle_list_settings_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::empty()));
+        assert_eq!(
+            app.list_settings.as_ref().and_then(|state| state.folder_id),
+            None
+        );
+        app.handle_list_settings_key(KeyEvent::new(KeyCode::Right, KeyModifiers::ALT));
+        app.handle_list_settings_key(KeyEvent::new(KeyCode::Left, KeyModifiers::ALT));
+        app.handle_list_settings_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::empty()));
+        app.handle_list_settings_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::empty()));
+        assert!(matches!(
+            app.confirmation,
+            Some(interaction::ConfirmationKind::DeleteFolder { folder_id: 4, .. })
+        ));
+        app.handle_list_settings_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::empty()));
+        assert_eq!(
+            app.editor.as_ref().and_then(|editor| editor.item_id),
+            Some(4)
+        );
+        app.editor.as_mut().unwrap().text = "Renamed".into();
+        let editor = app.editor.clone().unwrap();
+        app.save_folder_name(&editor);
+        app.settle_operation(app.next_operation_id).await.unwrap();
+        app.editor.as_mut().unwrap().text = " ".into();
+        let editor = app.editor.clone().unwrap();
+        app.save_folder_name(&editor);
+        assert_eq!(
+            app.editor_status.as_deref(),
+            Some(tr("label-name").as_str())
+        );
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn list_settings_save_validates_and_closes_after_starting_requests() {
+        let mut app = test_app();
+        app.open_create_list();
+        app.save_list_settings();
+        assert_eq!(
+            app.editor_status.as_deref(),
+            Some(tr("label-name").as_str())
+        );
+        app.list_settings.as_mut().unwrap().name = "New list".into();
+        app.save_list_settings();
+        assert!(app.list_settings.is_none());
+        app.settle_operation(app.next_operation_id).await.unwrap();
+        app.lists = vec![test_list()];
+        app.open_list_settings();
+        app.list_settings.as_mut().unwrap().view_mode = ViewMode::Calendar;
+        app.list_settings.as_mut().unwrap().archived = true;
+        app.list_settings.as_mut().unwrap().archive_mode = "until_activity".into();
+        app.save_list_settings();
+        app.settle_operation(app.next_operation_id).await.unwrap();
+        app.lists = vec![test_list()];
+        app.start_view_mode(1, "calendar".into());
+        app.settle_operation(app.next_operation_id).await.unwrap();
+        app.start_delete_list(1);
+        assert!(app.list_settings.is_none());
+        app.settle_operation(app.next_operation_id).await.unwrap();
+        app.start_delete_folder(4);
+        app.settle_operation(app.next_operation_id).await.unwrap();
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn list_settings_mouse_and_rendering_cover_each_control() {
+        let mut app = test_app();
+        app.lists = vec![test_list()];
+        app.open_list_settings();
+        let area = Rect::new(0, 0, 120, 40);
+        let (outer, inner) = centered_popup(area, 56, 88, 14, 16);
+        for row in [2, 4, 5, 6, 7, 10] {
+            handle_list_settings_mouse(&mut app, mouse(inner.x, inner.y + row), area);
+        }
+        handle_list_settings_mouse(&mut app, mouse(inner.x, inner.y), area);
+        handle_list_settings_mouse(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Moved,
+                ..mouse(inner.x, inner.y)
+            },
+            area,
+        );
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+        terminal
+            .draw(|frame| draw_list_settings(frame, &app))
+            .unwrap();
+        app.open_create_list();
+        terminal
+            .draw(|frame| draw_list_settings(frame, &app))
+            .unwrap();
+        app.list_settings = None;
+        terminal
+            .draw(|frame| draw_list_settings(frame, &app))
+            .unwrap();
+        handle_list_settings_mouse(&mut app, mouse(0, 0), area);
+        assert!(app.list_settings.is_none());
+        assert!(outer.width > 0);
+        assert_eq!(ViewMode::from_api(Some("board")), ViewMode::Kanban);
+        assert_eq!(ViewMode::from_api(Some("calendar")), ViewMode::Calendar);
+        assert_eq!(ViewMode::from_api(None), ViewMode::List);
+        assert_eq!(ViewMode::Kanban.api_value(), "board");
+        assert_eq!(ViewMode::Calendar.api_value(), "calendar");
+        assert_eq!(ViewMode::List.api_value(), "list");
+        assert_eq!(view_mode_title(ViewMode::Lists), tr("view-list"));
+        assert_eq!(view_mode_title(ViewMode::Kanban), tr("view-board"));
+        assert_eq!(view_mode_title(ViewMode::Calendar), tr("view-calendar"));
+        let _ = sample_item(1, "unused");
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn workspace_mutation_results_update_lists_folders_and_errors() {
+        let mut app = test_app();
+        let list = test_list();
+        app.apply_workspace_mutation(WorkspaceMutation::ListSaved {
+            create: true,
+            select_view: true,
+            archive: Some((true, "until_activity".into())),
+            result: Ok((list.clone(), None)),
+        });
+        app.apply_workspace_mutation(WorkspaceMutation::ListSaved {
+            create: false,
+            select_view: false,
+            archive: None,
+            result: Ok((list.clone(), None)),
+        });
+        let folder: Folder = serde_json::from_value(json!({"id": 4, "name": "Home"})).unwrap();
+        app.apply_workspace_mutation(WorkspaceMutation::FolderSaved {
+            result: Ok(serde_json::from_value(json!({"id": 4, "name": "Home"})).unwrap()),
+        });
+        app.apply_workspace_mutation(WorkspaceMutation::FolderSaved { result: Ok(folder) });
+        app.lists[0].folder_id = Some(4);
+        app.apply_workspace_mutation(WorkspaceMutation::FolderDeleted {
+            folder_id: 4,
+            result: Ok(Value::Null),
+        });
+        app.apply_workspace_mutation(WorkspaceMutation::ViewModeSaved {
+            list_id: 1,
+            result: Ok(list.clone()),
+        });
+        app.apply_workspace_mutation(WorkspaceMutation::ListDeleted {
+            list_id: 1,
+            result: Ok(Value::Null),
+        });
+        for mutation in [
+            WorkspaceMutation::ListSaved {
+                create: false,
+                select_view: false,
+                archive: None,
+                result: Err("failed".into()),
+            },
+            WorkspaceMutation::ListDeleted {
+                list_id: 1,
+                result: Err("failed".into()),
+            },
+            WorkspaceMutation::FolderSaved {
+                result: Err("failed".into()),
+            },
+            WorkspaceMutation::FolderDeleted {
+                folder_id: 4,
+                result: Err("failed".into()),
+            },
+            WorkspaceMutation::ViewModeSaved {
+                list_id: 1,
+                result: Err("failed".into()),
+            },
+        ] {
+            app.apply_workspace_mutation(mutation);
+            assert!(app.status_is_error);
+        }
+        assert!(app.pending_operations.is_empty());
+    }
+}

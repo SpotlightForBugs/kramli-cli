@@ -137,10 +137,6 @@ impl IconImageRenderer {
             let Some(oldest) = self.recent.pop_front() else {
                 break;
             };
-            if self.pending.contains_key(&oldest) {
-                self.recent.push_back(oldest);
-                continue;
-            }
             self.images.remove(&oldest);
             self.encoded_areas.remove(&oldest);
         }
@@ -200,6 +196,51 @@ impl IconImageRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[kramli_test_macros::test]
+    fn svg_coloring_reports_invalid_inputs_and_retains_valid_artwork() {
+        assert!(render_bootstrap_svg_icon_with_color(&[0xff], "#fff").is_err());
+        assert!(render_bootstrap_svg_icon_with_color(b"not svg", "#fff").is_err());
+        let svg = crate::bundled_icons::bootstrap_svg("type-bold").expect("bundled icon");
+        let image = render_bootstrap_svg_icon_with_color(svg, "#ffffff").expect("valid SVG");
+        assert!(image.width() > 0 && image.height() > 0);
+        let oversized =
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="300" height="300"></svg>"#;
+        assert!(render_bootstrap_svg_icon_with_color(oversized, "#fff").is_ok());
+    }
+
+    #[kramli_test_macros::test]
+    fn image_renderer_reuses_and_reencodes_only_changed_areas() {
+        let picker = Picker::halfblocks();
+        let image = crate::bundled_icons::svg_image("type-bold", "#ffffff").unwrap();
+        let area = Rect::new(0, 0, 4, 1);
+        let mut renderer = IconImageRenderer::default();
+        assert!(renderer
+            .image("icon", image.clone(), &picker, area)
+            .is_none());
+        assert!(renderer
+            .image("icon", image.clone(), &picker, Rect::new(0, 0, 0, 0))
+            .is_none());
+        assert!(renderer
+            .image("icon", image.clone(), &picker, area)
+            .is_none());
+        assert!(renderer.rendered_count() == 1);
+        assert!(renderer
+            .image("icon", image.clone(), &picker, area)
+            .is_some());
+        assert!(renderer
+            .image("icon", image.clone(), &picker, Rect::new(0, 0, 5, 2))
+            .is_none());
+        assert!(renderer.rendered_count() == 1);
+        for index in 0..(MAX_IMAGES + 2) {
+            let key = format!("icon-{index}");
+            let _ = renderer.image(&key, image.clone(), &picker, area);
+        }
+        renderer.wait_for_idle();
+        assert!(renderer.images.len() <= MAX_IMAGES);
+        renderer.pending.clear();
+        renderer.refresh();
+    }
 
     #[kramli_test_macros::test]
     fn bundled_svg_is_encoded_for_the_toolbar_area() {

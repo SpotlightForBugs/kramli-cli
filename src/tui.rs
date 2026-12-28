@@ -892,6 +892,7 @@ enum LoadMessage {
         operation_id: u64,
         result: Box<operations::OperationResult>,
     },
+    #[cfg_attr(test, allow(dead_code))]
     Live {
         event: crate::live_sync::LiveEvent,
     },
@@ -988,16 +989,12 @@ struct App {
     key_bindings: KeyBindings,
     pending_auto_handoff_list_id: Option<i64>,
     #[cfg(test)]
-    #[allow(dead_code)]
     block_task_mutations: bool,
     #[cfg(test)]
-    #[allow(dead_code)]
     simulate_missing_deleted_item: bool,
     #[cfg(test)]
-    #[allow(dead_code)]
     force_list_icon_protocol_failure: bool,
     #[cfg(test)]
-    #[allow(dead_code)]
     force_empty_kanban_columns: bool,
 }
 
@@ -1932,6 +1929,7 @@ impl App {
         changed
     }
 
+    #[cfg_attr(test, allow(dead_code))]
     fn start_live_sync(&mut self) {
         let (base_url, api_key) = self.api.live_connection_details();
         let Ok((client, events)) =
@@ -9926,7 +9924,11 @@ async fn open_url(url: &str) -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests {
+#[path = "tui/tests.rs"]
+mod tests;
+
+#[cfg(test)]
+mod existing_tests {
     use super::*;
     use crate::api::ApiClient;
     use serde_json::json;
@@ -13356,7 +13358,7 @@ mod tests {
                     "img lc_terminal=",
                 ] {
                     assert!(
-                        !rendered.contains(&presentation),
+                        !rendered.contains(presentation),
                         "unexpected live/cache/image presentation {presentation:?} in {rendered}"
                     );
                 }
@@ -18020,7 +18022,7 @@ mod tests {
             let next = self.draws.get() + 1;
             self.draws.set(next);
             if next == self.fail_on {
-                return Err(io::Error::new(io::ErrorKind::Other, "draw failed"));
+                return Err(io::Error::other("draw failed"));
             }
             self.inner.draw(content).map_err(|never| match never {})
         }
@@ -18106,7 +18108,7 @@ mod tests {
     }
 
     fn run_tui_test_in_pseudo_terminal(test_name: &str) {
-        crate::test_env::run_test_in_pseudo_terminal(&format!("tui::tests::{test_name}"));
+        crate::test_env::run_test_in_pseudo_terminal(&format!("tui::existing_tests::{test_name}"));
     }
 
     fn seed_terminal_env_for_restoration_coverage() {
@@ -18403,14 +18405,28 @@ mod tests {
         run_tui_test_in_pseudo_terminal("run_tui_entrypoint_tty_case");
     }
 
-    #[kramli_test_macros::test]
+    #[kramli_test_macros::tokio_test]
     #[ignore = "requires pseudo-terminal for real init_terminal coverage"]
-    fn run_tui_entrypoint_tty_case() {
+    async fn run_tui_entrypoint_tty_case() {
         if !std::io::IsTerminal::is_terminal(&io::stdout()) {
             return;
         }
-        let mut terminal = init_terminal().expect("init_terminal should succeed on a tty");
-        restore_terminal(&mut terminal).expect("restore_terminal should succeed on a tty");
+        let api = ApiClient::for_tests("http://127.0.0.1:9");
+        let runtime = tokio::runtime::Handle::current();
+        std::thread::spawn(move || {
+            runtime.block_on(run_tui_with_terminal_factory(
+                api,
+                init_terminal,
+                restore_terminal,
+                |app| {
+                    app.beta_consent_pending = false;
+                    app.request_quit();
+                },
+            ))
+        })
+        .join()
+        .expect("real terminal entrypoint thread")
+        .expect("real terminal entrypoint should initialize, run, and restore");
     }
 
     #[kramli_test_macros::test]

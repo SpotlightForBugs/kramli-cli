@@ -48,11 +48,32 @@ where
     }
 }
 
-pub(crate) async fn run_async_test<T, F>(name: &str, future: F) -> T
+pub(crate) async fn run_async_test<T, F>(name: &str, start_paused: bool, future: F) -> T
 where
     F: Future<Output = T>,
 {
-    match tokio::time::timeout(test_timeout(), future).await {
+    let result = if start_paused {
+        let (timeout_tx, timeout_rx) = oneshot::channel();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("real-time timeout runtime");
+        std::thread::spawn(move || {
+            runtime.block_on(async {
+                tokio::time::sleep(test_timeout()).await;
+                let _ = timeout_tx.send(());
+            });
+        });
+        tokio::select! {
+            value = future => Ok(value),
+            _ = timeout_rx => {
+                panic!("test {name} timed out after {:?}", test_timeout());
+            }
+        }
+    } else {
+        tokio::time::timeout(test_timeout(), future).await
+    };
+    match result {
         Ok(value) => value,
         Err(_) => panic!("test {name} timed out after {:?}", test_timeout()),
     }

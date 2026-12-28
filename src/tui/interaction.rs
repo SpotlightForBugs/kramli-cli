@@ -310,7 +310,9 @@ fn handle_editor_choice_key(
         ),
         KeyCode::Char(' ') if editor.active_field_is_bool() => toggle_bool(editor),
         KeyCode::Enter if editor.active_field_is_choice() => {
-            if choices.is_empty()
+            if editor.active_field_is_bool() {
+                toggle_bool(editor);
+            } else if choices.is_empty()
                 && matches!(
                     editor.active_field,
                     EditorField::RepeatType | EditorField::RepeatIntervalUnit
@@ -715,6 +717,7 @@ pub(crate) fn scroll_item_into_view(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::EditorSection;
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::empty())
@@ -737,10 +740,265 @@ mod tests {
     }
 
     #[kramli_test_macros::test]
+    fn text_buffer_shortcuts_and_boundaries_preserve_unicode() {
+        let mut buffer = TextBuffer::new("ab");
+        for (code, expected) in [
+            (KeyCode::Char('a'), 0),
+            (KeyCode::Char('e'), 2),
+            (KeyCode::Char('u'), 0),
+        ] {
+            assert!(buffer.apply_key(KeyEvent::new(code, KeyModifiers::CONTROL)));
+            assert_eq!(buffer.cursor, expected);
+        }
+        assert!(buffer.value.is_empty());
+        assert!(!buffer.apply_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL)));
+        buffer.insert("é");
+        assert!(buffer.apply_key(key(KeyCode::Home)));
+        assert!(buffer.apply_key(key(KeyCode::End)));
+        assert!(buffer.apply_key(key(KeyCode::Left)));
+        assert!(buffer.apply_key(key(KeyCode::Right)));
+        assert!(buffer.apply_key(key(KeyCode::Backspace)));
+        buffer.insert("é");
+        assert!(buffer.apply_key(key(KeyCode::Delete)));
+        assert!(buffer.apply_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::empty())));
+        assert!(!buffer.apply_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::ALT)));
+        assert_eq!(buffer.value, "éx");
+        assert_eq!(buffer.rendered_value(), "éx▏");
+    }
+
+    #[kramli_test_macros::test]
+    fn palette_navigation_and_empty_choices_stay_bounded() {
+        let bindings = KeyBindings::from_sources(|_| None);
+        let mut palette = CommandPalette::default();
+        assert!(palette.handle_key(key(KeyCode::PageUp), &bindings) == PaletteKey::Handled);
+        palette.handle_key(key(KeyCode::PageDown), &bindings);
+        assert_eq!(palette.selected, 8);
+        palette.handle_key(key(KeyCode::Down), &bindings);
+        assert_eq!(palette.selected, 9);
+        palette.ensure_visible(3);
+        assert_eq!(palette.scroll, 7);
+        palette.handle_key(key(KeyCode::Up), &bindings);
+        palette.handle_key(key(KeyCode::PageUp), &bindings);
+        assert_eq!(palette.selected, 0);
+        palette.ensure_visible(0);
+        assert!(palette.handle_key(key(KeyCode::Esc), &bindings) == PaletteKey::Close);
+        palette.input = TextBuffer::new("no matching action");
+        assert!(matches!(
+            palette.handle_key(key(KeyCode::Enter), &bindings),
+            PaletteKey::Run(None)
+        ));
+        palette.input = TextBuffer::new("delete");
+        palette.handle_key(
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT),
+            &bindings,
+        );
+        assert!(is_palette_shortcut(key(KeyCode::Char(':'))));
+        assert!(!is_palette_shortcut(key(KeyCode::Char('p'))));
+    }
+
+    #[kramli_test_macros::test]
+    fn grouped_editor_controls_cover_movement_choices_and_newlines() {
+        let mut editor = EditorState::blank(EditorMode::Create, None);
+        editor.active_field = EditorField::Notes;
+        assert!(handle_grouped_editor_key(
+            &mut editor,
+            key(KeyCode::Enter),
+            &[]
+        ));
+        assert!(editor.expanded_sections.contains(&EditorSection::Content));
+        editor.mode = EditorMode::Note;
+        editor.active_field = EditorField::Text;
+        assert!(paste_into_editor(&mut editor, "\n"));
+        assert_eq!(editor.text, "\n");
+        editor.mode = EditorMode::Comment;
+        assert!(paste_into_editor(&mut editor, "\n"));
+        assert_eq!(editor.text, "\n ");
+        editor.mode = EditorMode::Create;
+        editor.expanded_sections.insert(EditorSection::Content);
+        editor.expanded_sections.insert(EditorSection::Schedule);
+        editor.expanded_sections.insert(EditorSection::Organization);
+        editor.expanded_sections.insert(EditorSection::Health);
+        editor.active_field = EditorField::Reminder;
+        assert!(handle_grouped_editor_key(
+            &mut editor,
+            key(KeyCode::Enter),
+            &[]
+        ));
+        assert_eq!(editor.reminder, tr("label-on"));
+        assert!(handle_grouped_editor_key(
+            &mut editor,
+            key(KeyCode::Char(' ')),
+            &[]
+        ));
+        assert_eq!(editor.reminder, tr("label-off"));
+        assert!(handle_grouped_editor_key(
+            &mut editor,
+            key(KeyCode::Left),
+            &[]
+        ));
+        assert_eq!(editor.reminder, tr("label-on"));
+        editor.active_field = EditorField::RepeatType;
+        assert!(handle_grouped_editor_key(
+            &mut editor,
+            key(KeyCode::Enter),
+            &[]
+        ));
+        assert!(!editor.repeat_type.is_empty());
+        editor.active_field = EditorField::RepeatIntervalUnit;
+        assert!(handle_grouped_editor_key(
+            &mut editor,
+            key(KeyCode::Enter),
+            &[]
+        ));
+        assert_eq!(editor.repeat_interval_unit, "day");
+        assert!(handle_grouped_editor_key(
+            &mut editor,
+            key(KeyCode::Right),
+            &["week".into()]
+        ));
+        assert_eq!(editor.repeat_interval_unit, "week");
+        editor.active_field = EditorField::Progress;
+        editor.progress = "Open".into();
+        assert!(handle_grouped_editor_key(
+            &mut editor,
+            key(KeyCode::Enter),
+            &["Open".into(), "Done".into()]
+        ));
+        assert_eq!(editor.progress, "Done");
+        assert!(handle_grouped_editor_key(
+            &mut editor,
+            key(KeyCode::Tab),
+            &[]
+        ));
+        assert!(handle_grouped_editor_key(
+            &mut editor,
+            key(KeyCode::BackTab),
+            &[]
+        ));
+        assert!(handle_grouped_editor_key(
+            &mut editor,
+            key(KeyCode::PageDown),
+            &[]
+        ));
+        assert!(handle_grouped_editor_key(
+            &mut editor,
+            key(KeyCode::PageUp),
+            &[]
+        ));
+        assert!(handle_grouped_editor_key(
+            &mut editor,
+            KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL),
+            &[]
+        ));
+        assert_eq!(editor.active_field, EditorField::Notes);
+        assert!(handle_grouped_editor_key(
+            &mut editor,
+            KeyEvent::new(KeyCode::Home, KeyModifiers::CONTROL),
+            &[]
+        ));
+        assert_eq!(editor.active_field, EditorField::Text);
+        assert!(!handle_grouped_editor_key(
+            &mut editor,
+            key(KeyCode::Enter),
+            &[]
+        ));
+        editor.text.clear();
+        editor.cursor = 0;
+        assert!(handle_grouped_editor_key(
+            &mut editor,
+            key(KeyCode::Char('x')),
+            &[]
+        ));
+        assert_eq!(editor.text, "x");
+        assert!(handle_grouped_editor_key(
+            &mut editor,
+            key(KeyCode::Backspace),
+            &[]
+        ));
+        assert!(editor.text.is_empty());
+    }
+
+    #[kramli_test_macros::test]
+    fn suggestion_and_paste_rules_preserve_supported_fields() {
+        let mut editor = EditorState::blank(EditorMode::Create, None);
+        assert!(!apply_suggestion(&mut editor, 0, &[], &[]));
+        editor.active_field = EditorField::Text;
+        assert!(!apply_suggestion(&mut editor, 1, &[], &[]));
+        for field in [EditorField::Reminder, EditorField::Habit] {
+            editor.active_field = field;
+            assert!(apply_suggestion(&mut editor, 1, &[], &[]));
+        }
+        editor.active_field = EditorField::RepeatType;
+        assert!(apply_suggestion(&mut editor, 1, &[], &[]));
+        editor.active_field = EditorField::RepeatIntervalUnit;
+        assert!(apply_suggestion(&mut editor, 1, &[], &[]));
+        editor.active_field = EditorField::HealthMetric;
+        assert!(apply_suggestion(&mut editor, 1, &[], &[]));
+        editor.active_field = EditorField::HealthWorkoutType;
+        assert!(apply_suggestion(&mut editor, 1, &[], &[]));
+        editor.active_field = EditorField::Progress;
+        assert!(apply_suggestion(
+            &mut editor,
+            1,
+            &["Open".into(), "Done".into()],
+            &[]
+        ));
+        editor.active_field = EditorField::Tags;
+        assert!(apply_suggestion(&mut editor, 1, &[], &["fruit".into()]));
+        assert_eq!(editor.tags, "fruit");
+        editor.active_field = EditorField::Notes;
+        paste_into_editor(&mut editor, "a\r\nb\rc");
+        assert_eq!(editor.notes, "a\nb\nc");
+        editor.mode = EditorMode::QuickAdd;
+        editor.active_field = EditorField::Text;
+        paste_into_editor(&mut editor, "a\r\nb");
+        assert_eq!(editor.text, "a  b");
+        editor.mode = EditorMode::Create;
+        editor.expanded_sections.insert(EditorSection::Content);
+        editor.expanded_sections.insert(EditorSection::Schedule);
+        editor.expanded_sections.insert(EditorSection::Organization);
+        editor.expanded_sections.insert(EditorSection::Health);
+        editor.active_field = EditorField::DueDate;
+        editor.expanded_sections.insert(EditorSection::Schedule);
+        assert!(handle_grouped_editor_key(
+            &mut editor,
+            key(KeyCode::Char('x')),
+            &[]
+        ));
+        assert_eq!(editor.due_date, "x");
+        assert!(handle_grouped_editor_key(
+            &mut editor,
+            key(KeyCode::Char('2')),
+            &[]
+        ));
+        assert_eq!(editor.due_date, "x2");
+        editor.active_field = EditorField::Progress;
+        assert!(!handle_grouped_editor_key(
+            &mut editor,
+            key(KeyCode::Char('x')),
+            &["Open".into()]
+        ));
+        editor.mode = EditorMode::Palette;
+        editor.active_field = EditorField::Text;
+        move_field(&mut editor, 1);
+        editor.mode = EditorMode::Create;
+        move_field(&mut editor, -1);
+        assert_eq!(editor.active_field, EditorField::Text);
+        assert!(handle_suggestion_shortcut(
+            &mut editor,
+            KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL),
+            &[]
+        )
+        .is_some());
+        assert_eq!(cycle_suggestion_value("x", &[], 1), None);
+    }
+
+    #[kramli_test_macros::test]
     fn unicode_wrapping_and_hit_rows_share_terminal_cells() {
         assert_eq!(fit_display_cell("界面", 4), "界面");
         assert_eq!(fit_display_cell("e\u{301}", 1), "e\u{301}");
         assert_eq!(wrap_display_lines("ab界面", 3), vec!["ab", "界", "面"]);
+        assert_eq!(wrap_display_lines("abc", 0), vec![""]);
         let layout = [WrappedRow {
             item_index: 4,
             first_row: 0,
@@ -778,6 +1036,17 @@ mod tests {
         ];
         assert_eq!(scroll_item_into_view(&rows, 3, 0, 5), 2);
         assert_eq!(scroll_item_into_view(&rows, 1, 2, 5), 0);
+        assert_eq!(scroll_item_into_view(&rows, 99, 5, 5), 2);
+        let selected = item_viewport_layout(&[], &[], 0, 0, 8, 30);
+        assert!(selected.rows.is_empty());
+        let mut items = vec![minimal_item(1, "first"), minimal_item(2, "second")];
+        let long = minimal_item(3, &"long ".repeat(30));
+        items.push(long);
+        let wrapped = item_viewport_layout(&items, &[0, 1, 2], 2, 0, 1, 12);
+        assert_eq!(wrapped.selected_position, 2);
+        assert!(wrapped.start <= 2);
+        assert!(wrapped.rows.len() <= 3);
+        assert_eq!(item_viewport_hit(&items, &[99], 99, 0, 2, 30, 0), None);
     }
 
     fn minimal_item(id: i64, text: &str) -> ListItem {

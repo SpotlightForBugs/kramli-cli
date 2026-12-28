@@ -456,6 +456,80 @@ mod tests {
     }
 
     #[kramli_test_macros::tokio_test]
+    async fn malformed_activity_payloads_and_cursors_return_parse_errors() {
+        for (payload, expected) in [
+            (json!([{"id": "not an integer"}]), "activity"),
+            (json!({}), "missing data"),
+            (json!({"data": [{"id": "not an integer"}]}), "activity"),
+            (json!(null), "expected an array or envelope"),
+        ] {
+            let error = activity_data_and_cursor(payload).expect_err("invalid activity data");
+            assert!(
+                error.contains(expected),
+                "{error} should contain {expected}"
+            );
+        }
+        for cursor in [json!("invalid"), json!(0), json!(-1)] {
+            let payload = json!({"data": [], "page_info": {"next_cursor": cursor}});
+            assert_eq!(
+                activity_data_and_cursor(payload).unwrap_err(),
+                tr("mcp-argument-invalid")
+            );
+        }
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn activity_validation_rejects_non_positive_cursor_before_requests() {
+        let args = ActivityArgs {
+            list_id: 7,
+            limit: 20,
+            before: Some(0),
+            all: false,
+        };
+        assert_eq!(
+            activity_dry_run_request(args).unwrap_err(),
+            tr_args("mcp-argument-positive", &[("name", "before".to_string())])
+        );
+        let args = ActivityArgs {
+            list_id: 7,
+            limit: 20,
+            before: Some(-2),
+            all: false,
+        };
+        assert!(run_activity(args, true).await.is_err());
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn human_activity_output_uses_the_same_api_without_handoff() {
+        let (base_url, requests) = server_with_base_url(vec![
+            json!([{"id": 8, "detail": {"text": "No links here"}}]).to_string(),
+        ])
+        .await;
+        crate::test_env::with_env_vars_async(
+            &[
+                ("KRAMLI_URL", base_url.as_str()),
+                ("KRAMLI_API_KEY", "kramli_test"),
+                ("KRAMLI_AUTO_HANDOFF", "false"),
+            ],
+            || async {
+                run_activity(
+                    ActivityArgs {
+                        list_id: 7,
+                        limit: 20,
+                        before: None,
+                        all: false,
+                    },
+                    false,
+                )
+                .await
+                .expect("human activity should render");
+            },
+        )
+        .await;
+        assert_eq!(requests.await.expect("server should finish").len(), 1);
+    }
+
+    #[kramli_test_macros::tokio_test]
     async fn page_cap_reports_incomplete_history_after_one_thousand_pages() {
         let pages = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted_pages = pages.clone();

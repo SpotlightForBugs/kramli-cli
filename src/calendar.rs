@@ -1702,6 +1702,185 @@ mod tests {
     }
 
     #[kramli_test_macros::tokio_test]
+    async fn range_requires_a_resolved_start_and_end_date() {
+        let (api, requests) = api_with_responses(vec![json!({"results": [{"date": null}]})]).await;
+        let Err(error) = execute_calendar(&api, range_command()).await else {
+            panic!("range should fail without both dates");
+        };
+        assert_eq!(
+            error,
+            tr_args(
+                "schedule-parse-unreadable",
+                &[("phrase", "today".to_string())]
+            )
+        );
+        let (api, second) = api_with_responses(vec![
+            json!({"results": [{"date": "2026-12-26"}]}),
+            json!({"results": [{"date": null}]}),
+        ])
+        .await;
+        let Err(error) = execute_calendar(&api, range_command()).await else {
+            panic!("range should fail without both dates");
+        };
+        assert_eq!(
+            error,
+            tr_args(
+                "schedule-parse-unreadable",
+                &[("phrase", "tomorrow".to_string())]
+            )
+        );
+        requests.await.unwrap();
+        second.await.unwrap();
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn mcp_list_id_parser_handles_string_numbers_and_invalid_shapes() {
+        let args = Map::from_iter([("list_ids".into(), json!([1, "2", 0, "bad", true]))]);
+        assert!(optional_mcp_list_ids(&args, "list_ids").is_err());
+        let args = Map::from_iter([("list_ids".into(), json!([1, "2"]))]);
+        assert_eq!(
+            optional_mcp_list_ids(&args, "list_ids").unwrap(),
+            Some(vec![1, 2])
+        );
+        assert_eq!(
+            optional_mcp_list_ids(&Map::new(), "list_ids").unwrap(),
+            None
+        );
+        let args = Map::from_iter([("list_ids".into(), Value::Null)]);
+        assert_eq!(optional_mcp_list_ids(&args, "list_ids").unwrap(), None);
+        let args = Map::from_iter([("list_ids".into(), json!(false))]);
+        assert!(optional_mcp_list_ids(&args, "list_ids").is_err());
+        let args = Map::from_iter([("list_ids".into(), json!([null]))]);
+        assert!(optional_mcp_list_ids(&args, "list_ids").is_err());
+        let args = Map::from_iter([("list_ids".into(), json!([1.5]))]);
+        assert!(optional_mcp_list_ids(&args, "list_ids").is_err());
+    }
+
+    #[kramli_test_macros::test]
+    fn dry_run_feed_mutations_and_argument_errors_are_deterministic() {
+        for (name, command) in [
+            (
+                "update",
+                CalendarCmd::Feeds {
+                    action: CalendarFeedCmd::Update {
+                        id: 9,
+                        name: Some("Team".into()),
+                        url: Some("webcal://example.com/team.ics".into()),
+                        color: Some("#abcdef".into()),
+                        enabled: Some(false),
+                    },
+                },
+            ),
+            (
+                "delete",
+                CalendarCmd::Feeds {
+                    action: CalendarFeedCmd::Delete { id: 9, yes: true },
+                },
+            ),
+        ] {
+            let requests = calendar_dry_run(&command)
+                .expect("dry-run request")
+                .expect("mutation preview");
+            assert_eq!(requests.len(), 1, "{name}");
+            assert!(requests[0].path.ends_with("/9"));
+            assert!(requests[0].body.is_some() == (name == "update"));
+        }
+        for command in [
+            CalendarCmd::Range {
+                from: Some("today".into()),
+                to: Some("tomorrow".into()),
+                start: Some("today".into()),
+                end: None,
+                list_ids: None,
+                include_done: None,
+                include_feeds: None,
+            },
+            CalendarCmd::Range {
+                from: Some("today".into()),
+                to: Some("tomorrow".into()),
+                start: None,
+                end: Some("tomorrow".into()),
+                list_ids: None,
+                include_done: None,
+                include_feeds: None,
+            },
+            CalendarCmd::Feeds {
+                action: CalendarFeedCmd::Update {
+                    id: 1,
+                    name: None,
+                    url: None,
+                    color: None,
+                    enabled: None,
+                },
+            },
+            CalendarCmd::Schedule {
+                item_id: 1,
+                due: Some("today".into()),
+                due_date: Some("tomorrow".into()),
+                planned: None,
+                planned_date: None,
+                due_time: None,
+                planned_time: None,
+                revision: None,
+            },
+            CalendarCmd::Schedule {
+                item_id: 1,
+                due: None,
+                due_date: None,
+                planned: None,
+                planned_date: None,
+                due_time: None,
+                planned_time: None,
+                revision: None,
+            },
+            CalendarCmd::Feeds {
+                action: CalendarFeedCmd::Update {
+                    id: 0,
+                    name: Some("invalid".into()),
+                    url: None,
+                    color: None,
+                    enabled: None,
+                },
+            },
+        ] {
+            assert!(calendar_dry_run(&command).is_err(), "{command:?}");
+        }
+        assert_eq!(confirm_calendar_delete(&CalendarCmd::Sources, true), Ok(()));
+        let args = Map::from_iter([
+            ("from".into(), json!([])),
+            ("to".into(), json!(false)),
+            ("list_ids".into(), json!([1, "2"])),
+            ("include_done".into(), json!(true)),
+            ("include_feeds".into(), json!(false)),
+            ("name".into(), json!(3)),
+            ("url".into(), json!("webcal://example.com/team.ics")),
+            ("enabled".into(), json!("yes")),
+            ("id".into(), json!("bad")),
+            ("item_id".into(), json!(0)),
+            ("due_date".into(), json!(null)),
+            ("planned_date".into(), json!("tomorrow")),
+            ("due_time".into(), json!(null)),
+            ("planned_time".into(), json!(null)),
+        ]);
+        assert!(mcp_range_command(&args).is_err());
+        assert!(mcp_create_feed_command(&args).is_err());
+        assert!(mcp_update_feed_command(&args).is_err());
+        assert!(mcp_schedule_command(&args).is_err());
+        assert_eq!(
+            optional_mcp_list_ids(&args, "list_ids").unwrap(),
+            Some(vec![1, 2])
+        );
+        assert!(optional_mcp_bool(&args, "enabled").is_err());
+        assert!(optional_mcp_string(&args, "name").is_err());
+        assert_eq!(
+            optional_mcp_schedule_value(&args, "due_date").unwrap(),
+            Some(String::new())
+        );
+        assert!(mcp_integer(&args, "id").is_err());
+        assert!(required_mcp_string(&Map::new(), "url").is_err());
+    }
+
+    #[kramli_test_macros::tokio_test]
     async fn mcp_validation_rejects_invalid_arguments_before_sending_requests() {
         let api = ApiClient::for_tests("http://127.0.0.1:9");
         let cases = [

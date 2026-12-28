@@ -268,7 +268,12 @@ mod tests {
             "1900-02-29",
             "2026-00-10",
             "2026-01-00",
+            "2026-04-31",
+            "2026-02-30",
+            "2026-13-01",
             "0000-01-01",
+            "٢٠٢٦-١٢-٢٦",
+            "abcd-ef-gh",
             " 2026-12-26",
         ] {
             assert!(
@@ -416,6 +421,33 @@ mod tests {
             resolve_sentence_schedule(&api, "Buy milk").await.unwrap(),
             None
         );
+        request.await.unwrap();
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn sentence_resolution_rejects_incomplete_matches_and_preserves_blank_times() {
+        for candidate in [json!({"field": "due"}), json!({"date": "2026-12-27"})] {
+            let (api, request) = api_with_response(200, json!({"match": candidate})).await;
+            assert_eq!(
+                resolve_sentence_schedule(&api, "Dentist tomorrow")
+                    .await
+                    .unwrap(),
+                None
+            );
+            request.await.unwrap();
+        }
+        let (api, request) = api_with_response(
+            200,
+            json!({"match": {"field": "due", "date": "2026-12-27", "time": " ", "end_time": null}}),
+        )
+        .await;
+        let resolved = resolve_sentence_schedule(&api, "Dentist tomorrow")
+            .await
+            .unwrap()
+            .expect("valid schedule");
+        assert_eq!(resolved.date, "2026-12-27");
+        assert!(resolved.time.is_none());
+        assert!(resolved.end_time.is_none());
         request.await.unwrap();
     }
 }
