@@ -1716,6 +1716,19 @@ mod tests {
     }
 
     #[kramli_test_macros::tokio_test]
+    async fn edit_save_without_an_item_id_returns_an_error_without_http() {
+        let (mut app, requests) = crate::tui::tests::app_with_json_responses(Vec::new()).await;
+        app.lists = vec![crate::tui::tests::test_list()];
+        let mut editor = EditorState::blank(EditorMode::Edit, None);
+        editor.text = "Edited".into();
+        app.editor = Some(editor);
+        app.start_save_editor().unwrap();
+        app.settle_operation(app.next_operation_id).await.unwrap();
+        assert!(app.editor_status.is_some());
+        assert!(requests.await.unwrap().is_empty());
+    }
+
+    #[kramli_test_macros::tokio_test]
     async fn editor_saves_validate_mutate_and_recover_missing_items() {
         let mut app = App::new(ApiClient::for_tests("http://127.0.0.1:9"));
         let editor = EditorState::blank(EditorMode::Edit, Some(7));

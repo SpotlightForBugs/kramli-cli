@@ -986,6 +986,47 @@ mod tests {
 
     #[kramli_test_macros::test]
     #[cfg(unix)]
+    fn executable_rejects_invalid_configuration_and_closes_its_input() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "kramli-mermaid-config-errors-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).expect("config error test directory");
+        let blocked = root.join("blocked");
+        std::fs::write(&blocked, "not a directory").unwrap();
+        let chrome = root.join("chrome");
+        std::fs::write(&chrome, b"local browser placeholder").unwrap();
+        crate::test_env::with_env_vars(
+            &[
+                (CHROME_ENV, chrome.to_str().unwrap()),
+                ("TMPDIR", blocked.to_str().unwrap()),
+            ],
+            || {
+                assert!(mermaid_config_arguments().is_err());
+                assert!(puppeteer_arguments().is_err());
+            },
+        );
+
+        let script = root.join("renderer.sh");
+        std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::test_env::with_env_vars(
+            &[
+                (CONFIG_ENV, script.to_str().unwrap()),
+                (PUPPETEER_ENV, script.to_str().unwrap()),
+            ],
+            || {
+                let error = render_with_executable(&script, "flowchart LR\nA-->B").unwrap_err();
+                assert!(error.contains("no SVG"), "{error}");
+            },
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[kramli_test_macros::test]
+    #[cfg(unix)]
     fn executable_returns_only_the_svg_payload() {
         let script =
             std::env::temp_dir().join(format!("kramli-mermaid-test-{}", std::process::id()));
