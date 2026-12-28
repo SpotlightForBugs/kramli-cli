@@ -1549,6 +1549,7 @@ mod tests {
         );
         assert!(app.note_editor.as_ref().is_some_and(|editor| editor.saving));
         assert!(app.pending_operations.contains_key(&2));
+        assert!(app.note_editor.as_ref().unwrap().close_after_save);
         app.settle_operation(2).await.unwrap();
         assert!(app.note_editor.is_none());
         assert!(requests.await.unwrap().len() >= 2);
