@@ -122,6 +122,9 @@ async fn dispatch_named_tool(
     if let Some(result) = crate::calendar::dispatch_calendar_tool(api, name, args).await {
         return result;
     }
+    if let Some(result) = crate::time_tracking::dispatch_time_tool(api, name, args).await {
+        return result;
+    }
     if let Some(result) = dispatch_workspace_tool(api, name, args).await {
         return result;
     }
@@ -316,6 +319,21 @@ fn mcp_tool_trace_name(name: &str) -> &'static str {
         "update_calendar_feed",
         "delete_calendar_feed",
         "update_item_schedule",
+        "list_focus_sessions",
+        "log_focus_session",
+        "get_item_time_summary",
+        "get_active_focus_recording",
+        "start_focus_recording",
+        "pause_focus_recording",
+        "resume_focus_recording",
+        "next_focus_phase",
+        "stop_focus_recording",
+        "discard_focus_recording",
+        "update_focus_session",
+        "delete_focus_session",
+        "get_focus_recording_settings",
+        "update_focus_recording_settings",
+        "suggest_focus_tasks",
         "inspect_invite",
         "accept_invite",
     ];
@@ -1582,6 +1600,7 @@ fn content_length(headers: &str) -> Result<usize, String> {
 
 fn tools() -> Vec<Value> {
     let mut tools = crate::calendar::calendar_tools();
+    tools.extend(crate::time_tracking::time_tools());
     tools.extend(vec![
         json!({
             "name": "list_lists",
@@ -5213,6 +5232,7 @@ mod tests {
                         | "inspect_invite"
                         | "calendar_range"
                         | "calendar_sources"
+                        | "suggest_focus_tasks"
                 )
             {
                 assert_eq!(annotations["readOnlyHint"].as_bool(), Some(true), "{name}");
@@ -5227,7 +5247,11 @@ mod tests {
             if name.starts_with("delete_")
                 || matches!(
                     name,
-                    "remove_member" | "undo_list" | "redo_list" | "toggle_item_done"
+                    "remove_member"
+                        | "undo_list"
+                        | "redo_list"
+                        | "toggle_item_done"
+                        | "discard_focus_recording"
                 )
             {
                 assert_eq!(

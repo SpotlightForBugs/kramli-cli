@@ -22,6 +22,7 @@ mod schedule_text;
 mod telemetry;
 #[cfg(test)]
 mod test_env;
+mod time_tracking;
 mod tui;
 mod tui_cache;
 

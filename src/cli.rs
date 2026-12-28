@@ -139,6 +139,12 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         action: crate::calendar::CalendarCmd,
     },
+    /// Track focus sessions, active timers, and recording settings
+    #[command(alias = "timer", alias = "focus")]
+    Time {
+        #[command(subcommand)]
+        action: crate::time_tracking::TimeCmd,
+    },
     /// Inspect or accept a Kramli invite link
     Invite {
         #[command(subcommand)]
@@ -8966,6 +8972,7 @@ fn resource_command_trace_name(command: &Commands) -> &'static str {
         Commands::Search { .. } => "search",
         Commands::Activity { .. } => "activity",
         Commands::Calendar { .. } => "calendar",
+        Commands::Time { .. } => "time",
         Commands::Invite { .. } => "invite",
         Commands::Undo { .. } => "undo",
         Commands::Redo { .. } => "redo",
@@ -9020,11 +9027,11 @@ pub(crate) fn dry_run_active() -> bool {
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
-struct DryRunRequest {
-    method: String,
-    path: String,
+pub(crate) struct DryRunRequest {
+    pub(crate) method: String,
+    pub(crate) path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    body: Option<Value>,
+    pub(crate) body: Option<Value>,
 }
 
 #[cfg(test)]
@@ -9109,6 +9116,14 @@ fn command_is_mutating(command: &Commands) -> bool {
                     action: crate::calendar::CalendarFeedCmd::List,
                 }
         ),
+        Commands::Time { action } => !matches!(
+            action,
+            crate::time_tracking::TimeCmd::Sessions { .. }
+                | crate::time_tracking::TimeCmd::Item { .. }
+                | crate::time_tracking::TimeCmd::Active
+                | crate::time_tracking::TimeCmd::Settings { .. }
+                | crate::time_tracking::TimeCmd::Suggestions { .. }
+        ),
         Commands::Status
         | Commands::Search { .. }
         | Commands::Activity { .. }
@@ -9160,6 +9175,7 @@ async fn run_resource_command(
             .await
         }
         Commands::Calendar { action } => crate::calendar::run_calendar(action, as_json).await,
+        Commands::Time { action } => crate::time_tracking::run_time(action, as_json).await,
         Commands::Invite { action } => run_invite(action, as_json).await,
         Commands::Undo { list_id } => run_undo(list_id).await,
         Commands::Redo { list_id } => run_redo(list_id).await,
@@ -9196,6 +9212,7 @@ async fn run_session_command(command: Commands, as_json: bool) -> Result<(), Str
         | Commands::Search { .. }
         | Commands::Activity { .. }
         | Commands::Calendar { .. }
+        | Commands::Time { .. }
         | Commands::Invite { .. }
         | Commands::Undo { .. }
         | Commands::Redo { .. } => {
@@ -9336,6 +9353,10 @@ async fn dry_run_requests_for_command(
             });
             Ok(requests)
         }
+        Commands::Time { action } => Ok(Some(crate::time_tracking::time_dry_run(
+            action,
+            dry_run_request,
+        )?)),
         Commands::Undo { list_id } => Ok(Some(vec![dry_run_request(
             "POST",
             format!("/api/lists/{list_id}/undo"),

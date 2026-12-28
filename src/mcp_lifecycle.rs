@@ -58,23 +58,38 @@ pub(super) fn apply_tool_annotations(tools: &mut [Value]) {
             | "inspect_invite"
             | "calendar_range"
             | "calendar_sources"
-            | "list_calendar_feeds" => (true, false, true),
+            | "list_calendar_feeds"
+            | "list_focus_sessions"
+            | "get_item_time_summary"
+            | "get_active_focus_recording"
+            | "get_focus_recording_settings"
+            | "suggest_focus_tasks" => (true, false, true),
             "create_list"
             | "create_item"
             | "create_folder"
             | "add_item_comment"
-            | "create_calendar_feed" => (false, false, false),
+            | "create_calendar_feed"
+            | "log_focus_session" => (false, false, false),
             "update_list"
             | "update_item"
             | "update_folder"
             | "update_member_role"
             | "update_calendar_feed"
-            | "update_item_schedule" => (false, false, true),
+            | "update_item_schedule"
+            | "update_focus_session"
+            | "update_focus_recording_settings"
+            | "pause_focus_recording"
+            | "resume_focus_recording"
+            | "next_focus_phase"
+            | "start_focus_recording"
+            | "stop_focus_recording" => (false, false, true),
             "delete_list"
             | "delete_item"
             | "delete_folder"
             | "delete_item_comment"
             | "delete_calendar_feed"
+            | "delete_focus_session"
+            | "discard_focus_recording"
             | "remove_member" => (false, true, true),
             "undo_list" | "redo_list" | "toggle_item_done" => (false, true, false),
             "invite_member" | "accept_invite" => (false, false, true),

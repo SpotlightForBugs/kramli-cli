@@ -531,3 +531,42 @@ note-editor-code = Code
 note-editor-blockquote = Citation
 note-editor-embed = Contenu intégré
 note-editor-mermaid-preview = Aperçu Mermaid
+mcp-tool-list-focus-sessions = List tracked focus sessions with totals and per-item/day breakdowns.
+mcp-tool-log-focus-session = Record a completed focus session with optional task, note and idempotency key.
+mcp-tool-get-item-time-summary = Get an item's tracked work time and session history.
+mcp-tool-get-active-focus-recording = Get the active server-backed focus recording, or null if none is active.
+mcp-tool-start-focus-recording = Start a count-up or Pomodoro focus recording with optional linked task.
+mcp-tool-pause-focus-recording = Pause an active focus recording.
+mcp-tool-resume-focus-recording = Resume a paused focus recording.
+mcp-tool-next-focus-phase = Advance a focus recording to its next work or break phase.
+mcp-tool-stop-focus-recording = Stop a focus recording and save its work session.
+mcp-tool-discard-focus-recording = Discard an active focus recording without saving a work session. Requires confirmed=true.
+mcp-tool-update-focus-session = Update a recorded focus session's duration, details, timestamps or linked task.
+mcp-tool-delete-focus-session = Delete a recorded focus session. Requires confirmed=true.
+mcp-tool-get-focus-recording-settings = Get the current timer mode and Pomodoro preferences.
+mcp-tool-update-focus-recording-settings = Update the timer mode and Pomodoro preferences.
+mcp-tool-suggest-focus-tasks = Suggest open tasks to link to a focus recording.
+time-invalid-request = Invalid focus request.
+time-range-invalid = The end date must not be before the start date.
+time-duration-invalid = Duration must be between 1 and { $max } seconds.
+time-seconds-invalid = { $name } must be between 0 and 43200 seconds.
+time-minutes-invalid = { $name } must be between 1 and 180 minutes.
+time-rounds-invalid = Rounds must be between 1 and 12.
+time-phase-invalid = Phase must be work, short_break or long_break.
+time-mode-invalid = Timer mode must be count_up or countdown.
+time-source-invalid = Source must be timer, pomodoro, manual or auto.
+time-text-too-long = { $name } can contain at most { $max } characters.
+time-client-id-required = The client ID must not be empty.
+time-no-changes = No changes specified.
+mcp-discard-focus-confirmation-required = Discarding a recording requires confirmed=true.
+mcp-delete-focus-confirmation-required = Deleting a focus session requires confirmed=true.
+time-delete-confirm = Discard the recording or recorded session #{ $id }?
+time-delete-confirmation-required = Discard or deletion requires confirmation.
+time-session-saved = Focus session saved.
+time-recording-discarded = Recording discarded without saving a work session.
+time-session-deleted = Focus session deleted.
+time-total = Tracked work time
+time-no-active = No active focus recording.
+time-suggested-tasks = Suggested tasks
+time-recent-tasks = Recent tasks
+time-no-suggestions = No matching open tasks found.
