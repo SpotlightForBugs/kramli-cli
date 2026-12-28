@@ -2251,7 +2251,11 @@ mod tests {
             .draw(|frame| app.draw_calendar(frame, area))
             .unwrap();
         let rendered = text(&terminal);
-        assert!(rendered.contains("July 2026"));
+        let month_heading = tr_args(
+            "tui-calendar-month-title",
+            &[("month", month_name(7)), ("year", "2026".to_string())],
+        );
+        assert!(rendered.contains(&month_heading));
         assert!(rendered.contains("Conference"));
         assert!(rendered.contains("Submit"));
         let early_rect = layout
@@ -2309,7 +2313,7 @@ mod tests {
         terminal
             .draw(|frame| app.draw_calendar(frame, area))
             .unwrap();
-        assert!(text(&terminal).contains("No events"));
+        assert!(text(&terminal).contains(&tr("calendar-no-events")));
     }
 
     #[kramli_test_macros::tokio_test]
