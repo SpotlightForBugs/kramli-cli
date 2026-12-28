@@ -34,7 +34,7 @@ jobs:
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo clippy --locked -- -D warnings
+      - run: timeout 10m cargo clippy --locked -- -D warnings
 
   # One instrumented run is both the test suite and the coverage source, so the suite
   # runs once. Checks out the PR head commit because DeepSource matches coverage to a
@@ -65,12 +65,20 @@ jobs:
       - name: Run tests with coverage
         run: |
           mkdir -p target/coverage
-          cargo llvm-cov --locked --workspace --all-features --lcov --output-path target/coverage/lcov.info -- --test-threads=1
+          set -o pipefail
+          cargo llvm-cov --locked --workspace --all-features --lcov --output-path target/coverage/lcov.info -- --test-threads=1 --nocapture 2>&1 | tee target/coverage/test-output.log
       - name: Keep the coverage report for the upload job
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: lcov
           path: target/coverage/lcov.info
+          retention-days: 1
+      - name: Preserve test progress for diagnosis
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: test-progress-${{ github.run_attempt }}
+          path: target/coverage/test-output.log
           retention-days: 1
 
   # Uploads only the finished report; no PR code runs here, so the OIDC token and the
