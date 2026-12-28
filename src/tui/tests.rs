@@ -4,6 +4,19 @@ use serde_json::json;
 
 pub(crate) use super::existing_tests::{sample_item, test_app, test_list};
 
+pub(crate) async fn app_with_json_responses(
+    responses: Vec<serde_json::Value>,
+) -> (App, tokio::task::JoinHandle<Vec<String>>) {
+    let (api, requests) = existing_tests::api_with_responses(
+        responses
+            .into_iter()
+            .map(|response| response.to_string())
+            .collect(),
+    )
+    .await;
+    (App::new(api), requests)
+}
+
 fn plain_note_document() -> NoteDocument {
     NoteDocument::from_payload(&json!({
         "id": 1,

@@ -10048,7 +10048,7 @@ mod existing_tests {
         });
     }
 
-    async fn api_with_responses(
+    pub(crate) async fn api_with_responses(
         responses: Vec<String>,
     ) -> (ApiClient, tokio::task::JoinHandle<Vec<String>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};

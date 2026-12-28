@@ -810,6 +810,7 @@ fn members_summary(members: &[Member]) -> String {
 mod tests {
     use super::*;
     use crate::tui::tests::{sample_item, test_app, test_list};
+    use serde_json::json;
 
     fn pending(app: &mut App, editor: Option<EditorState>) -> u64 {
         app.next_operation_id += 1;
@@ -1138,7 +1139,12 @@ mod tests {
 
     #[kramli_test_macros::tokio_test]
     async fn conflict_rebase_and_save_validation_preserve_pending_editor_state() {
-        let mut app = test_app();
+        let (mut app, requests) =
+            crate::tui::tests::app_with_json_responses(vec![serde_json::json!({
+                "id": 1, "list_type": "note", "note_version": 4,
+                "note_delta": "[{\"insert\":\"Remote\\n\"}]"
+            })])
+            .await;
         let document = note_document();
         app.note_editor = Some(NoteEditorState::new(1, document.clone()));
         let instance_id = app.note_editor.as_ref().unwrap().instance_id;
@@ -1207,6 +1213,9 @@ mod tests {
         app.save_rich_note_editor();
         app.start_toggle_done();
         app.request_delete_item();
+        let requests = requests.await.expect("note save request should complete");
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("PUT /api/lists/1"));
     }
 
     #[kramli_test_macros::tokio_test]
@@ -1254,7 +1263,13 @@ mod tests {
 
     #[kramli_test_macros::tokio_test]
     async fn operation_starters_cover_validation_and_member_summary() {
-        let mut app = test_app();
+        let (mut app, requests) = crate::tui::tests::app_with_json_responses(vec![
+            json!({"id": 1, "list_id": 1, "text": "task", "is_done": true}),
+            json!([{"user_id": 1, "display_name": "Member 1"}]),
+            json!({"url": "https://kram.li/i/example"}),
+            json!({"ok": true}),
+        ])
+        .await;
         app.start_attachment_upload(&EditorState::blank(EditorMode::Attachment, None));
         let mut editor = EditorState::blank(EditorMode::Attachment, Some(1));
         app.start_attachment_upload(&editor);
@@ -1289,5 +1304,18 @@ mod tests {
             .collect();
         assert!(members_summary(&members).contains("+1"));
         assert!(members_summary(&members[..2]).contains("Member 1"));
+        let requests = requests.await.expect("operation requests should complete");
+        assert!(requests
+            .iter()
+            .any(|request| request.starts_with("PATCH /api/items/1/done")));
+        assert!(requests
+            .iter()
+            .any(|request| request.starts_with("GET /api/lists/1/members")));
+        assert!(requests
+            .iter()
+            .any(|request| request.starts_with("POST /api/lists/1/invite-link")));
+        assert!(requests
+            .iter()
+            .any(|request| request.starts_with("POST /api/lists/1/undo")));
     }
 }

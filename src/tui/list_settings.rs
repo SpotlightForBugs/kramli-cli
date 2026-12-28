@@ -644,7 +644,11 @@ mod tests {
 
     #[kramli_test_macros::tokio_test]
     async fn folder_selection_and_folder_dialog_preserve_the_selected_folder() {
-        let mut app = test_app();
+        let (mut app, requests) = crate::tui::tests::app_with_json_responses(vec![
+            json!([{"id": 4, "name": "Home"}]),
+            json!({"id": 4, "name": "Renamed"}),
+        ])
+        .await;
         app.lists = vec![test_list()];
         app.folders = vec![serde_json::from_value(json!({"id": 4, "name": "Home"})).unwrap()];
         app.open_list_settings();
@@ -682,11 +686,67 @@ mod tests {
             app.editor_status.as_deref(),
             Some(tr("label-name").as_str())
         );
+        let requests = requests.await.expect("folder requests should complete");
+        assert!(requests
+            .iter()
+            .any(|request| request.starts_with("PUT /api/folders/4")));
+    }
+
+    async fn list_settings_api() -> (ApiClient, tokio::task::JoinHandle<Vec<String>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local list settings server");
+        let address = listener.local_addr().expect("local address");
+        let base_url = format!("http://{address}");
+        let ready = crate::test_env::register_mock_server(base_url.clone());
+        let server = tokio::spawn(async move {
+            let _ = ready.await;
+            let mut requests = Vec::new();
+            loop {
+                let (mut stream, _) = listener.accept().await.expect("accept local request");
+                let mut buffer = [0_u8; 8192];
+                let count = stream.read(&mut buffer).await.expect("read request");
+                let request = String::from_utf8_lossy(&buffer[..count]);
+                let first_line = request.lines().next().unwrap_or_default().to_string();
+                requests.push(first_line.clone());
+                let body = match first_line.as_str() {
+                    "POST /api/lists HTTP/1.1" => {
+                        json!({"id": 2, "name": "New list", "view_mode": "list"})
+                    }
+                    "GET /api/folders HTTP/1.1" => json!([]),
+                    "GET /api/lists HTTP/1.1" => {
+                        json!([{"id": 2, "name": "New list", "view_mode": "list"}])
+                    }
+                    "POST /api/lists/1/archive HTTP/1.1" => {
+                        json!({"archived": true, "archive_mode": "until_activity"})
+                    }
+                    "PUT /api/lists/1 HTTP/1.1" => {
+                        json!({"id": 1, "name": "Groceries", "view_mode": "calendar"})
+                    }
+                    _ => json!({"deleted": true}),
+                };
+                let body = body.to_string();
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(headers.as_bytes()).await.unwrap();
+                stream.write_all(body.as_bytes()).await.unwrap();
+                if first_line == "DELETE /api/folders/4 HTTP/1.1" {
+                    break;
+                }
+            }
+            requests
+        });
+        (ApiClient::for_tests(&base_url), server)
     }
 
     #[kramli_test_macros::tokio_test]
     async fn list_settings_save_validates_and_closes_after_starting_requests() {
-        let mut app = test_app();
+        let (api, requests) = list_settings_api().await;
+        let mut app = App::new(api);
         app.open_create_list();
         app.save_list_settings();
         assert_eq!(
@@ -698,6 +758,8 @@ mod tests {
         assert!(app.list_settings.is_none());
         app.settle_operation(app.next_operation_id).await.unwrap();
         app.lists = vec![test_list()];
+        app.items_cache.clear();
+        app.selected_list = 0;
         app.open_list_settings();
         app.list_settings.as_mut().unwrap().view_mode = ViewMode::Calendar;
         app.list_settings.as_mut().unwrap().archived = true;
@@ -712,6 +774,25 @@ mod tests {
         app.settle_operation(app.next_operation_id).await.unwrap();
         app.start_delete_folder(4);
         app.settle_operation(app.next_operation_id).await.unwrap();
+        let requests = requests
+            .await
+            .expect("list settings requests should complete");
+        assert_eq!(requests.len(), 9, "{requests:?}");
+        assert!(requests
+            .iter()
+            .any(|request| request.starts_with("POST /api/lists ")));
+        assert!(requests
+            .iter()
+            .any(|request| request.starts_with("PUT /api/lists/1")));
+        assert!(requests
+            .iter()
+            .any(|request| request.starts_with("POST /api/lists/1/archive")));
+        assert!(requests
+            .iter()
+            .any(|request| request.starts_with("DELETE /api/lists/1")));
+        assert!(requests
+            .iter()
+            .any(|request| request.starts_with("DELETE /api/folders/4")));
     }
 
     #[kramli_test_macros::tokio_test]

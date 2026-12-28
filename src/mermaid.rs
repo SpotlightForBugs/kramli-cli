@@ -861,7 +861,7 @@ mod tests {
         let oversized = root.join("oversized.sh");
         std::fs::write(
             &oversized,
-            "#!/bin/sh\ncat >/dev/null\nprintf 'x%.0s' {1..8388609}\n",
+            "#!/bin/sh\ncat >/dev/null\npython3 -c 'import sys; sys.stdout.write(\"x\" * 8388609)'\n",
         )
         .unwrap();
         for script in [&empty, &oversized] {
