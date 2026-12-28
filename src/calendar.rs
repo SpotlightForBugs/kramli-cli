@@ -1872,6 +1872,20 @@ mod tests {
 
     #[kramli_test_macros::test]
     fn dry_run_feed_mutations_and_argument_errors_are_deterministic() {
+        for (path, command) in [
+            ("/api/calendar/sources", CalendarCmd::Sources),
+            (
+                "/api/calendar/feeds",
+                CalendarCmd::Feeds {
+                    action: CalendarFeedCmd::List,
+                },
+            ),
+        ] {
+            let requests = calendar_dry_run(&command).unwrap().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].path, path);
+            assert!(requests[0].body.is_none());
+        }
         for (name, command) in [
             (
                 "update",
