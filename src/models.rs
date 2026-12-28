@@ -99,6 +99,14 @@ pub(crate) struct ListItem {
     pub(crate) completed_at: Option<String>,
     pub(crate) created_at: Option<String>,
     pub(crate) updated_at: Option<String>,
+    #[serde(default)]
+    pub(crate) revision: Option<i64>,
+    #[serde(default)]
+    pub(crate) end_date: Option<String>,
+    #[serde(default)]
+    pub(crate) end_time: Option<String>,
+    #[serde(default)]
+    pub(crate) duration_minutes: Option<i64>,
     pub(crate) assigned_to: Option<Vec<i64>>,
     pub(crate) child_count: Option<i64>,
     pub(crate) done_child_count: Option<i64>,

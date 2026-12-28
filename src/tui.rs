@@ -1,3 +1,4 @@
+mod calendar_view;
 mod interaction;
 mod list_settings;
 mod live_sync;
@@ -5,7 +6,9 @@ mod operations;
 mod workspace;
 
 use std::cmp::Ordering;
-use std::collections::{hash_map::DefaultHasher, BTreeMap, HashMap, HashSet};
+#[cfg(test)]
+use std::collections::BTreeMap;
+use std::collections::{hash_map::DefaultHasher, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::io::{self, Cursor};
 use std::path::{Path, PathBuf};
@@ -899,6 +902,10 @@ enum LoadMessage {
     CacheSaved {
         error: Option<String>,
     },
+    CalendarRange {
+        identity: calendar_view::CalendarRequestIdentity,
+        result: Result<calendar_view::CalendarRangeData, String>,
+    },
 }
 
 struct App {
@@ -929,6 +936,7 @@ struct App {
     mode: ViewMode,
     content_mode: ViewMode,
     last_terminal_width: u16,
+    last_terminal_height: u16,
     focus: FocusPane,
     status: Option<String>,
     status_is_error: bool,
@@ -954,12 +962,8 @@ struct App {
     kanban_drag_source_column: Option<usize>,
     kanban_drag_target_column: Option<usize>,
     kanban_drag_started: bool,
-    calendar_drag_item: Option<usize>,
-    calendar_drag_source_date: Option<SimpleDate>,
-    calendar_drag_target_date: Option<SimpleDate>,
-    calendar_drag_started: bool,
-    calendar_selected_date: Option<SimpleDate>,
-    calendar_visible_month: Option<SimpleDate>,
+    calendar_view: calendar_view::CalendarState,
+
     beta_consent_pending: bool,
     legal_consent_pending: bool,
     legal_accepting: bool,
@@ -1033,31 +1037,6 @@ struct SimpleDate {
     year: i32,
     month: u32,
     day: u32,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct CalendarDateHit {
-    rect: Rect,
-    date: SimpleDate,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct CalendarItemHit {
-    rect: Rect,
-    item_index: usize,
-}
-
-#[derive(Debug)]
-struct CalendarLayout {
-    title: String,
-    month_title: String,
-    agenda_title: String,
-    month_area: Rect,
-    agenda_area: Rect,
-    month_lines: Vec<Line<'static>>,
-    agenda_lines: Vec<Line<'static>>,
-    date_hits: Vec<CalendarDateHit>,
-    item_hits: Vec<CalendarItemHit>,
 }
 
 #[derive(Debug)]
@@ -1398,7 +1377,8 @@ async fn handle_runtime_key_event(app: &mut App, key: KeyEvent) -> Result<bool, 
         app.request_quit();
         return Ok(true);
     }
-    let result = if app.handle_confirmation_key(key) {
+    let series_move_handled = app.handle_calendar_series_move_key(key);
+    let result = if series_move_handled || app.handle_confirmation_key(key) {
         Ok(())
     } else if app.requires_beta_consent() {
         app.handle_beta_consent_key(key);
@@ -1579,6 +1559,7 @@ impl App {
             mode: ViewMode::List,
             content_mode: ViewMode::List,
             last_terminal_width: 120,
+            last_terminal_height: 40,
             focus: FocusPane::Lists,
             status: Some(tr("cli-interactive-beta-notice")),
             status_is_error: false,
@@ -1604,12 +1585,7 @@ impl App {
             kanban_drag_source_column: None,
             kanban_drag_target_column: None,
             kanban_drag_started: false,
-            calendar_drag_item: None,
-            calendar_drag_source_date: None,
-            calendar_drag_target_date: None,
-            calendar_drag_started: false,
-            calendar_selected_date: None,
-            calendar_visible_month: None,
+            calendar_view: calendar_view::CalendarState::default(),
             beta_consent_pending: true,
             legal_consent_pending: false,
             legal_accepting: false,
@@ -1925,6 +1901,9 @@ impl App {
                     self.cache_save_pending = false;
                     let _ = error;
                 }
+                LoadMessage::CalendarRange { identity, result } => {
+                    self.apply_calendar_range_result(identity, result)
+                }
             }
         }
         self.flush_live_refreshes();
@@ -1952,7 +1931,9 @@ impl App {
 
     fn restore_cache(&mut self) {
         let cache = crate::tui_cache::TuiCache::load();
-        if cache.lists.is_empty() && cache.all_list_items().is_empty() {
+        let empty = cache.lists.is_empty() && cache.all_list_items().is_empty();
+        self.calendar_view.range_cache = cache.calendar_ranges.into_iter().collect();
+        if empty {
             return;
         }
         self.profile_name = cache.profile_name;
@@ -2001,6 +1982,11 @@ impl App {
             self.items_cache
                 .iter()
                 .map(|(id, items)| (*id, items.clone()))
+                .collect(),
+            self.calendar_view
+                .range_cache
+                .iter()
+                .map(|(key, range)| (key.clone(), range.clone()))
                 .collect(),
         );
         let tx = self.tx.clone();
@@ -2301,6 +2287,7 @@ impl App {
                     self.fetch_items_background(list_id);
                 }
             }
+            self.ensure_calendar_range(true);
         }
         self.save_cache_background();
     }
@@ -2512,10 +2499,7 @@ impl App {
     }
 
     fn clear_calendar_drag_state(&mut self) {
-        self.calendar_drag_item = None;
-        self.calendar_drag_source_date = None;
-        self.calendar_drag_target_date = None;
-        self.calendar_drag_started = false;
+        self.calendar_view.last_click = None;
     }
 
     fn clear_drag_state(&mut self) {
@@ -2524,9 +2508,7 @@ impl App {
     }
 
     fn sync_calendar_date_to_selected_item(&mut self) {
-        let date = self.default_calendar_date();
-        self.calendar_selected_date = Some(date);
-        self.calendar_visible_month = Some(start_of_month(date));
+        self.set_calendar_date(self.default_calendar_date(), false);
     }
 
     fn default_calendar_date(&self) -> SimpleDate {
@@ -2537,7 +2519,7 @@ impl App {
         {
             return date;
         }
-        if let Some(date) = self.calendar_selected_date {
+        if let Some(date) = self.calendar_view.selected_date {
             return date;
         }
         for index in self.visible_item_indices() {
@@ -2553,49 +2535,12 @@ impl App {
     }
 
     fn move_calendar_date_selection(&mut self, delta_days: i64) {
-        let base = self
-            .calendar_selected_date
-            .or_else(|| {
-                self.selected_item()
-                    .and_then(|item| item.due_date.as_deref())
-                    .and_then(parse_iso_date)
-            })
-            .unwrap_or_else(today_utc);
-        let next = shifted_date(base, delta_days);
-        self.calendar_selected_date = Some(next);
-        self.calendar_visible_month = Some(start_of_month(next));
-        if let Some(index) = self
-            .items
-            .iter()
-            .position(|item| item.due_date.as_deref().and_then(parse_iso_date) == Some(next))
-        {
-            self.selected_item = index;
-        }
-        self.clear_calendar_drag_state();
+        let next = shifted_date(self.calendar_selected_or_today(), delta_days);
+        self.set_calendar_date(next, true);
     }
 
     fn move_calendar_month_selection(&mut self, delta_months: i32) {
-        let base = self
-            .calendar_selected_date
-            .or(self.calendar_visible_month)
-            .unwrap_or_else(|| start_of_month(self.default_calendar_date()));
-        let next = shifted_month(base, delta_months);
-        self.calendar_selected_date = Some(next);
-        self.calendar_visible_month = Some(start_of_month(next));
-        if let Some(index) = self
-            .items
-            .iter()
-            .position(|item| item.due_date.as_deref().and_then(parse_iso_date) == Some(next))
-        {
-            self.selected_item = index;
-        }
-        self.clear_calendar_drag_state();
-    }
-
-    fn pointer_calendar_month(&self) -> SimpleDate {
-        self.calendar_visible_month
-            .or_else(|| self.calendar_selected_date.map(start_of_month))
-            .unwrap_or_else(|| start_of_month(self.default_calendar_date()))
+        self.move_calendar_period(delta_months);
     }
 
     fn load_items_for_selected_list(&mut self, preserve_visible_items: bool) {
@@ -2638,6 +2583,7 @@ impl App {
             self.load_comments_for_selected_item();
             self.load_link_previews_for_selected_item();
             self.fetch_items_background(list_id);
+            self.ensure_calendar_range(false);
             return;
         }
 
@@ -2736,6 +2682,7 @@ impl App {
                 self.refresh_selected_image_background();
                 self.load_comments_for_selected_item();
                 self.load_link_previews_for_selected_item();
+                self.ensure_calendar_range(false);
             }
             Err(error) => {
                 if self.items.is_empty() {
@@ -2763,6 +2710,9 @@ impl App {
             self.items_cache.remove(&list_id);
             self.load_items_for_selected_list(true);
         }
+        if self.mode == ViewMode::Calendar {
+            self.ensure_calendar_range(true);
+        }
     }
 
     fn refresh_lists_force_background(&mut self) {
@@ -2770,7 +2720,9 @@ impl App {
         self.comments_cache.clear();
         self.note_detail_cache.clear();
         self.invalidate_all_link_previews();
+        self.calendar_view.range_cache.clear();
         self.reload_lists_background();
+        self.ensure_calendar_range(true);
     }
 
     fn load_comments_for_selected_item(&mut self) {
@@ -3606,10 +3558,8 @@ impl App {
             self.status = Some(tr("output-no-lists"));
             return Ok(());
         }
-        let due_date = if self.mode == ViewMode::Calendar {
-            self.calendar_selected_date
-                .map(format_iso_date)
-                .unwrap_or_default()
+        let planned_date = if self.mode == ViewMode::Calendar {
+            format_iso_date(self.calendar_selected_or_today())
         } else {
             String::default()
         };
@@ -3618,9 +3568,9 @@ impl App {
                 mode: EditorMode::Create,
                 item_id: None,
                 text: String::default(),
-                due_date,
+                due_date: String::default(),
                 due_time: String::default(),
-                planned_date: String::default(),
+                planned_date,
                 planned_time: String::default(),
                 reminder: String::default(),
                 reminder_time: String::default(),
@@ -3906,6 +3856,59 @@ impl App {
             return Ok(());
         }
 
+        if self.mode == ViewMode::Calendar {
+            match key.code {
+                KeyCode::Char('v') => {
+                    self.cycle_calendar_view();
+                    return Ok(());
+                }
+                KeyCode::Char('g') => {
+                    self.toggle_calendar_scope();
+                    return Ok(());
+                }
+                KeyCode::Char('t') => {
+                    self.calendar_go_today();
+                    return Ok(());
+                }
+                KeyCode::Char('j') => {
+                    self.cycle_calendar_event(1);
+                    return Ok(());
+                }
+                KeyCode::Char('k') => {
+                    self.cycle_calendar_event(-1);
+                    return Ok(());
+                }
+                KeyCode::Enter => {
+                    return self.open_calendar_event();
+                }
+                KeyCode::Left | KeyCode::Right => {
+                    self.set_calendar_date(
+                        shifted_date(
+                            self.calendar_selected_or_today(),
+                            if key.code == KeyCode::Left { -1 } else { 1 },
+                        ),
+                        true,
+                    );
+                    return Ok(());
+                }
+                KeyCode::Up | KeyCode::Down => {
+                    self.move_calendar_period(if key.code == KeyCode::Up { -1 } else { 1 });
+                    return Ok(());
+                }
+                KeyCode::PageUp | KeyCode::PageDown | KeyCode::Char('[') | KeyCode::Char(']') => {
+                    self.move_calendar_period(
+                        if matches!(key.code, KeyCode::PageUp | KeyCode::Char('[')) {
+                            -1
+                        } else {
+                            1
+                        },
+                    );
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+
         let (list_changed, item_changed) = self.handle_navigation_key(key).await?;
         self.apply_key_change_effects(list_changed, item_changed);
         Ok(())
@@ -3970,6 +3973,7 @@ impl App {
     }
 
     fn switch_mode(&mut self, mode: ViewMode) {
+        let was_calendar = self.mode == ViewMode::Calendar;
         if mode == ViewMode::Lists {
             self.mode = ViewMode::Lists;
             self.focus = FocusPane::Lists;
@@ -3989,6 +3993,11 @@ impl App {
         self.clear_calendar_drag_state();
         if self.mode == ViewMode::Calendar {
             self.sync_calendar_date_to_selected_item();
+            if !was_calendar {
+                self.calendar_view.time_scroll = calendar_view::WORKDAY_SCROLL;
+                self.calendar_view.agenda_scroll = 0;
+                self.ensure_calendar_range(false);
+            }
         }
     }
 
@@ -4000,7 +4009,11 @@ impl App {
 
     fn move_horizontal_or_focus(&mut self, delta: i64, fallback: FocusPane) {
         if self.mode == ViewMode::Calendar && self.focus == FocusPane::Items {
-            self.move_calendar_date_selection(delta);
+            if self.calendar_view.view == calendar_view::CalendarViewKind::Day {
+                self.move_calendar_period(delta.signum() as i32);
+            } else {
+                self.move_calendar_date_selection(delta);
+            }
         } else {
             self.focus = fallback;
         }
@@ -4054,9 +4067,16 @@ impl App {
         delta: isize,
     ) -> Result<bool, String> {
         if key.modifiers.contains(KeyModifiers::CONTROL) {
-            return self.move_selected_item_calendar_hours(delta as i32).await;
+            self.cycle_calendar_event(delta);
+            return Ok(true);
         }
-        self.move_calendar_date_selection(delta as i64 * 7);
+        if self.calendar_view.view == calendar_view::CalendarViewKind::Week {
+            self.move_calendar_period(delta.signum() as i32);
+        } else if self.calendar_view.view == calendar_view::CalendarViewKind::Month {
+            self.move_calendar_date_selection(delta as i64 * 7);
+        } else {
+            self.cycle_calendar_event(delta);
+        }
         Ok(false)
     }
 
@@ -4090,12 +4110,11 @@ impl App {
             }
             return Ok(true);
         }
-        if self.mode == ViewMode::Calendar && self.calendar_selected_date.is_some() {
+        if self.mode == ViewMode::Calendar {
             if key.modifiers.contains(KeyModifiers::CONTROL) {
-                self.open_editor()?;
-            } else {
-                self.open_add_editor()?;
+                return self.open_calendar_event().map(|_| false);
             }
+            self.open_add_editor()?;
             return Ok(false);
         }
         self.open_editor()?;
@@ -4103,10 +4122,8 @@ impl App {
     }
 
     fn handle_escape_key(&mut self) {
-        if self.mode == ViewMode::Calendar && self.calendar_drag_item.is_some() {
-            self.clear_calendar_drag_state();
-        } else if self.mode == ViewMode::Calendar && self.calendar_selected_date.is_some() {
-            self.calendar_selected_date = None;
+        if self.mode == ViewMode::Calendar {
+            self.calendar_view.selected_event_id = None;
             self.clear_calendar_drag_state();
         }
     }
@@ -4130,10 +4147,9 @@ impl App {
 
     fn apply_key_change_effects(&mut self, list_changed: bool, item_changed: bool) {
         if list_changed {
-            self.calendar_selected_date = None;
-            self.calendar_visible_month = None;
             self.subscribe_to_selected_list();
             self.reload_items();
+            self.ensure_calendar_range(false);
             self.send_auto_handoff_viewing_background();
         } else if item_changed {
             self.detail_scroll = 0;
@@ -4153,7 +4169,11 @@ impl App {
             return Ok(());
         }
 
-        if self.handle_mouse_scroll(mouse) {
+        if self.handle_mouse_scroll(mouse, area)? {
+            return Ok(());
+        }
+
+        if self.calendar_view.pending_series_move.is_some() {
             return Ok(());
         }
 
@@ -4224,20 +4244,29 @@ impl App {
         true
     }
 
-    fn handle_mouse_scroll(&mut self, mouse: MouseEvent) -> bool {
+    fn handle_mouse_scroll(&mut self, mouse: MouseEvent, area: Rect) -> Result<bool, String> {
         let delta = match mouse.kind {
             MouseEventKind::ScrollUp => -1,
             MouseEventKind::ScrollDown => 1,
-            _ => return false,
+            _ => return Ok(false),
         };
+        if self.mode == ViewMode::Calendar
+            && self.focus == FocusPane::Items
+            && rect_contains(
+                ui_layout(area, shows_list_mode_tabs(self)).content,
+                mouse.column,
+                mouse.row,
+            )
+        {
+            self.calendar_mouse(mouse, ui_layout(area, shows_list_mode_tabs(self)).content)?;
+            return Ok(true);
+        }
         self.apply_mouse_scroll(delta, mouse.modifiers);
-        true
+        Ok(true)
     }
 
     fn apply_mouse_scroll(&mut self, delta: i32, modifiers: KeyModifiers) {
-        if self.focus == FocusPane::Items && self.mode == ViewMode::Calendar {
-            self.move_calendar_month_selection(delta);
-        } else if self.focus == FocusPane::Items
+        if self.focus == FocusPane::Items
             && self.mode == ViewMode::Kanban
             && modifiers.contains(KeyModifiers::SHIFT)
         {
@@ -4313,9 +4342,8 @@ impl App {
         };
 
         self.selected_list = list_index;
-        self.calendar_selected_date = None;
-        self.calendar_visible_month = None;
         self.reload_items();
+        self.ensure_calendar_range(false);
         self.send_auto_handoff_viewing_background();
         if self.mode == ViewMode::Lists || self.last_terminal_width < 88 {
             self.switch_mode(self.content_mode);
@@ -4342,7 +4370,7 @@ impl App {
     }
 
     fn handle_empty_items_mouse(&mut self, left_up: bool) -> bool {
-        if !self.items.is_empty() || self.is_note_view() {
+        if !self.items.is_empty() || self.is_note_view() || self.mode == ViewMode::Calendar {
             return false;
         }
         if left_up {
@@ -4377,16 +4405,7 @@ impl App {
                 )
                 .await
             }
-            ViewMode::Calendar => {
-                self.handle_calendar_mode_mouse(
-                    mouse,
-                    content,
-                    buttons.left_down,
-                    buttons.left_drag,
-                    buttons.left_up,
-                )
-                .await
-            }
+            ViewMode::Calendar => self.calendar_mouse(mouse, content),
         }
     }
 
@@ -4590,202 +4609,6 @@ impl App {
         }
 
         Ok(())
-    }
-
-    async fn handle_calendar_mode_mouse(
-        &mut self,
-        mouse: MouseEvent,
-        content: Rect,
-        left_down: bool,
-        left_drag: bool,
-        left_up: bool,
-    ) -> Result<(), String> {
-        if left_drag {
-            self.update_calendar_drag_target(content, mouse);
-            return Ok(());
-        }
-
-        if left_up {
-            self.finish_calendar_drag(content, mouse).await?;
-            return Ok(());
-        }
-
-        if left_down {
-            self.handle_calendar_click(content, mouse).await?;
-        }
-
-        Ok(())
-    }
-
-    fn update_calendar_drag_target(&mut self, content: Rect, mouse: MouseEvent) {
-        if self.calendar_drag_item.is_some() {
-            let month = self.pointer_calendar_month();
-            self.calendar_drag_started = true;
-            self.calendar_drag_target_date =
-                calendar_pointer_date(content, mouse.column, mouse.row, month);
-        }
-    }
-
-    async fn finish_calendar_drag(
-        &mut self,
-        content: Rect,
-        mouse: MouseEvent,
-    ) -> Result<(), String> {
-        if self.calendar_drag_started {
-            self.finish_started_calendar_drag(content, mouse).await?;
-        } else if self.calendar_drag_item.is_some() {
-            self.status = Some(tr("tui-help-calendar-3"));
-        }
-
-        Ok(())
-    }
-
-    async fn finish_started_calendar_drag(
-        &mut self,
-        content: Rect,
-        mouse: MouseEvent,
-    ) -> Result<(), String> {
-        if let Some(item_index) = self.calendar_drag_item.take() {
-            let source_date = self.calendar_drag_source_date.take();
-            self.calendar_drag_started = false;
-            let month = self.pointer_calendar_month();
-            let hovered_date = calendar_pointer_date(content, mouse.column, mouse.row, month);
-            let target_date = self.calendar_drag_target_date.take().or(hovered_date);
-
-            if let Some(target_date) = target_date {
-                self.calendar_selected_date = Some(target_date);
-                self.calendar_visible_month = Some(start_of_month(target_date));
-                if source_date != Some(target_date) {
-                    self.move_item_to_calendar_date(item_index, target_date)
-                        .await?;
-                    self.clear_calendar_drag_state();
-                    return Ok(());
-                }
-            }
-        }
-
-        self.clear_calendar_drag_state();
-        Ok(())
-    }
-
-    async fn handle_calendar_click(
-        &mut self,
-        content: Rect,
-        mouse: MouseEvent,
-    ) -> Result<(), String> {
-        let calendar = self.calendar_layout(content);
-        if self.handle_calendar_agenda_header_click(&calendar, mouse) {
-            return Ok(());
-        }
-
-        if let Some(item_index) = calendar_item_at(&calendar, mouse.column, mouse.row) {
-            let clicked_agenda = rect_contains(calendar.agenda_area, mouse.column, mouse.row);
-            self.handle_calendar_item_click(item_index, clicked_agenda)?;
-        } else if let Some(date) = calendar_date_at(&calendar, mouse.column, mouse.row) {
-            self.handle_calendar_date_click(date).await?;
-        } else if self.calendar_clicked_empty_agenda(&calendar, mouse) {
-            self.clear_calendar_drag_state();
-            self.open_add_editor()?;
-        }
-
-        Ok(())
-    }
-
-    fn handle_calendar_agenda_header_click(
-        &mut self,
-        calendar: &CalendarLayout,
-        mouse: MouseEvent,
-    ) -> bool {
-        let clicked_agenda = rect_contains(calendar.agenda_area, mouse.column, mouse.row);
-        let clicked_header = clicked_agenda && mouse.row == calendar.agenda_area.y;
-        if !clicked_header || self.calendar_selected_date.is_none() {
-            return false;
-        }
-
-        self.calendar_selected_date = None;
-        self.clear_calendar_drag_state();
-        self.status = Some(tr("tui-help-calendar-2"));
-        true
-    }
-
-    fn handle_calendar_item_click(
-        &mut self,
-        item_index: usize,
-        clicked_agenda: bool,
-    ) -> Result<(), String> {
-        self.selected_item = item_index;
-        if self.register_item_click(item_index) {
-            self.clear_calendar_drag_state();
-            self.open_editor()?;
-            return Ok(());
-        }
-
-        if clicked_agenda {
-            self.start_calendar_item_drag(item_index);
-        } else {
-            self.select_calendar_item_date(item_index);
-        }
-
-        Ok(())
-    }
-
-    fn start_calendar_item_drag(&mut self, item_index: usize) {
-        self.calendar_drag_item = Some(item_index);
-        self.calendar_drag_source_date = self.items[item_index]
-            .due_date
-            .as_deref()
-            .and_then(parse_iso_date);
-        self.calendar_drag_target_date = None;
-        self.calendar_drag_started = false;
-        self.status = Some(tr("tui-help-calendar-3"));
-    }
-
-    fn select_calendar_item_date(&mut self, item_index: usize) {
-        if let Some(date) = self.items[item_index]
-            .due_date
-            .as_deref()
-            .and_then(parse_iso_date)
-        {
-            self.calendar_selected_date = Some(date);
-            self.calendar_visible_month = Some(start_of_month(date));
-        }
-        self.clear_calendar_drag_state();
-    }
-
-    async fn handle_calendar_date_click(&mut self, date: SimpleDate) -> Result<(), String> {
-        if let Some(item_index) = self.calendar_drag_item {
-            self.selected_item = item_index;
-            self.calendar_selected_date = Some(date);
-            self.calendar_visible_month = Some(start_of_month(date));
-            if self.calendar_drag_source_date != Some(date) {
-                self.move_item_to_calendar_date(item_index, date).await?;
-            }
-            self.clear_calendar_drag_state();
-            return Ok(());
-        }
-
-        if self.calendar_selected_date == Some(date) {
-            self.calendar_selected_date = None;
-            self.status = Some(tr("tui-help-calendar-2"));
-        } else {
-            self.calendar_selected_date = Some(date);
-            self.status = Some(tr("tui-help-calendar-3"));
-        }
-
-        self.calendar_visible_month = Some(start_of_month(date));
-        self.clear_calendar_drag_state();
-        Ok(())
-    }
-
-    fn calendar_clicked_empty_agenda(&self, calendar: &CalendarLayout, mouse: MouseEvent) -> bool {
-        let agenda_inner = calendar.agenda_area.inner(Margin {
-            vertical: 1,
-            horizontal: 1,
-        });
-
-        self.calendar_selected_date.is_some()
-            && rect_contains(agenda_inner, mouse.column, mouse.row)
-            && mouse.row.saturating_sub(agenda_inner.y) as usize >= calendar.agenda_lines.len()
     }
 
     async fn handle_editor_mouse(&mut self, mouse: MouseEvent, area: Rect) -> Result<(), String> {
@@ -5186,383 +5009,6 @@ impl App {
         self.load_link_previews_for_selected_item();
         Ok(())
     }
-
-    async fn move_item_to_calendar_date(
-        &mut self,
-        item_index: usize,
-        target_date: SimpleDate,
-    ) -> Result<(), String> {
-        let Some(item) = self.items.get(item_index).cloned() else {
-            return Ok(());
-        };
-        if item.due_date.as_deref().and_then(parse_iso_date) == Some(target_date) {
-            return Ok(());
-        }
-
-        let due_date = due_date_with_preserved_time(item.due_date.as_deref(), target_date);
-        self.update_item_due_date(item_index, due_date).await
-    }
-
-    async fn move_selected_item_calendar_hours(
-        &mut self,
-        delta_hours: i32,
-    ) -> Result<bool, String> {
-        if delta_hours == 0 || self.mode != ViewMode::Calendar {
-            return Ok(false);
-        }
-        let Some(item) = self.items.get(self.selected_item).cloned() else {
-            return Ok(false);
-        };
-
-        let fallback_date = self
-            .calendar_selected_date
-            .or_else(|| item.due_date.as_deref().and_then(parse_iso_date))
-            .unwrap_or_else(today_utc);
-        let due_date =
-            due_date_with_hour_delta(item.due_date.as_deref(), fallback_date, delta_hours);
-        if item.due_date.as_deref() == Some(due_date.as_str()) {
-            return Ok(false);
-        }
-
-        self.update_item_due_date(self.selected_item, due_date)
-            .await?;
-        Ok(true)
-    }
-
-    async fn update_item_due_date(
-        &mut self,
-        item_index: usize,
-        due_date: String,
-    ) -> Result<(), String> {
-        if !self.task_mutation_allowed() {
-            return Ok(());
-        }
-        let Some(item) = self.items.get(item_index).cloned() else {
-            return Ok(());
-        };
-        if item.due_date.as_deref() == Some(due_date.as_str()) {
-            return Ok(());
-        }
-
-        let span = crate::telemetry::TraceSpan::child("tui.calendar", "due_date_update");
-        span.set_tag("operation", "due_date_update");
-        span.set_tag("mode", "calendar");
-        let mut body = Map::new();
-        body.insert("due_date".to_string(), Value::String(due_date.clone()));
-        let updated_result: Result<ListItem, String> = self
-            .api
-            .put(&format!("/items/{}", item.id), &Value::Object(body))
-            .await;
-        span.set_status(updated_result.is_ok());
-        span.finish();
-        let updated = updated_result?;
-
-        if let Some(slot) = self.items.get_mut(item_index) {
-            *slot = updated;
-        }
-        self.selected_item = item_index;
-        if let Some(target_date) = parse_iso_date(&due_date) {
-            self.calendar_selected_date = Some(target_date);
-            self.calendar_visible_month = Some(start_of_month(target_date));
-        }
-        if let Some(list_id) = self.selected_list_id() {
-            self.items_cache.insert(list_id, self.items.clone());
-        }
-        self.invalidate_item_link_previews(item.id);
-        self.status = Some(tr("cli-item-updated"));
-        self.load_link_previews_for_selected_item();
-        Ok(())
-    }
-
-    fn calendar_layout(&self, area: Rect) -> CalendarLayout {
-        let inner = area.inner(Margin {
-            vertical: 1,
-            horizontal: 1,
-        });
-        let (month_area, agenda_area) = calendar_panel_layout(inner);
-        let visible_indices = self.visible_item_indices();
-        let month = self.calendar_month(&visible_indices);
-        let mut dated: BTreeMap<SimpleDate, Vec<usize>> = BTreeMap::new();
-        let mut undated = Vec::new();
-
-        for idx in visible_indices {
-            let item = &self.items[idx];
-            if let Some(date) = item.due_date.as_deref().and_then(parse_iso_date) {
-                if same_calendar_month(date, month) {
-                    dated.entry(date).or_default().push(idx);
-                }
-            } else {
-                undated.push(idx);
-            }
-        }
-
-        let mut month_lines = Vec::new();
-        let mut agenda_lines = Vec::new();
-        let mut date_hits = Vec::new();
-        let mut item_hits = Vec::new();
-        let title = format!(
-            "{}: {}",
-            tr("view-calendar"),
-            self.selected_list_display_name()
-        );
-
-        if inner.height == 0 || inner.width == 0 {
-            return CalendarLayout {
-                title,
-                month_title: format!("{:04}-{:02}", month.year, month.month),
-                agenda_title: tr("label-items"),
-                month_area,
-                agenda_area,
-                month_lines,
-                agenda_lines,
-                date_hits,
-                item_hits,
-            };
-        }
-
-        let selected_date_in_month = self
-            .calendar_selected_date
-            .filter(|date| same_calendar_month(*date, month));
-        let drag_target_date = self
-            .calendar_drag_target_date
-            .filter(|_| self.calendar_drag_started);
-
-        let month_inner = month_area.inner(Margin {
-            vertical: 1,
-            horizontal: 1,
-        });
-        if month_inner.width > 0 && month_inner.height > 0 {
-            let widths = calendar_cell_widths(month_inner.width.saturating_sub(6));
-            let today = today_utc();
-            month_lines.push(Line::styled(
-                calendar_row(["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"], &widths),
-                Style::default().add_modifier(Modifier::BOLD),
-            ));
-
-            let first_day = start_of_month(month);
-            let first_weekday = weekday_monday0(first_day.year, first_day.month, first_day.day);
-            let grid_start = shifted_date(first_day, -(first_weekday as i64));
-            let week_rows = month_inner.height.saturating_sub(1).min(6) as usize;
-
-            for week in 0..week_rows {
-                let mut day_cells = Vec::with_capacity(7);
-                let day_row_y = month_inner.y.saturating_add(month_lines.len() as u16);
-                let mut x = month_inner.x;
-
-                for (weekday, width) in widths.iter().enumerate() {
-                    let date = shifted_date(grid_start, (week * 7 + weekday) as i64);
-                    let in_month = same_calendar_month(date, month);
-                    let indexes: &[usize] = if in_month {
-                        dated.get(&date).map_or(&[][..], Vec::as_slice)
-                    } else {
-                        &[]
-                    };
-                    let selected_here = calendar_day_is_selected(
-                        date,
-                        selected_date_in_month,
-                        indexes.contains(&self.selected_item),
-                        drag_target_date,
-                    );
-
-                    day_cells.push(calendar_day_cell_label(
-                        date,
-                        in_month,
-                        indexes.len(),
-                        selected_here,
-                        date == today,
-                    ));
-
-                    if in_month {
-                        date_hits.push(CalendarDateHit {
-                            rect: Rect::new(x, day_row_y, *width, 1),
-                            date,
-                        });
-                        if let Some(item_index) = calendar_hit_item(indexes, self.selected_item) {
-                            item_hits.push(CalendarItemHit {
-                                rect: Rect::new(x, day_row_y, *width, 1),
-                                item_index,
-                            });
-                        }
-                    }
-
-                    x = x.saturating_add(width.saturating_add(1));
-                }
-
-                month_lines.push(Line::from(calendar_row(day_cells, &widths)));
-            }
-        }
-
-        if month_lines.is_empty() {
-            month_lines.push(Line::from(tr("output-no-items")));
-        }
-
-        let agenda_inner = agenda_area.inner(Margin {
-            vertical: 1,
-            horizontal: 1,
-        });
-        if agenda_inner.width > 0 && agenda_inner.height > 0 {
-            let agenda =
-                self.calendar_agenda_entries(&dated, &undated, month, agenda_inner.height as usize);
-            for (row, (text, item_index)) in agenda.into_iter().enumerate() {
-                let y = agenda_inner.y.saturating_add(row as u16);
-                agenda_lines.push(Line::from(fit_cell(&text, agenda_inner.width as usize)));
-                if let Some(item_index) = item_index {
-                    item_hits.push(CalendarItemHit {
-                        rect: Rect::new(agenda_inner.x, y, agenda_inner.width, 1),
-                        item_index,
-                    });
-                }
-            }
-        }
-
-        if agenda_lines.is_empty() {
-            agenda_lines.push(Line::from(tr("output-no-items")));
-        }
-
-        let month_title = format!("{:04}-{:02}", month.year, month.month);
-        let agenda_title = selected_date_in_month.map_or_else(
-            || format!("{} {:04}-{:02}", tr("label-items"), month.year, month.month),
-            |date| format!("{} {}", tr("label-items"), format_iso_date(date)),
-        );
-
-        CalendarLayout {
-            title,
-            month_title,
-            agenda_title,
-            month_area,
-            agenda_area,
-            month_lines,
-            agenda_lines,
-            date_hits,
-            item_hits,
-        }
-    }
-
-    fn calendar_agenda_entries(
-        &self,
-        dated: &BTreeMap<SimpleDate, Vec<usize>>,
-        undated: &[usize],
-        month: SimpleDate,
-        max_rows: usize,
-    ) -> Vec<(String, Option<usize>)> {
-        if max_rows == 0 {
-            return Vec::new();
-        }
-
-        let selected_date = self
-            .calendar_selected_date
-            .filter(|date| same_calendar_month(*date, month));
-
-        let mut out = Vec::new();
-        match selected_date {
-            Some(date) => {
-                out.push((
-                    tr_args(
-                        "tui-calendar-selected-date",
-                        &[("date", format_iso_date(date))],
-                    ),
-                    None,
-                ));
-                if let Some(indexes) = dated.get(&date) {
-                    push_calendar_agenda_items(
-                        &mut out,
-                        indexes,
-                        &self.items,
-                        self.selected_item,
-                        max_rows,
-                    );
-                }
-            }
-            None => push_calendar_month_agenda_entries(
-                &mut out,
-                dated,
-                undated,
-                &self.items,
-                self.selected_item,
-                max_rows,
-            ),
-        }
-
-        if out.is_empty() {
-            out.push((tr("output-no-items"), None));
-        }
-        out.truncate(max_rows);
-        out
-    }
-
-    fn calendar_month(&self, visible_indices: &[usize]) -> SimpleDate {
-        if let Some(date) = self.calendar_visible_month {
-            return start_of_month(date);
-        }
-
-        if let Some(date) = self.calendar_selected_date {
-            return start_of_month(date);
-        }
-
-        if let Some(date) = self
-            .selected_item()
-            .and_then(|item| item.due_date.as_deref())
-            .and_then(parse_iso_date)
-        {
-            return start_of_month(date);
-        }
-
-        for idx in visible_indices {
-            if let Some(date) = self.items[*idx]
-                .due_date
-                .as_deref()
-                .and_then(parse_iso_date)
-            {
-                return start_of_month(date);
-            }
-        }
-
-        let today = today_utc();
-        start_of_month(today)
-    }
-}
-
-fn calendar_panel_layout(area: Rect) -> (Rect, Rect) {
-    if area.width >= 72 && area.height >= 10 {
-        let chunks = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
-            .split(area);
-        return (chunks[0], chunks[1]);
-    }
-
-    let month_height = area.height.saturating_sub(5).clamp(4, 9);
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(month_height), Constraint::Min(3)])
-        .split(area);
-    (chunks[0], chunks[1])
-}
-
-fn calendar_day_cell_label(
-    date: SimpleDate,
-    in_month: bool,
-    item_count: usize,
-    selected: bool,
-    is_today: bool,
-) -> String {
-    if !in_month {
-        return format!("({:02})", date.day);
-    }
-
-    let marker = match item_count {
-        0 => ' ',
-        1..=9 => char::from_digit(item_count as u32, 10).unwrap_or('+'),
-        _ => '+',
-    };
-
-    if selected {
-        format!("[{:02}{marker}]", date.day)
-    } else if is_today {
-        format!("*{:02}{marker}", date.day)
-    } else {
-        format!(" {:02}{marker}", date.day)
-    }
 }
 
 fn parse_iso_date(raw: &str) -> Option<SimpleDate> {
@@ -5629,30 +5075,6 @@ fn due_date_localized_text_allowed(value: &str) -> bool {
         })
 }
 
-fn due_date_time_suffix(raw: &str) -> Option<&str> {
-    if raw.len() <= 10 {
-        return None;
-    }
-    let suffix = raw.get(10..)?;
-    if suffix.starts_with('T') || suffix.starts_with(' ') {
-        Some(suffix)
-    } else {
-        None
-    }
-}
-
-fn due_date_with_preserved_time(
-    existing_due_date: Option<&str>,
-    target_date: SimpleDate,
-) -> String {
-    let base = format_iso_date(target_date);
-    if let Some(suffix) = existing_due_date.and_then(due_date_time_suffix) {
-        format!("{base}{suffix}")
-    } else {
-        base
-    }
-}
-
 fn parse_due_time(raw: &str) -> Option<(u32, u32)> {
     let bytes = raw.as_bytes();
     if bytes.get(10).copied()? != b'T' && bytes.get(10).copied()? != b' ' {
@@ -5667,29 +5089,6 @@ fn parse_due_time(raw: &str) -> Option<(u32, u32)> {
         return None;
     }
     Some((hour, minute))
-}
-
-fn due_date_with_hour_delta(
-    existing_due_date: Option<&str>,
-    fallback_date: SimpleDate,
-    delta_hours: i32,
-) -> String {
-    let mut date = existing_due_date
-        .and_then(parse_iso_date)
-        .unwrap_or(fallback_date);
-    let (hour, minute) = existing_due_date.and_then(parse_due_time).unwrap_or((9, 0));
-    let mut next_hour = hour as i32 + delta_hours;
-
-    while next_hour < 0 {
-        date = shifted_date(date, -1);
-        next_hour += 24;
-    }
-    while next_hour >= 24 {
-        date = shifted_date(date, 1);
-        next_hour -= 24;
-    }
-
-    format!("{}T{:02}:{:02}", format_iso_date(date), next_hour, minute)
 }
 
 fn format_iso_date(date: SimpleDate) -> String {
@@ -5773,48 +5172,6 @@ fn today_utc() -> SimpleDate {
     civil_from_days(days)
 }
 
-fn calendar_cell_widths(width: u16) -> [u16; 7] {
-    if width == 0 {
-        return [0; 7];
-    }
-    let base = width / 7;
-    let mut widths = [base; 7];
-    let used = base.saturating_mul(7);
-    let mut rest = width.saturating_sub(used);
-    let mut index = 0;
-    while rest > 0 && index < widths.len() {
-        widths[index] = widths[index].saturating_add(1);
-        rest -= 1;
-        index += 1;
-    }
-    widths
-}
-
-fn calendar_row<I, S>(cells: I, widths: &[u16; 7]) -> String
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<str>,
-{
-    cells
-        .into_iter()
-        .zip(widths.iter())
-        .map(|(cell, width)| fit_cell(cell.as_ref(), *width as usize))
-        .collect::<Vec<_>>()
-        .join("│")
-}
-
-fn fit_cell(value: &str, width: usize) -> String {
-    if width == 0 {
-        return String::default();
-    }
-    let mut text: String = value.chars().take(width).collect();
-    let len = text.chars().count();
-    if len < width {
-        text.push_str(&" ".repeat(width - len));
-    }
-    text
-}
-
 #[cfg(test)]
 fn wrap_plain_row(first_prefix: &str, next_prefix: &str, value: &str, width: usize) -> Vec<String> {
     if width == 0 {
@@ -5869,165 +5226,6 @@ fn visible_item_at_wrapped_row(
         row += height;
     }
     None
-}
-
-fn calendar_hit_item(indexes: &[usize], selected_item: usize) -> Option<usize> {
-    indexes
-        .iter()
-        .copied()
-        .find(|idx| *idx == selected_item)
-        .or_else(|| indexes.first().copied())
-}
-
-fn same_calendar_month(date: SimpleDate, month: SimpleDate) -> bool {
-    date.year == month.year && date.month == month.month
-}
-
-fn calendar_day_is_selected(
-    date: SimpleDate,
-    selected_date: Option<SimpleDate>,
-    selected_item_on_day: bool,
-    drag_target_date: Option<SimpleDate>,
-) -> bool {
-    drag_target_date == Some(date)
-        || selected_date == Some(date)
-        || (selected_date.is_none() && selected_item_on_day)
-}
-
-fn calendar_date_at(layout: &CalendarLayout, column: u16, row: u16) -> Option<SimpleDate> {
-    layout
-        .date_hits
-        .iter()
-        .find(|hit| rect_contains(hit.rect, column, row))
-        .map(|hit| hit.date)
-}
-
-fn calendar_pointer_date(
-    area: Rect,
-    column: u16,
-    row: u16,
-    month: SimpleDate,
-) -> Option<SimpleDate> {
-    let inner = area.inner(Margin {
-        vertical: 1,
-        horizontal: 1,
-    });
-    if inner.width == 0 || inner.height == 0 {
-        return None;
-    }
-
-    let (month_area, _) = calendar_panel_layout(inner);
-    let month_inner = month_area.inner(Margin {
-        vertical: 1,
-        horizontal: 1,
-    });
-    if month_inner.width == 0 || month_inner.height == 0 {
-        return None;
-    }
-
-    let day_rows_start = month_inner.y.saturating_add(1);
-    let week_rows = month_inner.height.saturating_sub(1).min(6);
-    if week_rows == 0 || row < day_rows_start || row >= day_rows_start.saturating_add(week_rows) {
-        return None;
-    }
-
-    let widths = calendar_cell_widths(month_inner.width.saturating_sub(6));
-    let mut x = month_inner.x;
-    let mut weekday_index = None;
-    for (idx, width) in widths.iter().enumerate() {
-        if *width > 0 && column >= x && column < x.saturating_add(*width) {
-            weekday_index = Some(idx);
-            break;
-        }
-
-        x = x.saturating_add(*width);
-        if idx + 1 < widths.len() {
-            if column == x {
-                return None;
-            }
-            x = x.saturating_add(1);
-        }
-    }
-
-    let weekday_index = weekday_index?;
-    let week_index = row.saturating_sub(day_rows_start) as usize;
-    let first_day = start_of_month(month);
-    let first_weekday = weekday_monday0(first_day.year, first_day.month, first_day.day);
-    let grid_start = shifted_date(first_day, -(first_weekday as i64));
-    let date = shifted_date(grid_start, (week_index * 7 + weekday_index) as i64);
-    same_calendar_month(date, month).then_some(date)
-}
-
-fn calendar_item_at(layout: &CalendarLayout, column: u16, row: u16) -> Option<usize> {
-    layout
-        .item_hits
-        .iter()
-        .find(|hit| rect_contains(hit.rect, column, row))
-        .map(|hit| hit.item_index)
-}
-
-fn push_calendar_agenda_items(
-    out: &mut Vec<(String, Option<usize>)>,
-    indexes: &[usize],
-    items: &[ListItem],
-    selected_item: usize,
-    max_rows: usize,
-) {
-    let available = max_rows.saturating_sub(out.len());
-    if available == 0 {
-        return;
-    }
-    let visible_items = available.saturating_sub(1).clamp(1, indexes.len());
-    for item_index in indexes.iter().copied().take(visible_items) {
-        let marker = if item_index == selected_item {
-            ">"
-        } else {
-            " "
-        };
-        out.push((
-            format!("{marker} {}", item_short_text(&items[item_index])),
-            Some(item_index),
-        ));
-    }
-    let remaining = indexes.len().saturating_sub(visible_items);
-    if remaining > 0 && out.len() < max_rows {
-        out.push((
-            tr_args("tui-calendar-more", &[("count", remaining.to_string())]),
-            None,
-        ));
-    }
-}
-
-fn push_calendar_month_agenda_entries(
-    out: &mut Vec<(String, Option<usize>)>,
-    dated: &BTreeMap<SimpleDate, Vec<usize>>,
-    undated: &[usize],
-    items: &[ListItem],
-    selected_item: usize,
-    max_rows: usize,
-) {
-    if max_rows == 0 {
-        return;
-    }
-
-    for (date, indexes) in dated {
-        if out.len() >= max_rows {
-            return;
-        }
-        out.push((format_iso_date(*date), None));
-        push_calendar_agenda_items(out, indexes, items, selected_item, max_rows);
-    }
-
-    if !undated.is_empty() && out.len() < max_rows {
-        out.push((
-            tr_args(
-                "tui-calendar-undated",
-                &[("count", undated.len().to_string())],
-            ),
-            None,
-        ));
-        push_calendar_agenda_items(out, undated, items, selected_item, max_rows);
-    }
 }
 
 fn editor_field_value(editor: &EditorState, field: EditorField) -> &String {
@@ -6539,6 +5737,7 @@ fn draw_ui(frame: &mut Frame<'_>, app: &mut App) {
         return;
     }
     app.last_terminal_width = frame.area().width;
+    app.last_terminal_height = frame.area().height;
     if app.last_terminal_width < 88 && app.focus == FocusPane::Lists {
         app.mode = ViewMode::Lists;
     } else if app.last_terminal_width >= 88 && app.mode == ViewMode::Lists {
@@ -6577,7 +5776,7 @@ fn draw_ui(frame: &mut Frame<'_>, app: &mut App) {
             }
             ViewMode::Calendar => {
                 let areas = selected_detail_layout(layout.content);
-                draw_calendar_mode(frame, app, areas[0]);
+                app.draw_calendar(frame, areas[0]);
                 draw_item_detail(frame, app, areas[1]);
             }
         }
@@ -6617,6 +5816,7 @@ fn draw_dialog_overlays(frame: &mut Frame<'_>, app: &mut App) {
     if app.show_help {
         draw_help_overlay(frame, app.help_scroll);
     }
+    app.draw_calendar_series_move(frame);
 }
 
 fn selected_detail_layout(area: Rect) -> std::rc::Rc<[Rect]> {
@@ -7865,77 +7065,6 @@ fn draw_kanban_mode(frame: &mut Frame<'_>, app: &App, area: Rect) {
             )
             .wrap(Wrap { trim: true });
         frame.render_widget(widget, *chunk);
-    }
-}
-
-fn draw_calendar_mode(frame: &mut Frame<'_>, app: &App, area: Rect) {
-    if app.items.is_empty() {
-        draw_item_placeholder(frame, app, area, tr("view-calendar"));
-        return;
-    }
-
-    let CalendarLayout {
-        title,
-        month_title,
-        agenda_title,
-        month_area,
-        agenda_area,
-        month_lines,
-        agenda_lines,
-        ..
-    } = app.calendar_layout(area);
-    let border_style = if app.focus == FocusPane::Items {
-        Style::default().fg(ACCENT)
-    } else {
-        Style::default().fg(PANEL_BORDER)
-    };
-    let calendar_dragging = app.calendar_drag_started && app.calendar_drag_item.is_some();
-    let month_border_style = if calendar_dragging && app.calendar_drag_target_date.is_some() {
-        Style::default()
-            .fg(DRAG_TARGET_COLOR)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default()
-    };
-    let agenda_border_style = if calendar_dragging && app.calendar_drag_target_date.is_none() {
-        Style::default()
-            .fg(DRAG_TARGET_COLOR)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default()
-    };
-    frame.render_widget(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(title)
-            .border_style(border_style),
-        area,
-    );
-
-    if month_area.width >= 2 && month_area.height >= 2 {
-        frame.render_widget(
-            Paragraph::new(month_lines).block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(month_border_style)
-                    .title(month_title),
-            ),
-            month_area,
-        );
-    }
-
-    if agenda_area.width >= 2 && agenda_area.height >= 2 {
-        frame.render_widget(
-            Paragraph::new(agenda_lines)
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .border_style(agenda_border_style)
-                        .title(agenda_title),
-                )
-                .wrap(Wrap { trim: true }),
-            agenda_area,
-        );
     }
 }
 
@@ -9265,14 +8394,6 @@ fn decode_html_entity(entity: &str) -> Option<char> {
     }
 }
 
-fn item_short_text(item: &ListItem) -> String {
-    let mut out = item.text.clone();
-    if has_image(item) {
-        out.push_str(" [img]");
-    }
-    out
-}
-
 fn sort_lists_for_tui(lists: &mut [ShoppingList]) {
     lists.sort_by(compare_lists_for_tui);
 }
@@ -9994,6 +9115,10 @@ mod existing_tests {
             health_goal: None,
             health_last_value: None,
             health_last_sync_at: None,
+            revision: None,
+            end_date: None,
+            end_time: None,
+            duration_minutes: None,
         }
     }
 
@@ -12093,42 +11218,6 @@ mod existing_tests {
         assert!(requests.await.unwrap().is_empty());
     }
 
-    #[kramli_test_macros::tokio_test]
-    async fn calendar_ctrl_arrow_shifts_due_hours() {
-        let (api, requests) = api_with_responses(vec![serde_json::json!({
-            "id": 1,
-            "list_id": 1,
-            "text": "Scheduled",
-            "is_done": false,
-            "due_date": "2026-07-15T08:00"
-        })
-        .to_string()])
-        .await;
-        let mut app = App::new(api);
-        app.mode = ViewMode::Calendar;
-        app.lists = vec![test_list()];
-        app.items = vec![sample_item(1, "Scheduled")];
-        app.items[0].due_date = Some("2026-07-15T09:00".to_string());
-        app.selected_item = 0;
-        app.comments_cache.insert(1, Vec::new());
-        app.calendar_selected_date = Some(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 15,
-        });
-
-        let changed = app
-            .move_calendar_selection_by_key(KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL), -1)
-            .await
-            .unwrap();
-        assert!(changed);
-        assert_eq!(app.items[0].due_date.as_deref(), Some("2026-07-15T08:00"));
-        assert_eq!(app.status, Some(tr("cli-item-updated")));
-
-        let requests = requests.await.expect("test server should finish");
-        assert_eq!(requests, vec!["PUT /api/items/1 HTTP/1.1"]);
-    }
-
     fn test_attachment(id: i64, filename: Option<&str>, mime_type: Option<&str>) -> Attachment {
         Attachment {
             id,
@@ -12373,118 +11462,6 @@ mod existing_tests {
     }
 
     #[kramli_test_macros::test]
-    fn render_helpers_cover_kanban_calendar_drag_and_editor_variants() {
-        let mut app = test_app();
-        app.beta_consent_pending = false;
-        app.lists = vec![test_list()];
-        app.lists[0].states = Some(vec![
-            ApiListState {
-                name: Some("Inbox".to_string()),
-                color: None,
-                is_done: Some(false),
-            },
-            ApiListState {
-                name: Some("Doing".to_string()),
-                color: None,
-                is_done: Some(false),
-            },
-            ApiListState {
-                name: Some("Review".to_string()),
-                color: None,
-                is_done: Some(false),
-            },
-            ApiListState {
-                name: Some("Blocked".to_string()),
-                color: None,
-                is_done: Some(false),
-            },
-            ApiListState {
-                name: Some("Done".to_string()),
-                color: None,
-                is_done: Some(true),
-            },
-        ]);
-        app.items = (0..24)
-            .map(|index| {
-                let mut item = sample_item(index + 1, &format!("Task {index}"));
-                item.progress = Some(if index % 2 == 0 {
-                    "Review".to_string()
-                } else {
-                    "Doing".to_string()
-                });
-                item
-            })
-            .collect();
-        app.selected_item = 18;
-        app.mode = ViewMode::Kanban;
-        app.focus = FocusPane::Items;
-        app.kanban_drag_item = Some(3);
-        app.kanban_drag_started = true;
-        app.kanban_drag_target_column = Some(2);
-
-        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(48, 12)).unwrap();
-        terminal.draw(|frame| draw_ui(frame, &mut app)).unwrap();
-
-        app.mode = ViewMode::Calendar;
-        app.calendar_selected_date = Some(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 15,
-        });
-        app.calendar_drag_item = Some(0);
-        app.calendar_drag_started = true;
-        app.calendar_drag_target_date = Some(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 16,
-        });
-        terminal.draw(|frame| draw_ui(frame, &mut app)).unwrap();
-
-        app.calendar_drag_target_date = None;
-        terminal.draw(|frame| draw_ui(frame, &mut app)).unwrap();
-
-        fn editor_for_mode(mode: EditorMode) -> EditorState {
-            EditorState {
-                mode,
-                item_id: Some(1),
-                text: "Alpha".to_string(),
-                due_date: "2026-07-15".to_string(),
-                due_time: "09:00".to_string(),
-                planned_date: "2026-07-14".to_string(),
-                planned_time: "18:00".to_string(),
-                reminder: "on".to_string(),
-                reminder_time: "08:30".to_string(),
-                reminder_offsets: "30".to_string(),
-                travel_time_minutes: "15".to_string(),
-                priority: "high".to_string(),
-                tags: "x,y".to_string(),
-                progress: "Review".to_string(),
-                habit: String::default(),
-                health_metric: String::default(),
-                health_threshold: String::default(),
-                health_workout_type: String::default(),
-                notes: "note".to_string(),
-                active_field: EditorField::Progress,
-                ..EditorState::blank(EditorMode::Edit, Some(1))
-            }
-        }
-
-        app.mode = ViewMode::List;
-        app.calendar_drag_item = None;
-        app.calendar_drag_started = false;
-        app.editor = Some(editor_for_mode(EditorMode::Create));
-        terminal.draw(|frame| draw_ui(frame, &mut app)).unwrap();
-
-        app.editor = Some(editor_for_mode(EditorMode::Edit));
-        terminal.draw(|frame| draw_ui(frame, &mut app)).unwrap();
-
-        let mut comment_editor = editor_for_mode(EditorMode::Comment);
-        comment_editor.active_field = EditorField::Text;
-        app.editor = Some(comment_editor);
-        terminal.draw(|frame| draw_ui(frame, &mut app)).unwrap();
-    }
-
-    #[kramli_test_macros::test]
     fn footer_action_metadata_covers_shortcuts_labels_and_env_names() {
         let actions = [
             FooterAction::Add,
@@ -12606,80 +11583,6 @@ mod existing_tests {
         );
         assert_eq!(app.items.len(), 2);
         assert_eq!(app.selected_item, 1);
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn move_helpers_cover_kanban_and_calendar_update_paths() {
-        let (api, requests) = api_with_responses(vec![
-            serde_json::json!({
-                "id": 1,
-                "list_id": 1,
-                "text": "Alpha",
-                "is_done": false,
-                "progress": "Done"
-            })
-            .to_string(),
-            serde_json::json!({
-                "id": 1,
-                "list_id": 1,
-                "text": "Alpha",
-                "is_done": true,
-                "progress": "Done"
-            })
-            .to_string(),
-            serde_json::json!({
-                "id": 1,
-                "list_id": 1,
-                "text": "Alpha",
-                "is_done": true,
-                "progress": "Done",
-                "due_date": "2026-09-10"
-            })
-            .to_string(),
-        ])
-        .await;
-        let mut app = App::new(api);
-        app.mode = ViewMode::List;
-        app.lists = vec![test_list()];
-        app.lists[0].states = Some(vec![
-            ApiListState {
-                name: Some("Inbox".to_string()),
-                color: None,
-                is_done: Some(false),
-            },
-            ApiListState {
-                name: Some("Done".to_string()),
-                color: None,
-                is_done: Some(true),
-            },
-        ]);
-        app.items = vec![sample_item(1, "Alpha")];
-        app.items[0].progress = Some("Inbox".to_string());
-        app.items[0].is_done = Some(false);
-        app.comments_cache.insert(1, Vec::new());
-
-        app.move_item_to_kanban_column(0, 1).await.unwrap();
-        assert_eq!(app.items[0].is_done, Some(true));
-        assert_eq!(app.items[0].progress.as_deref(), Some("Done"));
-
-        app.update_item_due_date(0, "2026-09-10".to_string())
-            .await
-            .unwrap();
-        assert_eq!(app.calendar_selected_date.map(|date| date.day), Some(10));
-        assert!(app.calendar_visible_month.is_some());
-
-        let requests = requests.await.expect("test server should finish");
-        assert_eq!(
-            requests
-                .iter()
-                .map(|request| request.lines().next().unwrap_or_default().to_string())
-                .collect::<Vec<_>>(),
-            vec![
-                "PUT /api/items/1 HTTP/1.1",
-                "PATCH /api/items/1/done HTTP/1.1",
-                "PUT /api/items/1 HTTP/1.1"
-            ]
-        );
     }
 
     #[kramli_test_macros::tokio_test]
@@ -12971,89 +11874,6 @@ mod existing_tests {
         let backend = CrosstermBackend::new(io::stdout());
         let mut terminal = Terminal::new(backend).expect("stdout terminal should construct");
         let _ = restore_terminal(&mut terminal);
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn calendar_drag_helpers_cover_started_and_date_click_paths() {
-        let responses = vec![
-            serde_json::json!({"id": 1, "list_id": 1, "text": "Milk", "is_done": false, "due_date": "2026-07-11"})
-                .to_string(),
-            serde_json::json!({"id": 1, "list_id": 1, "text": "Milk", "is_done": false, "due_date": "2026-07-12"})
-                .to_string(),
-        ];
-        let (api, requests) = api_with_responses(responses).await;
-        let mut app = App::new(api);
-        app.lists = vec![test_list()];
-        let mut item = sample_item(1, "Milk");
-        item.due_date = Some("2026-07-10".to_string());
-        app.items = vec![item];
-        app.selected_item = 0;
-
-        app.start_calendar_item_drag(0);
-        assert_eq!(app.calendar_drag_item, Some(0));
-
-        app.calendar_drag_item = Some(0);
-        app.calendar_drag_source_date = Some(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 10,
-        });
-        app.calendar_drag_started = true;
-        app.calendar_drag_target_date = Some(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 11,
-        });
-        app.finish_started_calendar_drag(
-            Rect::new(0, 0, 60, 20),
-            mouse(MouseEventKind::Up(MouseButton::Left), 0, 0),
-        )
-        .await
-        .expect("started drag should move item when target date differs");
-        assert_eq!(app.calendar_selected_date.map(|date| date.day), Some(11));
-
-        app.calendar_drag_item = Some(0);
-        app.calendar_drag_started = false;
-        app.finish_calendar_drag(
-            Rect::new(0, 0, 60, 20),
-            mouse(MouseEventKind::Up(MouseButton::Left), 0, 0),
-        )
-        .await
-        .expect("non-started drag should only update status");
-        assert_eq!(
-            app.status.as_deref(),
-            Some(tr("tui-help-calendar-3").as_str())
-        );
-
-        app.calendar_drag_item = Some(0);
-        app.calendar_drag_source_date = Some(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 11,
-        });
-        app.handle_calendar_date_click(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 12,
-        })
-        .await
-        .expect("calendar date click should move dragged item");
-        assert_eq!(app.calendar_selected_date.map(|date| date.day), Some(12));
-
-        app.handle_calendar_date_click(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 12,
-        })
-        .await
-        .expect("calendar date click should toggle selected date");
-        assert!(app.calendar_selected_date.is_none());
-
-        let requests = requests.await.expect("test server should finish");
-        assert_eq!(
-            requests,
-            vec!["PUT /api/items/1 HTTP/1.1", "PUT /api/items/1 HTTP/1.1"]
-        );
     }
 
     #[kramli_test_macros::tokio_test]
@@ -13351,6 +12171,7 @@ mod existing_tests {
                     Some("Ada".to_string()),
                     vec![requested, first],
                     BTreeMap::from([(2, vec![item])]),
+                    BTreeMap::new(),
                 )
                 .save()
                 .expect("write cache fixture");
@@ -13707,39 +12528,6 @@ mod existing_tests {
         assert_eq!(scroll_to_visible(2, 3, 4), 2);
     }
 
-    #[kramli_test_macros::test]
-    fn calendar_layout_helpers_cover_empty_and_agenda_branches() {
-        let mut app = test_app();
-        app.lists = vec![test_list()];
-        app.items = vec![sample_item(1, "No date")];
-        app.calendar_visible_month = Some(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 1,
-        });
-
-        let tiny = app.calendar_layout(Rect::new(0, 0, 1, 1));
-        assert!(tiny.month_lines.is_empty());
-        assert!(tiny.agenda_lines.is_empty());
-
-        let dated = BTreeMap::new();
-        let selected_date = SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 20,
-        };
-        app.calendar_selected_date = Some(selected_date);
-        assert!(app
-            .calendar_agenda_entries(&dated, &[], selected_date, 0)
-            .is_empty());
-        let selected_empty = app.calendar_agenda_entries(&dated, &[], selected_date, 4);
-        assert!(selected_empty[0].0.contains("2026-07-20"));
-
-        app.calendar_selected_date = None;
-        let month_empty = app.calendar_agenda_entries(&dated, &[], selected_date, 4);
-        assert!(!month_empty.is_empty());
-    }
-
     #[kramli_test_macros::tokio_test]
     async fn app_navigation_helpers_update_mode_focus_and_selection() {
         let mut app = test_app();
@@ -13769,7 +12557,7 @@ mod existing_tests {
             .await
             .unwrap();
         assert_eq!(app.mode, ViewMode::Calendar);
-        app.calendar_selected_date = Some(SimpleDate {
+        app.calendar_view.selected_date = Some(SimpleDate {
             year: 2026,
             month: 7,
             day: 20,
@@ -13780,12 +12568,14 @@ mod existing_tests {
         app.handle_navigation_key(KeyEvent::new(KeyCode::Right, KeyModifiers::empty()))
             .await
             .unwrap();
-        assert!(app.calendar_selected_date.is_some());
+        assert!(app.calendar_view.selected_date.is_some());
 
+        app.calendar_view.selected_event_id = Some("event:1".into());
         app.handle_navigation_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()))
             .await
             .unwrap();
-        assert!(app.calendar_selected_date.is_none());
+        assert!(app.calendar_view.selected_event_id.is_none());
+        assert!(app.calendar_view.selected_date.is_some());
 
         app.focus = FocusPane::Lists;
         let (list_changed, _) = app
@@ -13794,76 +12584,6 @@ mod existing_tests {
             .unwrap();
         assert!(list_changed);
         assert_eq!(app.focus, FocusPane::Items);
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn app_state_helpers_cover_calendar_scroll_and_comment_branches() {
-        let mut app = test_app();
-        app.lists = vec![test_list()];
-        app.items = vec![sample_item(1, "Alpha"), sample_item(2, "Beta")];
-        app.items[1].due_date = Some("2026-07-21".to_string());
-        app.item_filter = "beta".to_string();
-        assert_eq!(app.visible_item_indices(), vec![1]);
-        assert_eq!(
-            app.default_calendar_date(),
-            SimpleDate {
-                year: 2026,
-                month: 7,
-                day: 21
-            }
-        );
-
-        app.calendar_selected_date = Some(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 1,
-        });
-        app.item_filter.clear();
-        app.move_calendar_date_selection(20);
-        assert_eq!(app.selected_item, 1);
-        assert_eq!(
-            app.calendar_visible_month,
-            Some(SimpleDate {
-                year: 2026,
-                month: 7,
-                day: 1
-            })
-        );
-        app.move_calendar_month_selection(1);
-        assert_eq!(
-            app.calendar_visible_month,
-            Some(SimpleDate {
-                year: 2026,
-                month: 8,
-                day: 1
-            })
-        );
-
-        let mut no_item_app = test_app();
-        no_item_app.load_comments_for_selected_item();
-        assert!(no_item_app.comments_cache.is_empty());
-        app.comments_cache.insert(1, Vec::new());
-        app.selected_item = 0;
-        app.load_comments_for_selected_item();
-        assert!(app.comments_cache.contains_key(&1));
-
-        app.focus = FocusPane::Lists;
-        app.lists
-            .push(test_shopping_list(2, "Second", None, None, None, false));
-        app.items_cache.insert(2, vec![sample_item(3, "Cached")]);
-        app.scroll_active(1);
-        assert_eq!(app.selected_list, 1);
-
-        app.focus = FocusPane::Items;
-        app.mode = ViewMode::Kanban;
-        app.selected_item = 0;
-        app.scroll_active(1);
-        assert_eq!(app.selected_item, 0);
-
-        app.mode = ViewMode::List;
-        app.item_filter = "missing".to_string();
-        app.scroll_active(1);
-        assert_eq!(app.selected_item, 0);
     }
 
     #[kramli_test_macros::tokio_test]
@@ -14341,24 +13061,26 @@ mod existing_tests {
 
         app.switch_mode(ViewMode::Calendar);
         assert_eq!(app.mode, ViewMode::Calendar);
-        assert!(app.calendar_selected_date.is_some());
+        assert!(app.calendar_view.selected_date.is_some());
 
-        let month_before = app.calendar_visible_month;
+        let month_before = app.calendar_view.visible_month;
         app.focus = FocusPane::Lists;
         app.move_month_if_calendar_items(1);
-        assert_eq!(app.calendar_visible_month, month_before);
+        assert_eq!(app.calendar_view.visible_month, month_before);
 
         app.focus = FocusPane::Items;
-        app.move_month_if_calendar_items(1);
-        assert_ne!(app.calendar_visible_month, month_before);
+        app.move_calendar_month_selection(1);
+        assert_eq!(app.calendar_view.visible_month, month_before);
+        app.move_calendar_date_selection(30);
+        assert_ne!(app.calendar_view.visible_month, month_before);
 
         app.focus = FocusPane::Lists;
         app.move_horizontal_or_focus(1, FocusPane::Items);
         assert_eq!(app.focus, FocusPane::Items);
 
-        let date_before = app.calendar_selected_date;
+        let date_before = app.calendar_view.selected_date;
         app.move_horizontal_or_focus(1, FocusPane::Lists);
-        assert_ne!(app.calendar_selected_date, date_before);
+        assert_ne!(app.calendar_view.selected_date, date_before);
 
         let mut list_changed = false;
         let mut item_changed = false;
@@ -14378,7 +13100,7 @@ mod existing_tests {
         assert!(app.move_visible_list_selection(1));
 
         app.mode = ViewMode::Calendar;
-        app.calendar_selected_date = Some(SimpleDate {
+        app.calendar_view.selected_date = Some(SimpleDate {
             year: 2026,
             month: 7,
             day: 2,
@@ -14402,7 +13124,7 @@ mod existing_tests {
 
         app.mode = ViewMode::Calendar;
         app.focus = FocusPane::Items;
-        app.calendar_selected_date = Some(SimpleDate {
+        app.calendar_view.selected_date = Some(SimpleDate {
             year: 2026,
             month: 7,
             day: 3,
@@ -14410,25 +13132,26 @@ mod existing_tests {
         assert!(!app
             .handle_enter_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL))
             .unwrap());
-        assert!(app.editor.is_some());
-        app.editor = None;
+        assert!(app.editor.is_none());
+        assert_eq!(app.status, Some(tr("calendar-no-events")));
 
         assert!(!app
             .handle_enter_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()))
             .unwrap());
-        assert!(app.editor.is_some());
-        app.editor = None;
+        assert_eq!(
+            app.editor.as_ref().map(|editor| editor.mode),
+            Some(EditorMode::Create)
+        );
 
-        app.calendar_drag_item = Some(0);
+        app.calendar_view.last_click = Some(("event:1".into(), Instant::now()));
+        app.calendar_view.selected_event_id = Some("event:1".into());
         app.handle_escape_key();
-        assert!(app.calendar_drag_item.is_none());
-        app.calendar_selected_date = Some(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 3,
-        });
-        app.handle_escape_key();
-        assert!(app.calendar_selected_date.is_none());
+        assert!(app.calendar_view.last_click.is_none());
+        assert!(app.calendar_view.selected_event_id.is_none());
+        assert_eq!(
+            app.calendar_view.selected_date.map(|date| date.day),
+            Some(3)
+        );
 
         app.item_filter = "missing".to_string();
         assert!(!app.select_visible_edge_item(true));
@@ -14442,7 +13165,7 @@ mod existing_tests {
         app.lists.clear();
         app.items.clear();
         app.apply_key_change_effects(true, false);
-        assert!(app.calendar_selected_date.is_none());
+        assert!(app.calendar_view.selected_date.is_some());
 
         app.lists = vec![test_list()];
         app.items = vec![sample_item(5, "Five")];
@@ -14453,7 +13176,7 @@ mod existing_tests {
 
         app.mode = ViewMode::Calendar;
         app.apply_key_change_effects(false, true);
-        assert!(app.calendar_selected_date.is_some());
+        assert!(app.calendar_view.selected_date.is_some());
 
         app.show_help = true;
         app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::empty()))
@@ -14853,7 +13576,7 @@ mod existing_tests {
 
         app.mode = ViewMode::Calendar;
         app.focus = FocusPane::Items;
-        app.calendar_selected_date = Some(SimpleDate {
+        app.calendar_view.selected_date = Some(SimpleDate {
             year: 2026,
             month: 7,
             day: 20,
@@ -14867,14 +13590,16 @@ mod existing_tests {
         app.handle_navigation_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL))
             .await
             .unwrap();
-        assert!(app.editor.is_some());
-        app.editor = None;
+        assert!(app.editor.is_none());
+        assert_eq!(app.status, Some(tr("calendar-no-events")));
 
-        app.calendar_drag_item = Some(0);
+        app.calendar_view.last_click = Some(("event:1".into(), Instant::now()));
+        app.calendar_view.selected_event_id = Some("event:1".into());
         app.handle_navigation_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()))
             .await
             .unwrap();
-        assert!(app.calendar_drag_item.is_none());
+        assert!(app.calendar_view.last_click.is_none());
+        assert!(app.calendar_view.selected_event_id.is_none());
 
         app.item_filter = "missing".to_string();
         let (_, item_changed) = app
@@ -14885,7 +13610,12 @@ mod existing_tests {
 
         app.item_filter.clear();
         assert!(!app.handle_help_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 1, 1)));
-        assert!(!app.handle_mouse_scroll(mouse(MouseEventKind::Down(MouseButton::Left), 1, 1)));
+        assert!(!app
+            .handle_mouse_scroll(
+                mouse(MouseEventKind::Down(MouseButton::Left), 1, 1),
+                Rect::new(0, 0, 120, 40)
+            )
+            .unwrap());
 
         let area = Rect::new(0, 0, 120, 40);
         let layout = ui_layout(area, shows_list_mode_tabs(&app));
@@ -14954,10 +13684,15 @@ mod existing_tests {
 
         app.focus = FocusPane::Items;
         app.mode = ViewMode::List;
-        assert!(app.handle_mouse_scroll(MouseEvent {
-            modifiers: KeyModifiers::empty(),
-            ..mouse(MouseEventKind::ScrollDown, 1, 1)
-        }));
+        assert!(app
+            .handle_mouse_scroll(
+                MouseEvent {
+                    modifiers: KeyModifiers::empty(),
+                    ..mouse(MouseEventKind::ScrollDown, 1, 1)
+                },
+                Rect::new(0, 0, 120, 40)
+            )
+            .unwrap());
 
         let tab = workspace_header_layout(area, layout.lists.width).kanban;
         assert!(app.handle_tab_mouse(
@@ -15087,60 +13822,6 @@ mod existing_tests {
                 MouseEventKind::Up(MouseButton::Left),
                 column_area.x + 1,
                 column_area.y + 1,
-            ),
-            layout.content,
-            false,
-            false,
-            true,
-        )
-        .await
-        .unwrap();
-
-        app.mode = ViewMode::Calendar;
-        app.items[0].due_date = Some("2026-07-20".to_string());
-        app.calendar_selected_date = Some(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 20,
-        });
-        app.calendar_visible_month = Some(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 1,
-        });
-        let calendar = app.calendar_layout(layout.content);
-        let item_hit = calendar.item_hits[0].rect;
-        app.handle_calendar_mode_mouse(
-            mouse(
-                MouseEventKind::Down(MouseButton::Left),
-                item_hit.x,
-                item_hit.y,
-            ),
-            layout.content,
-            true,
-            false,
-            false,
-        )
-        .await
-        .unwrap();
-        app.handle_calendar_mode_mouse(
-            mouse(
-                MouseEventKind::Drag(MouseButton::Left),
-                item_hit.x,
-                item_hit.y,
-            ),
-            layout.content,
-            false,
-            true,
-            false,
-        )
-        .await
-        .unwrap();
-        app.handle_calendar_mode_mouse(
-            mouse(
-                MouseEventKind::Up(MouseButton::Left),
-                item_hit.x,
-                item_hit.y,
             ),
             layout.content,
             false,
@@ -15372,6 +14053,10 @@ mod existing_tests {
             health_goal: None,
             health_last_value: None,
             health_last_sync_at: None,
+            revision: None,
+            end_date: None,
+            end_time: None,
+            duration_minutes: None,
         };
 
         assert!(item_matches_filter(&item, "batteries"));
@@ -15435,136 +14120,6 @@ mod existing_tests {
         assert!(due_date_input_prefix_allowed("2026-06-"));
         assert!(due_date_input_prefix_allowed("morgen"));
         assert!(due_date_input_prefix_allowed("mañana"));
-    }
-
-    #[kramli_test_macros::test]
-    fn preserves_due_time_suffix_when_moving_dates() {
-        let target = SimpleDate {
-            year: 2026,
-            month: 6,
-            day: 20,
-        };
-        assert_eq!(
-            due_date_with_preserved_time(Some("2026-06-14T08:30:00Z"), target),
-            "2026-06-20T08:30:00Z"
-        );
-        assert_eq!(
-            due_date_with_preserved_time(Some("2026-06-14 08:30"), target),
-            "2026-06-20 08:30"
-        );
-        assert_eq!(
-            due_date_with_preserved_time(Some("2026-06-14"), target),
-            "2026-06-20"
-        );
-    }
-
-    #[kramli_test_macros::test]
-    fn due_date_with_hour_delta_wraps_across_days() {
-        let fallback = SimpleDate {
-            year: 2026,
-            month: 6,
-            day: 14,
-        };
-        assert_eq!(
-            due_date_with_hour_delta(Some("2026-06-14T23:15"), fallback, 2),
-            "2026-06-15T01:15"
-        );
-        assert_eq!(
-            due_date_with_hour_delta(Some("2026-06-14T00:15"), fallback, -2),
-            "2026-06-13T22:15"
-        );
-        assert_eq!(
-            due_date_with_hour_delta(None, fallback, 0),
-            "2026-06-14T09:00"
-        );
-    }
-
-    #[kramli_test_macros::test]
-    fn calendar_date_helpers_use_monday_first_weeks() {
-        assert_eq!(days_in_month(2024, 2), 29);
-        assert_eq!(days_in_month(2026, 2), 28);
-        assert_eq!(weekday_monday0(2026, 6, 1), 0);
-        assert_eq!(weekday_monday0(2026, 6, 7), 6);
-        assert_eq!(
-            civil_from_days(days_from_civil(2026, 6, 14)),
-            SimpleDate {
-                year: 2026,
-                month: 6,
-                day: 14,
-            }
-        );
-    }
-
-    #[kramli_test_macros::test]
-    fn calendar_cell_widths_fit_available_width() {
-        assert_eq!(calendar_cell_widths(0), [0; 7]);
-        assert_eq!(calendar_cell_widths(7), [1, 1, 1, 1, 1, 1, 1]);
-        assert_eq!(calendar_cell_widths(10), [2, 2, 2, 1, 1, 1, 1]);
-    }
-
-    #[kramli_test_macros::test]
-    fn calendar_rows_use_visible_separators() {
-        assert_eq!(
-            calendar_row(["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"], &[2; 7]),
-            "Mo│Di│Mi│Do│Fr│Sa│So"
-        );
-    }
-
-    #[kramli_test_macros::test]
-    fn calendar_panel_layout_switches_between_wide_and_stacked_modes() {
-        let (month_wide, agenda_wide) = calendar_panel_layout(Rect::new(0, 0, 100, 20));
-        assert_eq!(month_wide.y, agenda_wide.y);
-        assert!(month_wide.width > agenda_wide.width);
-
-        let (month_narrow, agenda_narrow) = calendar_panel_layout(Rect::new(0, 0, 60, 20));
-        assert!(month_narrow.y < agenda_narrow.y);
-        assert_eq!(month_narrow.x, agenda_narrow.x);
-    }
-
-    #[kramli_test_macros::test]
-    fn calendar_day_cell_labels_show_selection_today_and_overflow() {
-        let date = SimpleDate {
-            year: 2026,
-            month: 6,
-            day: 14,
-        };
-        assert_eq!(calendar_day_cell_label(date, true, 0, false, false), " 14 ");
-        assert_eq!(calendar_day_cell_label(date, true, 3, false, true), "*143");
-        assert_eq!(
-            calendar_day_cell_label(date, true, 12, true, false),
-            "[14+]"
-        );
-        assert_eq!(
-            calendar_day_cell_label(date, false, 0, false, false),
-            "(14)"
-        );
-    }
-
-    #[kramli_test_macros::test]
-    fn calendar_day_selection_prefers_drag_target_and_selected_day() {
-        let date = SimpleDate {
-            year: 2026,
-            month: 6,
-            day: 14,
-        };
-        let other = SimpleDate {
-            year: 2026,
-            month: 6,
-            day: 15,
-        };
-
-        assert!(calendar_day_is_selected(date, None, true, None));
-        assert!(!calendar_day_is_selected(other, None, false, None));
-
-        assert!(calendar_day_is_selected(other, Some(other), false, None));
-        assert!(!calendar_day_is_selected(date, Some(other), true, None));
-
-        assert!(calendar_day_is_selected(
-            date,
-            Some(other),
-            false,
-            Some(date)
-        ));
     }
 
     #[kramli_test_macros::test]
@@ -15660,182 +14215,6 @@ mod existing_tests {
                 month: 6,
                 day: 1,
             }
-        );
-    }
-
-    #[kramli_test_macros::test]
-    fn calendar_hit_helpers_return_dates_and_items() {
-        let date = SimpleDate {
-            year: 2026,
-            month: 6,
-            day: 14,
-        };
-        let layout = CalendarLayout {
-            title: "test".to_string(),
-            month_title: "month".to_string(),
-            agenda_title: "agenda".to_string(),
-            month_area: Rect::new(0, 0, 40, 10),
-            agenda_area: Rect::new(41, 0, 20, 10),
-            month_lines: Vec::new(),
-            agenda_lines: Vec::new(),
-            date_hits: vec![CalendarDateHit {
-                rect: Rect::new(4, 5, 8, 1),
-                date,
-            }],
-            item_hits: vec![CalendarItemHit {
-                rect: Rect::new(4, 8, 40, 1),
-                item_index: 7,
-            }],
-        };
-
-        assert_eq!(calendar_date_at(&layout, 6, 5), Some(date));
-        assert_eq!(calendar_date_at(&layout, 20, 5), None);
-        assert_eq!(calendar_item_at(&layout, 10, 8), Some(7));
-        assert_eq!(calendar_item_at(&layout, 10, 9), None);
-    }
-
-    #[kramli_test_macros::test]
-    fn calendar_pointer_date_matches_rendered_grid_cells() {
-        let content = Rect::new(0, 0, 80, 20);
-        let month = SimpleDate {
-            year: 2026,
-            month: 6,
-            day: 1,
-        };
-
-        let inner = content.inner(Margin {
-            vertical: 1,
-            horizontal: 1,
-        });
-        let (month_area, _) = calendar_panel_layout(inner);
-        let month_inner = month_area.inner(Margin {
-            vertical: 1,
-            horizontal: 1,
-        });
-        let widths = calendar_cell_widths(month_inner.width.saturating_sub(6));
-        let monday_row = month_inner.y.saturating_add(1);
-
-        assert_eq!(
-            calendar_pointer_date(content, month_inner.x, monday_row, month),
-            Some(SimpleDate {
-                year: 2026,
-                month: 6,
-                day: 1,
-            })
-        );
-        assert_eq!(
-            calendar_pointer_date(
-                content,
-                month_inner.x.saturating_add(widths[0]),
-                monday_row,
-                month
-            ),
-            None
-        );
-    }
-
-    #[kramli_test_macros::test]
-    fn calendar_month_filter_keeps_only_visible_month_dates() {
-        let month = SimpleDate {
-            year: 2026,
-            month: 6,
-            day: 1,
-        };
-
-        assert!(same_calendar_month(
-            SimpleDate {
-                year: 2026,
-                month: 6,
-                day: 30,
-            },
-            month
-        ));
-        assert!(!same_calendar_month(
-            SimpleDate {
-                year: 2026,
-                month: 7,
-                day: 1,
-            },
-            month
-        ));
-    }
-
-    #[kramli_test_macros::test]
-    fn calendar_month_agenda_groups_dates_and_undated_items() {
-        let mut items = vec![
-            sample_item(1, "Milk"),
-            sample_item(2, "Bread"),
-            sample_item(3, "Apples"),
-            sample_item(4, "No date"),
-        ];
-        items[0].due_date = Some("2026-06-04".to_string());
-        items[1].due_date = Some("2026-06-04".to_string());
-        items[2].due_date = Some("2026-06-14".to_string());
-
-        let mut dated = BTreeMap::new();
-        dated.insert(
-            SimpleDate {
-                year: 2026,
-                month: 6,
-                day: 4,
-            },
-            vec![0, 1],
-        );
-        dated.insert(
-            SimpleDate {
-                year: 2026,
-                month: 6,
-                day: 14,
-            },
-            vec![2],
-        );
-
-        let mut out = Vec::new();
-        push_calendar_month_agenda_entries(&mut out, &dated, &[3], &items, 2, 20);
-
-        assert_eq!(out[0], ("2026-06-04".to_string(), None));
-        assert_eq!(out[1], ("  Milk".to_string(), Some(0)));
-        assert_eq!(out[2], ("  Bread".to_string(), Some(1)));
-        assert_eq!(out[3], ("2026-06-14".to_string(), None));
-        assert_eq!(out[4], ("> Apples".to_string(), Some(2)));
-        assert_eq!(
-            out[5],
-            (
-                tr_args("tui-calendar-undated", &[("count", "1".to_string())]),
-                None
-            )
-        );
-        assert_eq!(out[6], ("  No date".to_string(), Some(3)));
-    }
-
-    #[kramli_test_macros::test]
-    fn calendar_month_agenda_respects_max_rows() {
-        let mut items = vec![sample_item(1, "Milk"), sample_item(2, "Bread")];
-        items[0].due_date = Some("2026-06-04".to_string());
-        items[1].due_date = Some("2026-06-04".to_string());
-
-        let mut dated = BTreeMap::new();
-        dated.insert(
-            SimpleDate {
-                year: 2026,
-                month: 6,
-                day: 4,
-            },
-            vec![0, 1],
-        );
-
-        let mut out = Vec::new();
-        push_calendar_month_agenda_entries(&mut out, &dated, &[], &items, 0, 3);
-
-        assert_eq!(out.len(), 3);
-        assert_eq!(out[0], ("2026-06-04".to_string(), None));
-        assert_eq!(out[1], ("> Milk".to_string(), Some(0)));
-        assert_eq!(
-            out[2],
-            (
-                tr_args("tui-calendar-more", &[("count", "1".to_string())]),
-                None
-            )
         );
     }
 
@@ -16216,72 +14595,6 @@ mod existing_tests {
             editor.active_field = EditorField::Tags;
         }
         assert!(app.apply_editor_suggestion(1));
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn profile_result_mode_mouse_and_calendar_hour_false_paths_are_covered() {
-        let mut app = test_app();
-        app.beta_consent_pending = false;
-        let profile = Profile {
-            id: Some(1),
-            display_name: Some("Ada".to_string()),
-            email: None,
-            photo_url: None,
-            lang: None,
-            is_anonymous: Some(false),
-            created_at: None,
-            legal: Some(crate::models::ProfileLegalStatus {
-                pending: vec![crate::models::ProfilePendingLegalDoc {
-                    key: Some("privacy".to_string()),
-                }],
-            }),
-            terms_accepted: Some(false),
-        };
-        app.apply_profile_result(app.profile_generation, Ok(profile));
-        assert!(app
-            .status
-            .as_deref()
-            .is_some_and(|value| value.contains("privacy")));
-        app.apply_profile_result(app.profile_generation, Err("profile failed".to_string()));
-        assert_eq!(app.status.as_deref(), Some("profile failed"));
-
-        app.mode = ViewMode::Kanban;
-        app.handle_mode_mouse(
-            mouse(MouseEventKind::Down(MouseButton::Left), 1, 1),
-            Rect::new(0, 0, 80, 24),
-            MouseButtons {
-                left_down: true,
-                left_drag: false,
-                left_up: false,
-            },
-        )
-        .await
-        .expect("kanban mode mouse branch should be reachable");
-
-        app.mode = ViewMode::Calendar;
-        app.handle_mode_mouse(
-            mouse(MouseEventKind::Down(MouseButton::Left), 1, 1),
-            Rect::new(0, 0, 80, 24),
-            MouseButtons {
-                left_down: true,
-                left_drag: false,
-                left_up: false,
-            },
-        )
-        .await
-        .expect("calendar mode mouse branch should be reachable");
-
-        app.mode = ViewMode::List;
-        assert!(!app
-            .move_selected_item_calendar_hours(0)
-            .await
-            .expect("zero delta should return false"));
-        app.mode = ViewMode::Calendar;
-        app.items.clear();
-        assert!(!app
-            .move_selected_item_calendar_hours(2)
-            .await
-            .expect("missing selected item should return false"));
     }
 
     #[kramli_test_macros::tokio_test]
@@ -17498,38 +15811,6 @@ mod existing_tests {
         assert!(!app.link_previews.contains_key(&owner));
     }
 
-    #[kramli_test_macros::test]
-    fn calendar_defaults_and_navigation_sync_selected_items() {
-        let mut app = test_app();
-        app.lists = vec![test_list()];
-        app.calendar_selected_date = Some(SimpleDate {
-            year: 2026,
-            month: 8,
-            day: 3,
-        });
-        assert_eq!(
-            app.default_calendar_date(),
-            SimpleDate {
-                year: 2026,
-                month: 8,
-                day: 3,
-            }
-        );
-
-        app.calendar_selected_date = None;
-        app.items = vec![sample_item(1, "Due soon")];
-        app.items[0].due_date = Some("2026-09-12".to_string());
-        app.selected_item = 0;
-        app.move_calendar_date_selection(1);
-        assert_eq!(app.calendar_selected_date.map(|date| date.day), Some(13));
-        assert_eq!(app.selected_item, 0);
-
-        app.calendar_selected_date = None;
-        app.calendar_visible_month = None;
-        app.move_calendar_month_selection(1);
-        assert!(app.calendar_visible_month.is_some());
-    }
-
     #[kramli_test_macros::tokio_test]
     async fn save_editor_create_note_and_blocked_paths_cover_remaining_modes() {
         let (api, create_requests) = api_with_responses(vec![serde_json::json!({
@@ -17784,37 +16065,6 @@ mod existing_tests {
     }
 
     #[kramli_test_macros::test]
-    fn calendar_pointer_date_treats_column_separators_as_misses() {
-        let month = SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 1,
-        };
-        let content = Rect::new(0, 0, 80, 20);
-        let inner = content.inner(Margin {
-            vertical: 1,
-            horizontal: 1,
-        });
-        let (month_area, _) = calendar_panel_layout(inner);
-        let month_inner = month_area.inner(Margin {
-            vertical: 1,
-            horizontal: 1,
-        });
-        let widths = calendar_cell_widths(month_inner.width.saturating_sub(6));
-        let monday_row = month_inner.y.saturating_add(1);
-        let mut x = month_inner.x;
-        for (idx, width) in widths.iter().enumerate() {
-            if *width > 0 {
-                x = x.saturating_add(*width);
-                if idx + 1 < widths.len() && x < month_inner.x + month_inner.width {
-                    assert_eq!(calendar_pointer_date(content, x, monday_row, month), None);
-                    x = x.saturating_add(1);
-                }
-            }
-        }
-    }
-
-    #[kramli_test_macros::test]
     fn list_panel_renders_text_icons_when_inline_images_are_disabled() {
         let mut app = test_app();
         app.beta_consent_pending = false;
@@ -17906,48 +16156,6 @@ mod existing_tests {
         app.items = vec![sample_item(1, "First"), sample_item(2, "Second")];
         app.selected_item = 1;
         assert!(!app.move_kanban_selection(1));
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn move_selected_item_calendar_hours_skips_unchanged_due_dates() {
-        tokio::time::timeout(Duration::from_secs(20), async {
-            let mut app = test_app();
-            app.lists = vec![test_list()];
-            app.mode = ViewMode::Calendar;
-            app.items = vec![sample_item(1, "Scheduled")];
-            app.items[0].due_date = Some("2026-07-21T12:00".to_string());
-            app.selected_item = 0;
-            app.calendar_selected_date = Some(SimpleDate {
-                year: 2026,
-                month: 7,
-                day: 21,
-            });
-            assert!(!app
-                .move_selected_item_calendar_hours(0)
-                .await
-                .expect("zero-hour move should noop"));
-            let unchanged = app.items[0].due_date.clone().unwrap();
-            for delta in 1..=23 {
-                if due_date_with_hour_delta(
-                    Some(unchanged.as_str()),
-                    SimpleDate {
-                        year: 2026,
-                        month: 7,
-                        day: 21,
-                    },
-                    delta,
-                ) == unchanged
-                {
-                    assert!(!app
-                        .move_selected_item_calendar_hours(delta)
-                        .await
-                        .expect("unchanged due date should noop"));
-                    break;
-                }
-            }
-        })
-        .await
-        .expect("test timed out after 20s");
     }
 
     #[kramli_test_macros::test]
@@ -18566,62 +16774,6 @@ mod existing_tests {
         assert!(requests.is_empty());
     }
 
-    #[kramli_test_macros::tokio_test]
-    async fn calendar_left_down_click_opens_add_editor_from_empty_agenda() {
-        let mut app = test_app();
-        app.lists = vec![test_list()];
-        app.mode = ViewMode::Calendar;
-        app.calendar_visible_month = Some(today_utc());
-        let content = Rect::new(0, 0, 80, 24);
-        app.handle_calendar_mode_mouse(
-            mouse(MouseEventKind::Down(MouseButton::Left), 70, 20),
-            content,
-            true,
-            false,
-            false,
-        )
-        .await
-        .expect("empty agenda click should succeed");
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn calendar_drag_to_same_date_skips_network_update() {
-        let (api, requests) = api_with_responses(Vec::new()).await;
-        let mut app = App::new(api);
-        app.lists = vec![test_list()];
-        let mut item = sample_item(1, "Same day");
-        item.due_date = Some("2026-07-10".to_string());
-        app.items = vec![item];
-        app.mode = ViewMode::Calendar;
-        app.calendar_visible_month = Some(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 1,
-        });
-        app.calendar_drag_item = Some(0);
-        app.calendar_drag_started = true;
-        app.calendar_drag_source_date = Some(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 10,
-        });
-        app.calendar_drag_target_date = Some(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 10,
-        });
-        app.finish_started_calendar_drag(
-            Rect::new(0, 0, 80, 24),
-            mouse(MouseEventKind::Up(MouseButton::Left), 0, 0),
-        )
-        .await
-        .expect("same-date drag should clear without update");
-        assert!(requests
-            .await
-            .expect("test server should finish")
-            .is_empty());
-    }
-
     #[kramli_test_macros::test]
     fn move_kanban_selection_is_inert_when_target_matches_current_item() {
         let mut app = test_app();
@@ -18675,51 +16827,6 @@ mod existing_tests {
         app.selected_item = 0;
         app.mode = ViewMode::Kanban;
         assert!(!app.move_kanban_column_selection(0));
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn move_selected_item_calendar_hours_is_inert_when_due_date_is_unchanged() {
-        let mut app = test_app();
-        app.lists = vec![test_list()];
-        let mut item = sample_item(1, "Fixed");
-        item.due_date = Some("2026-07-10".to_string());
-        app.items = vec![item];
-        app.mode = ViewMode::Calendar;
-        app.selected_item = 0;
-        app.calendar_selected_date = Some(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 10,
-        });
-        assert!(!app
-            .move_selected_item_calendar_hours(0)
-            .await
-            .expect("unchanged hour delta should succeed"));
-    }
-
-    #[kramli_test_macros::test]
-    fn calendar_pointer_date_returns_none_for_column_gutter() {
-        let month = SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 1,
-        };
-        let content = Rect::new(0, 0, 40, 20);
-        let (_, month_area) = calendar_panel_layout(content.inner(Margin {
-            vertical: 1,
-            horizontal: 1,
-        }));
-        let inner = month_area.inner(Margin {
-            vertical: 1,
-            horizontal: 1,
-        });
-        let widths = calendar_cell_widths(inner.width.saturating_sub(6));
-        let monday_row = inner.y.saturating_add(1);
-        let gutter_x = inner.x + widths.iter().take(1).sum::<u16>() + 1;
-        assert_eq!(
-            calendar_pointer_date(content, gutter_x, monday_row, month),
-            None
-        );
     }
 
     #[kramli_test_macros::test]
@@ -19022,17 +17129,6 @@ mod existing_tests {
         assert!(!app.editor.as_ref().unwrap().health_workout_type.is_empty());
         app.editor.as_mut().unwrap().health_workout_type = "zzz".to_string();
         assert!(!app.apply_editor_suggestion(1));
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn calendar_hour_move_uses_today_when_no_date_is_known() {
-        let mut app = test_app();
-        app.lists = vec![test_list()];
-        app.items = vec![sample_item(1, "Undated")];
-        app.mode = ViewMode::Calendar;
-        app.calendar_selected_date = None;
-        app.block_task_mutations = true;
-        assert!(app.move_selected_item_calendar_hours(2).await.unwrap());
     }
 
     #[kramli_test_macros::test]
@@ -19653,212 +17749,6 @@ mod existing_tests {
     }
 
     #[kramli_test_macros::tokio_test]
-    async fn calendar_keyboard_and_mouse_navigation_updates_visible_agendas() {
-        let mut app = ui_workspace_app();
-        app.mode = ViewMode::Calendar;
-        let mut first = sample_item(1, "First appointment");
-        first.due_date = Some("2026-07-14T09:00".to_string());
-        let mut second = sample_item(2, "Second appointment");
-        second.due_date = Some("2026-07-14T11:00".to_string());
-        let mut undated = sample_item(3, "Someday");
-        undated.due_date = None;
-        app.items = vec![first, second, undated];
-        app.selected_item = 0;
-
-        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 20)).unwrap();
-        terminal
-            .draw(|frame| draw_calendar_mode(frame, &app, Rect::new(0, 0, 100, 20)))
-            .unwrap();
-        let month = terminal_text(&terminal);
-        assert!(month.contains("2026-07"));
-        assert!(month.contains("First appointment"));
-        assert!(month.contains("Second appointment"));
-        assert!(month.contains("Someday"));
-
-        app.handle_key(ui_key(KeyCode::Char('3'))).await.unwrap();
-        assert_eq!(app.calendar_selected_date.map(|date| date.day), Some(14));
-        app.handle_key(ui_key(KeyCode::Right)).await.unwrap();
-        assert_eq!(app.calendar_selected_date.map(|date| date.day), Some(15));
-        app.handle_key(ui_key(KeyCode::Down)).await.unwrap();
-        assert_eq!(app.calendar_selected_date.map(|date| date.day), Some(22));
-        app.handle_key(ui_key(KeyCode::PageDown)).await.unwrap();
-        assert_eq!(app.calendar_selected_date.map(|date| date.month), Some(8));
-        app.handle_mouse(
-            ui_mouse(MouseEventKind::ScrollUp, 50, 10),
-            Rect::new(0, 0, 100, 20),
-        )
-        .await
-        .unwrap();
-        assert_eq!(app.calendar_selected_date.map(|date| date.month), Some(7));
-        app.handle_key(ui_key(KeyCode::Esc)).await.unwrap();
-        assert!(app.calendar_selected_date.is_none());
-        app.mode = ViewMode::Calendar;
-        app.content_mode = ViewMode::Calendar;
-        app.focus = FocusPane::Lists;
-        app.handle_key(ui_key(KeyCode::Right)).await.unwrap();
-        assert_eq!(app.focus, FocusPane::Items);
-        app.handle_key(ui_key(KeyCode::Char('['))).await.unwrap();
-        assert!(app.calendar_visible_month.is_some());
-
-        app.mode = ViewMode::List;
-        app.content_mode = ViewMode::List;
-        app.last_terminal_width = 100;
-        app.handle_key(ui_key(KeyCode::Enter)).await.unwrap();
-        assert_eq!(app.mode, ViewMode::List);
-        assert_eq!(app.focus, FocusPane::Items);
-        app.last_terminal_width = 80;
-        app.focus = FocusPane::Lists;
-        app.mode = ViewMode::Kanban;
-        app.content_mode = ViewMode::List;
-        app.handle_key(ui_key(KeyCode::Enter)).await.unwrap();
-        assert_eq!(app.mode, ViewMode::List);
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn calendar_day_and_agenda_clicks_filter_drag_and_open_add_editor() {
-        let (api, requests) = api_with_responses(vec![json!({
-            "id": 1, "list_id": 1, "text": "Appointments", "due_date": "2026-07-16"
-        })
-        .to_string()])
-        .await;
-        let mut app = App::new(api);
-        app.beta_consent_pending = false;
-        app.focus = FocusPane::Items;
-        app.lists = vec![test_list()];
-        app.mode = ViewMode::Calendar;
-        let mut item = sample_item(1, "Appointments");
-        item.due_date = Some("2026-07-14".to_string());
-        app.items = vec![item];
-        app.items_cache.insert(1, app.items.clone());
-        app.selected_item = 0;
-        let area = Rect::new(0, 0, 120, 40);
-        let layout = ui_layout(area, true);
-        let content = selected_detail_layout(layout.content)[0];
-        app.calendar_visible_month = Some(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 1,
-        });
-        let calendar = app.calendar_layout(content);
-        let day = calendar
-            .date_hits
-            .iter()
-            .find(|hit| hit.date.day == 16 && hit.date.month == 7)
-            .unwrap();
-        app.handle_mouse(
-            ui_mouse(
-                MouseEventKind::Down(MouseButton::Left),
-                day.rect.x,
-                day.rect.y,
-            ),
-            area,
-        )
-        .await
-        .unwrap();
-        assert_eq!(app.calendar_selected_date.map(|date| date.day), Some(16));
-        assert_eq!(app.status, Some(tr("tui-help-calendar-3")));
-        app.handle_mouse(
-            ui_mouse(
-                MouseEventKind::Down(MouseButton::Left),
-                day.rect.x,
-                day.rect.y,
-            ),
-            area,
-        )
-        .await
-        .unwrap();
-        assert!(app.calendar_selected_date.is_none());
-        assert_eq!(app.status, Some(tr("tui-help-calendar-2")));
-
-        app.calendar_selected_date = Some(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 16,
-        });
-        let calendar = app.calendar_layout(content);
-        app.handle_mouse(
-            ui_mouse(
-                MouseEventKind::Down(MouseButton::Left),
-                calendar.agenda_area.x + 1,
-                calendar.agenda_area.y,
-            ),
-            area,
-        )
-        .await
-        .unwrap();
-        assert!(app.calendar_selected_date.is_none());
-        assert_eq!(app.status, Some(tr("tui-help-calendar-2")));
-
-        app.calendar_selected_date = Some(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 14,
-        });
-        let calendar = app.calendar_layout(content);
-        let hit = calendar
-            .item_hits
-            .iter()
-            .find(|hit| {
-                hit.item_index == 0 && rect_contains(calendar.agenda_area, hit.rect.x, hit.rect.y)
-            })
-            .unwrap();
-        app.handle_mouse(
-            ui_mouse(
-                MouseEventKind::Down(MouseButton::Left),
-                hit.rect.x,
-                hit.rect.y,
-            ),
-            area,
-        )
-        .await
-        .unwrap();
-        assert_eq!(app.selected_item, 0);
-        assert!(app.calendar_drag_item.is_some());
-        app.calendar_drag_target_date = None;
-        assert_eq!(app.status, Some(tr("tui-help-calendar-3")));
-        app.handle_mouse(
-            ui_mouse(
-                MouseEventKind::Drag(MouseButton::Left),
-                day.rect.x,
-                day.rect.y,
-            ),
-            area,
-        )
-        .await
-        .unwrap();
-        assert!(app.calendar_drag_started);
-        app.handle_mouse(
-            ui_mouse(
-                MouseEventKind::Up(MouseButton::Left),
-                day.rect.x,
-                day.rect.y,
-            ),
-            area,
-        )
-        .await
-        .unwrap();
-        assert!(app.calendar_drag_item.is_none());
-        app.calendar_selected_date = Some(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 14,
-        });
-        let calendar = app.calendar_layout(content);
-        app.handle_mouse(
-            ui_mouse(
-                MouseEventKind::Down(MouseButton::Left),
-                calendar.agenda_area.x + 1,
-                calendar.agenda_area.y,
-            ),
-            area,
-        )
-        .await
-        .unwrap();
-        assert!(app.calendar_selected_date.is_none());
-        assert_eq!(requests.await.unwrap(), vec!["PUT /api/items/1 HTTP/1.1"]);
-    }
-
-    #[kramli_test_macros::tokio_test]
     async fn board_clicks_double_clicks_drag_release_and_scroll_change_selection() {
         let (api, requests) = api_with_responses(vec![
             json!({"id": 2, "list_id": 1, "text": "Second", "progress": "Doing", "is_done": false})
@@ -20380,63 +18270,54 @@ mod existing_tests {
     }
 
     #[kramli_test_macros::tokio_test]
-    async fn runtime_mouse_reports_server_errors_without_losing_selected_item() {
-        let (api, requests) = api_with_responses(vec!["not-json".to_string()]).await;
-        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
-        let mut app = App::new(api);
-        app.last_terminal_width = 120;
-        app.beta_consent_pending = false;
+    async fn runtime_mouse_reports_schedule_errors_without_changing_local_items() {
+        let (mut app, requests) = tests::app_with_json_responses(vec![]).await;
         app.lists = vec![test_list()];
-        app.lists[0].view_mode = Some("calendar".into());
-        app.mode = ViewMode::Calendar;
-        app.content_mode = ViewMode::Calendar;
-        app.focus = FocusPane::Items;
         app.items = vec![sample_item(7, "Keep selected")];
         app.items[0].due_date = Some("2026-07-10".into());
-        app.items_cache.insert(1, app.items.clone());
-        app.selected_item = 0;
-        app.calendar_drag_item = Some(0);
-        app.calendar_drag_source_date = Some(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 10,
-        });
-        app.calendar_drag_target_date = Some(SimpleDate {
-            year: 2026,
-            month: 7,
-            day: 11,
-        });
-        app.calendar_drag_started = true;
-        let layout = ui_layout(Rect::new(0, 0, 120, 40), shows_list_mode_tabs(&app));
-        let content = selected_detail_layout(layout.content)[0];
-        let calendar = app.calendar_layout(content);
-        let target = calendar
-            .date_hits
-            .iter()
-            .find(|hit| hit.date.day == 11 && hit.date.month == 7)
-            .expect("calendar should expose the drag target");
-
-        assert!(handle_runtime_event(
-            &mut terminal,
-            &mut app,
-            Event::Mouse(mouse(
-                MouseEventKind::Up(MouseButton::Left),
-                target.rect.x,
-                target.rect.y,
-            )),
-        )
-        .await
-        .expect("a rejected move is reported to the user"));
-        assert!(
-            app.status.as_deref().is_some_and(|status| {
-                status.contains("response") || status.contains("JSON") || status.contains("json")
-            }),
-            "unexpected status: {:?}",
-            app.status
+        app.calendar_view.range = Some(
+            serde_json::from_value(json!({
+                "start": "2026-07-01",
+                "end": "2026-07-31",
+                "today": "2026-07-10",
+                "events": [{
+                    "id": "item:7:due:2026-07-10",
+                    "kind": "item",
+                    "item_id": 7,
+                    "list_id": 1,
+                    "title": "Keep selected",
+                    "date": "2026-07-10",
+                    "date_role": "due",
+                    "start_time": "09:00",
+                    "revision": 3
+                }]
+            }))
+            .unwrap(),
         );
+        app.calendar_view.selected_event_id = Some("item:7:due:2026-07-10".into());
+        let pending = operations::PendingOperation {
+            editor: None,
+            list_id: Some(1),
+            before_items: None,
+        };
+        app.pending_operations.insert(1, pending);
+
+        app.apply_operation_result(
+            1,
+            operations::OperationResult::CalendarScheduleUpdated {
+                item_id: 7,
+                result: Err((
+                    "revision conflict".into(),
+                    Some(json!({"code": "revision_conflict", "revision": 4})),
+                )),
+            },
+        );
+
+        assert!(app.status_is_error);
+        assert_eq!(app.status.as_deref(), Some("revision conflict"));
         assert_eq!(app.items[0].text, "Keep selected");
         assert_eq!(app.items[0].due_date.as_deref(), Some("2026-07-10"));
-        assert_eq!(requests.await.unwrap(), vec!["PUT /api/items/7 HTTP/1.1"]);
+        assert!(requests.await.unwrap().is_empty());
     }
 
     #[kramli_test_macros::tokio_test]
@@ -20756,59 +18637,6 @@ mod existing_tests {
         assert!(app.pending_detail_image.is_none());
         assert!(!app.has_pending_images());
         app.refresh_image_workers();
-    }
-
-    #[kramli_test_macros::tokio_test]
-    async fn navigation_covers_filtered_items_notes_and_calendar_fallbacks() {
-        let mut app = test_app();
-        app.beta_consent_pending = false;
-        app.lists = vec![test_list()];
-        app.items = vec![sample_item(1, "Milk"), sample_item(2, "Bread")];
-        app.item_filter = "bread".into();
-        app.focus = FocusPane::Items;
-        app.detail_scroll = 4;
-        assert!(app
-            .move_selected_item_by_key(KeyEvent::new(KeyCode::Down, KeyModifiers::empty()), -1)
-            .await
-            .unwrap());
-        assert_eq!(app.selected_item, 1);
-        assert!(!app
-            .move_selected_item_by_key(KeyEvent::new(KeyCode::Down, KeyModifiers::empty()), 1)
-            .await
-            .unwrap());
-        assert_eq!(
-            app.selected_item, 1,
-            "a single visible match wraps to itself"
-        );
-
-        app.items.clear();
-        assert!(!app.select_visible_edge_item(false));
-        assert!(!app
-            .move_selected_item_by_key(KeyEvent::new(KeyCode::Down, KeyModifiers::empty()), 1)
-            .await
-            .unwrap());
-
-        app.lists[0].list_type = Some("note".into());
-        app.detail_scroll = 1;
-        app.scroll_active(-1);
-        assert_eq!(app.detail_scroll, 0);
-        app.scroll_active(1);
-        assert_eq!(app.detail_scroll, 1);
-
-        app.lists[0].list_type = Some("tasks".into());
-        app.mode = ViewMode::Calendar;
-        app.focus = FocusPane::Items;
-        let selected_date = app.calendar_selected_date.unwrap_or_else(today_utc);
-        app.move_horizontal_or_focus(1, FocusPane::Lists);
-        assert_eq!(
-            app.calendar_selected_date,
-            Some(shifted_date(selected_date, 1))
-        );
-        app.move_horizontal_or_focus(-1, FocusPane::Lists);
-        assert_eq!(app.calendar_selected_date, Some(selected_date));
-        assert_eq!(app.focus, FocusPane::Items);
-
-        assert!(!app.move_selected_item_calendar_hours(1).await.unwrap());
     }
 
     #[kramli_test_macros::tokio_test]

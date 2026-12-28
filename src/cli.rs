@@ -1113,6 +1113,10 @@ mod tests {
             health_goal: None,
             health_last_value: None,
             health_last_sync_at: None,
+            revision: None,
+            end_date: None,
+            end_time: None,
+            duration_minutes: None,
         };
 
         assert!(item_matches_filters(
@@ -2529,6 +2533,10 @@ mod tests {
                 health_goal: None,
                 health_last_value: None,
                 health_last_sync_at: None,
+                revision: None,
+                end_date: None,
+                end_time: None,
+                duration_minutes: None,
             };
             enrich_item_tags_from_list(&api, &mut item_without_list).await;
             assert!(item_without_list.tags.is_none());
@@ -4932,7 +4940,7 @@ mod tests {
         assert_eq!(range[0].method, "GET");
         assert_eq!(
             range[0].path,
-            "/api/calendar/range?from=next+Monday+%2B+tea&to=2026-12-31&list_ids=4%2C8&include_done=true&include_feeds=false"
+            "/api/calendar/range?from=next+Monday+%2B+tea&to=2026-12-31&list_ids=4%2C8&include_done=true&include_feeds=false&include_overdue=0"
         );
         assert!(!range[0].path.contains("schedule/preview"));
     }

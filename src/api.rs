@@ -267,8 +267,20 @@ impl ApiClient {
 
     async fn send_with_retry<F>(
         &self,
+        build_request: F,
+        span: Option<&telemetry::TraceSpan>,
+    ) -> Result<Response, String>
+    where
+        F: FnMut() -> reqwest::RequestBuilder,
+    {
+        self.send_with_retry_policy(build_request, span, true).await
+    }
+
+    async fn send_with_retry_policy<F>(
+        &self,
         mut build_request: F,
         span: Option<&telemetry::TraceSpan>,
+        retry_transient: bool,
     ) -> Result<Response, String>
     where
         F: FnMut() -> reqwest::RequestBuilder,
@@ -282,7 +294,10 @@ impl ApiClient {
             let resp = match build_request().send().await {
                 Ok(resp) => resp,
                 Err(e) => {
-                    if attempt < MAX_TRANSIENT_RETRIES && Self::is_transient_transport_error(&e) {
+                    if retry_transient
+                        && attempt < MAX_TRANSIENT_RETRIES
+                        && Self::is_transient_transport_error(&e)
+                    {
                         attempt += 1;
                         let delay = Duration::from_millis(150_u64.saturating_mul(attempt as u64));
                         tokio::time::sleep(delay).await;
@@ -964,6 +979,64 @@ impl ApiClient {
         };
         self.finish_response_span(&span, "PUT", path, resp.status().as_u16());
         let result = Self::handle(resp, Some(&span)).await;
+        span.set_status(result.is_ok());
+        span.finish();
+        result
+    }
+
+    /// PATCH an item schedule and retain its structured conflict response.
+    pub(crate) async fn patch_item_schedule<B: Serialize>(
+        &self,
+        item_id: i64,
+        body: &B,
+    ) -> Result<Value, (String, Option<Value>)> {
+        let path = format!("/items/{item_id}/schedule");
+        let span = self.request_span("PATCH", &path);
+        let url = self.url(&path);
+        let headers = self.headers();
+        let payload = serde_json::to_value(body).map_err(|error| (error.to_string(), None))?;
+        span.set_data_i64("api.request_bytes", metric_i64(payload.to_string().len()));
+        let response = self
+            .send_with_retry_policy(
+                || {
+                    self.client
+                        .patch(&url)
+                        .headers(headers.clone())
+                        .json(&payload)
+                },
+                Some(&span),
+                payload.get("series_scope").and_then(Value::as_str) != Some("one"),
+            )
+            .await;
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                span.set_status(false);
+                span.finish();
+                return Err((error, None));
+            }
+        };
+        let status = response.status();
+        self.finish_response_span(&span, "PATCH", &path, status.as_u16());
+        let headers = response.headers().clone();
+        let text = response.text().await.unwrap_or_default();
+        let result = if status.is_success() {
+            serde_json::from_str(&text).map_err(|error| {
+                (
+                    tr_args(
+                        "api-parse-response-error",
+                        &[
+                            ("error", error.to_string()),
+                            ("body", format!("[{} bytes]", text.len())),
+                        ],
+                    ),
+                    None,
+                )
+            })
+        } else {
+            let payload = serde_json::from_str(&text).ok();
+            Err((Self::api_error(status, &headers, text.as_bytes()), payload))
+        };
         span.set_status(result.is_ok());
         span.finish();
         result
@@ -2050,6 +2123,44 @@ GdzaWItrbfAg0TSf4sxw5mkc4g==\n\
             .expect("retried request should succeed");
         assert!(got["ok"].as_bool().unwrap_or(false));
         handle.await.expect("server finished");
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn detach_schedule_does_not_retry_a_committed_request() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test server");
+        let addr = listener.local_addr().expect("test server address");
+        let base_url = format!("http://{addr}");
+        let ready = crate::test_env::register_mock_server(base_url.clone());
+        let handle = tokio::spawn(async move {
+            let _ = ready.await;
+            let mut stream = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .expect("one detach request")
+                .expect("accept request")
+                .0;
+            let mut buffer = [0_u8; 4096];
+            let _ = stream.read(&mut buffer).await.expect("read request");
+            drop(stream);
+        });
+        let api = test_client(&base_url);
+        let result = api
+            .patch_item_schedule(
+                42,
+                &json!({
+                    "base_revision": 3,
+                    "planned_date": "2027-01-12",
+                    "occurrence_date": "2027-01-10",
+                    "series_scope": "one"
+                }),
+            )
+            .await;
+        assert!(result.is_err(), "an ambiguous detach must not be repeated");
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("only one detach request is accepted")
+            .expect("server should finish");
     }
 
     #[kramli_test_macros::tokio_test]

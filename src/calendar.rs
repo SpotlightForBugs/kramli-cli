@@ -140,12 +140,13 @@ enum CalendarOutput {
     ScheduleUpdated,
 }
 
-struct RangeInput {
-    start: String,
-    end: String,
-    list_ids: Option<Vec<i64>>,
-    include_done: Option<bool>,
-    include_feeds: Option<bool>,
+pub(crate) struct RangeInput {
+    pub(crate) start: String,
+    pub(crate) end: String,
+    pub(crate) list_ids: Option<Vec<i64>>,
+    pub(crate) include_done: Option<bool>,
+    pub(crate) include_feeds: Option<bool>,
+    pub(crate) include_overdue: bool,
 }
 
 /// Execute a calendar command using the configured Kramli API credentials.
@@ -610,8 +611,17 @@ async fn execute_calendar_feed(
 
 async fn execute_calendar_range(
     api: &ApiClient,
-    mut input: RangeInput,
+    input: RangeInput,
 ) -> Result<(Value, CalendarOutput), String> {
+    fetch_calendar_range(api, input)
+        .await
+        .map(|value| (value, CalendarOutput::Range))
+}
+
+pub(crate) async fn fetch_calendar_range(
+    api: &ApiClient,
+    mut input: RangeInput,
+) -> Result<Value, String> {
     input.start = resolve_calendar_day(api, &input.start)
         .await?
         .date
@@ -625,8 +635,19 @@ async fn execute_calendar_range(
         .iter()
         .map(|(key, value)| (key.as_str(), value.as_str()))
         .collect();
-    let value = api.get_query("/calendar/range", &borrowed).await?;
-    Ok((value, CalendarOutput::Range))
+    api.get_query("/calendar/range", &borrowed).await
+}
+
+pub(crate) async fn update_calendar_item_schedule(
+    api: &ApiClient,
+    item_id: i64,
+    body: Value,
+) -> Result<Value, (String, Option<Value>)> {
+    let mut body = body.as_object().cloned().unwrap_or_default();
+    resolve_schedule_fields(api, &mut body)
+        .await
+        .map_err(|error| (error, None))?;
+    api.patch_item_schedule(item_id, &Value::Object(body)).await
 }
 
 async fn execute_item_schedule(
@@ -668,12 +689,14 @@ fn range_input(
             positive_calendar_id(*id)?;
         }
     }
+    let include_overdue = list_ids.is_none();
     Ok(RangeInput {
         start,
         end,
         list_ids,
         include_done,
         include_feeds,
+        include_overdue,
     })
 }
 
@@ -695,6 +718,10 @@ fn range_query(input: &RangeInput) -> Result<Vec<(String, String)>, String> {
     if let Some(include_feeds) = input.include_feeds {
         query.push(("include_feeds".to_string(), include_feeds.to_string()));
     }
+    query.push((
+        "include_overdue".to_string(),
+        if input.include_overdue { "1" } else { "0" }.to_string(),
+    ));
     Ok(query)
 }
 
@@ -1359,7 +1386,8 @@ mod tests {
                 ("to".to_string(), "2026-12-27".to_string()),
                 ("list_ids".to_string(), "4,8".to_string()),
                 ("include_done".to_string(), "true".to_string()),
-                ("include_feeds".to_string(), "false".to_string())
+                ("include_feeds".to_string(), "false".to_string()),
+                ("include_overdue".to_string(), "0".to_string())
             ]
         );
         assert!(requests[3].starts_with("GET /api/calendar/sources HTTP/1.1"));
@@ -1368,7 +1396,8 @@ mod tests {
             query_values(&requests[6]),
             vec![
                 ("from".to_string(), "2026-12-26".to_string()),
-                ("to".to_string(), "2026-12-27".to_string())
+                ("to".to_string(), "2026-12-27".to_string()),
+                ("include_overdue".to_string(), "1".to_string())
             ]
         );
     }
@@ -1609,7 +1638,8 @@ mod tests {
             query_values(&requests[2]),
             vec![
                 ("from".to_string(), "2026-12-28".to_string()),
-                ("to".to_string(), "2026-12-29".to_string())
+                ("to".to_string(), "2026-12-29".to_string()),
+                ("include_overdue".to_string(), "1".to_string())
             ]
         );
     }
@@ -2407,7 +2437,7 @@ mod tests {
         assert_eq!(requests[0].method, "GET");
         assert_eq!(
             requests[0].path,
-            "/api/calendar/range?from=next+Monday+%2B+tea&to=2026-12-31&list_ids=4%2C8&include_done=true&include_feeds=false"
+            "/api/calendar/range?from=next+Monday+%2B+tea&to=2026-12-31&list_ids=4%2C8&include_done=true&include_feeds=false&include_overdue=0"
         );
         assert_eq!(requests[0].body, None);
         assert!(!requests[0].path.contains("schedule/preview"));

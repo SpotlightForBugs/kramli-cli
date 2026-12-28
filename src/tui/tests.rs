@@ -795,6 +795,38 @@ async fn stale_list_and_item_results_do_not_replace_current_data() {
 }
 
 #[kramli_test_macros::tokio_test]
+async fn live_reconciliation_refreshes_calendar_ranges() {
+    let (mut app, requests) = app_with_json_responses(vec![
+        json!([]),
+        json!({"start": "2026-07-06", "end": "2026-08-02", "events": []}),
+    ])
+    .await;
+    app.lists = vec![test_list()];
+    app.mode = ViewMode::Calendar;
+    app.content_mode = ViewMode::Calendar;
+    app.focus = FocusPane::Items;
+    app.calendar_view.selected_date = Some(SimpleDate {
+        year: 2026,
+        month: 7,
+        day: 14,
+    });
+    app.live_refresh_after = Some(Instant::now().checked_sub(Duration::from_secs(1)).unwrap());
+    app.flush_live_refreshes();
+    assert!(app.calendar_view.loading.is_some());
+    for _ in 0..20 {
+        app.drain_load_messages();
+        tokio::task::yield_now().await;
+    }
+    let requests = requests.await.expect("live refresh requests");
+    assert!(requests
+        .iter()
+        .any(|request| request.starts_with("GET /api/lists/1/items")));
+    assert!(requests
+        .iter()
+        .any(|request| request.starts_with("GET /api/calendar/range?")));
+}
+
+#[kramli_test_macros::tokio_test]
 async fn event_loop_idle_turn_is_followed_by_a_real_io_error() {
     let mut app = test_app();
     app.beta_consent_pending = false;

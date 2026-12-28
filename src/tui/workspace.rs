@@ -58,30 +58,27 @@ impl App {
             return Ok(());
         }
         let (due_date, progress, current_progress) = if editor.mode == EditorMode::QuickAdd {
-            (
-                if self.mode == ViewMode::Calendar {
-                    self.calendar_selected_date
-                        .map(format_iso_date)
-                        .unwrap_or_default()
-                } else {
-                    String::default()
-                },
-                String::default(),
-                String::default(),
-            )
+            (String::default(), String::default(), String::default())
         } else {
             let Some(values) = self.validate_editor_schedule_and_progress(&editor) else {
                 return Ok(());
             };
             values
         };
-        let body = build_item_editor_body(&editor, &text, &due_date, &progress, &current_progress)?;
+        let mut body =
+            build_item_editor_body(&editor, &text, &due_date, &progress, &current_progress)?;
+        if editor.mode == EditorMode::QuickAdd && self.mode == ViewMode::Calendar {
+            body.insert(
+                "planned_date".to_string(),
+                Value::String(format_iso_date(self.calendar_selected_or_today())),
+            );
+        }
         self.persist_item_editor(editor, body);
         Ok(())
     }
 
     pub(crate) fn persist_item_editor(&mut self, editor: EditorState, body: Map<String, Value>) {
-        let Some(list_id) = self.selected_list_id() else {
+        let Some(list_id) = self.calendar_destination_list_id() else {
             return;
         };
         let mode = editor.mode;
@@ -172,8 +169,16 @@ impl App {
         if !self.task_mutation_allowed() {
             return Ok(());
         }
-        if self.selected_list_id().is_none() {
-            self.status = Some(tr("output-no-lists"));
+        if self.calendar_destination_list_id().is_none() {
+            self.status = Some(
+                if self.mode == ViewMode::Calendar
+                    && self.calendar_view.scope == calendar_view::CalendarScope::Unified
+                {
+                    tr("tui-calendar-personal-unavailable")
+                } else {
+                    tr("output-no-lists")
+                },
+            );
             return Ok(());
         }
         self.editor_status = None;
@@ -1392,7 +1397,7 @@ mod tests {
         app.start_save_editor().unwrap();
         app.pending_operations.clear();
         app.mode = ViewMode::Calendar;
-        app.calendar_selected_date = Some(SimpleDate {
+        app.calendar_view.selected_date = Some(SimpleDate {
             year: 2026,
             month: 12,
             day: 27,

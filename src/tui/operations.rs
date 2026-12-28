@@ -59,6 +59,10 @@ pub(crate) enum OperationResult {
     Undo {
         result: Result<Value, String>,
     },
+    CalendarScheduleUpdated {
+        item_id: i64,
+        result: Result<Value, (String, Option<Value>)>,
+    },
 }
 
 impl App {
@@ -213,6 +217,10 @@ impl App {
                 self.invalidate_all_link_previews();
                 self.reload_items_force_background();
             }
+            OperationResult::CalendarScheduleUpdated {
+                item_id,
+                result: Ok(updated),
+            } => self.apply_calendar_schedule_updated(item_id, updated),
             _ => {}
         }
     }
@@ -220,7 +228,13 @@ impl App {
     fn apply_failed_operation(&mut self, pending: PendingOperation, result: OperationResult) {
         let note_conflict = failed_note_conflict(&result);
         let failed_note = failed_note_identity(&result);
+        let calendar_result = matches!(&result, OperationResult::CalendarScheduleUpdated { .. });
         let error = operation_result_error(result);
+        if calendar_result {
+            self.calendar_view.range_cache.clear();
+            self.calendar_view.selected_event_id = None;
+            self.ensure_calendar_range(true);
+        }
         if let Some((list_id, editor_instance_id, operation_id, payload)) = note_conflict {
             self.apply_note_save_conflict(
                 list_id,
@@ -687,6 +701,7 @@ fn operation_result_failed(result: &OperationResult) -> bool {
         OperationResult::ItemDeleted { result, .. }
         | OperationResult::Invite { result, .. }
         | OperationResult::Undo { result, .. } => result.is_err(),
+        OperationResult::CalendarScheduleUpdated { result, .. } => result.is_err(),
         OperationResult::CommentAdded { result, .. } => result.is_err(),
         OperationResult::AttachmentUploaded { result, .. } => result.is_err(),
         OperationResult::Members { result } => result.is_err(),
@@ -739,6 +754,7 @@ fn operation_result_error(result: OperationResult) -> String {
         OperationResult::ItemDeleted { result, .. }
         | OperationResult::Invite { result, .. }
         | OperationResult::Undo { result, .. } => result.unwrap_err(),
+        OperationResult::CalendarScheduleUpdated { result, .. } => result.unwrap_err().0,
         OperationResult::NoteSaved { result, .. } => result.unwrap_err().0,
         OperationResult::CommentAdded { result, .. } => result.unwrap_err(),
         OperationResult::AttachmentUploaded { result, .. } => result.unwrap_err(),

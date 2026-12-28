@@ -4,6 +4,7 @@ mod api;
 mod attachments;
 mod bundled_icons;
 mod calendar;
+mod calendar_events;
 mod cli;
 mod config;
 mod error_report;

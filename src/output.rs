@@ -1354,6 +1354,10 @@ mod tests {
             health_goal: None,
             health_last_value: None,
             health_last_sync_at: None,
+            revision: None,
+            end_date: None,
+            end_time: None,
+            duration_minutes: None,
         }
     }
 

@@ -13,6 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::calendar_events::CalendarRange;
 use crate::config::Config;
 use crate::models::{ListItem, ShoppingList};
 
@@ -35,6 +36,8 @@ pub(crate) struct TuiCache {
     pub(crate) lists: Vec<ShoppingList>,
     /// Item snapshots keyed by the API list id.
     pub(crate) items_by_list: BTreeMap<i64, Vec<ListItem>>,
+    /// Last fetched calendar ranges, keyed by scope, list, dates and filter.
+    pub(crate) calendar_ranges: BTreeMap<String, CalendarRange>,
     /// Snapshot creation time in seconds since the Unix epoch; zero for legacy data.
     pub(crate) saved_at: u64,
 }
@@ -46,11 +49,13 @@ impl TuiCache {
         profile_name: Option<String>,
         lists: Vec<ShoppingList>,
         items_by_list: BTreeMap<i64, Vec<ListItem>>,
+        calendar_ranges: BTreeMap<String, CalendarRange>,
     ) -> Self {
         let mut cache = Self {
             profile_name,
             lists,
             items_by_list,
+            calendar_ranges,
             saved_at: 0,
         };
         cache.touch();
@@ -265,12 +270,14 @@ mod tests {
                 Some("Ada".to_string()),
                 vec![sample_list(7, "Groceries"), sample_list(8, "Empty")],
                 items,
+                BTreeMap::new(),
             );
             cache.save().expect("cache snapshot should save");
 
             assert_eq!(TuiCache::path(), directory.0.join(CACHE_FILE_NAME));
             let loaded = TuiCache::load();
             assert_eq!(loaded.profile_name.as_deref(), Some("Ada"));
+            assert!(loaded.calendar_ranges.is_empty());
             assert_eq!(loaded.saved_at, cache.saved_at);
             assert_eq!(loaded.lists.len(), 2);
             assert_eq!(loaded.lists[0].name, "Groceries");
