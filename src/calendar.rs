@@ -2012,7 +2012,49 @@ mod tests {
             Some(String::new())
         );
         assert!(mcp_integer(&args, "id").is_err());
+        assert!(mcp_integer(&Map::new(), "id").is_err());
         assert!(required_mcp_string(&Map::new(), "url").is_err());
+        assert_eq!(
+            positive_id("bad"),
+            Err(tr_args(
+                "mcp-argument-must-int",
+                &[("name", "id".to_string())]
+            ))
+        );
+        assert_eq!(
+            positive_calendar_id(0),
+            Err(tr_args(
+                "mcp-argument-positive",
+                &[("name", "id".to_string())]
+            ))
+        );
+        assert_eq!(
+            positive_required_mcp_id(&Map::new(), "id"),
+            Err(tr_args(
+                "mcp-required-argument",
+                &[("name", "id".to_string())]
+            ))
+        );
+        assert!(calendar_dry_run(&CalendarCmd::Schedule {
+            item_id: 0,
+            due: None,
+            due_date: Some("2026-12-26".into()),
+            planned: None,
+            planned_date: None,
+            due_time: None,
+            planned_time: None,
+            revision: None,
+        })
+        .is_err());
+        assert_eq!(
+            schedule_alias(
+                &Some("today".into()),
+                &Some("tomorrow".into()),
+                "due",
+                "due_date"
+            ),
+            Err(argument_conflict("due", "due_date"))
+        );
     }
 
     #[kramli_test_macros::tokio_test]

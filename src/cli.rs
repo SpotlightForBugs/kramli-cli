@@ -5097,6 +5097,13 @@ mod tests {
             requests.await.expect("server should finish"),
             vec!["GET /api/items/5 HTTP/1.1"]
         );
+
+        let (api, requests) = api_with_responses(vec![json!([]).to_string()]).await;
+        assert!(fetch_item_by_id(&api, 5).await.is_err());
+        assert_eq!(
+            requests.await.expect("server should finish"),
+            vec!["GET /api/items/5 HTTP/1.1"]
+        );
     }
 
     #[kramli_test_macros::tokio_test]
