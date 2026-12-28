@@ -20537,6 +20537,67 @@ mod existing_tests {
     }
 
     #[kramli_test_macros::tokio_test]
+    async fn live_sync_start_forwards_events_and_shuts_down_cleanly() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind local live-sync server");
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            use futures_util::{SinkExt, StreamExt};
+            let (stream, _) = listener.accept().await.expect("accept local live sync");
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            socket
+                .send(tokio_tungstenite::tungstenite::Message::text(
+                    r#"0{"sid":"test"}"#,
+                ))
+                .await
+                .unwrap();
+            let _ = socket.next().await;
+            socket
+                .send(tokio_tungstenite::tungstenite::Message::text(
+                    r#"40{"sid":"test"}"#,
+                ))
+                .await
+                .unwrap();
+            socket
+                .send(tokio_tungstenite::tungstenite::Message::text(
+                    r#"42["item:created",{"list_id":1,"item":{"id":1,"text":"Live"}}]"#,
+                ))
+                .await
+                .unwrap();
+            let _ = socket.next().await;
+        });
+        let mut app = App::new(ApiClient::for_tests(&format!("http://{address}")));
+        app.start_live_sync();
+        assert!(app.live_sync.is_some());
+        let event = tokio::time::timeout(Duration::from_secs(2), app.rx.recv())
+            .await
+            .expect("forwarded live event should arrive")
+            .unwrap();
+        assert!(matches!(
+            event,
+            LoadMessage::Live {
+                event: crate::live_sync::LiveEvent::Connected { .. }
+            }
+        ));
+        let event = tokio::time::timeout(Duration::from_secs(2), app.rx.recv())
+            .await
+            .expect("forwarded item event should arrive")
+            .unwrap();
+        assert!(matches!(
+            event,
+            LoadMessage::Live {
+                event: crate::live_sync::LiveEvent::ItemsChanged {
+                    item_id: Some(1),
+                    ..
+                }
+            }
+        ));
+        app.live_sync.take().unwrap().shutdown().await;
+        server.await.expect("local live-sync server should finish");
+    }
+
+    #[kramli_test_macros::tokio_test]
     async fn live_subscription_and_note_reconciliation_follow_selected_list() {
         let (api, requests) = api_with_responses(vec![
             json!([{"id": 1, "list_id": 1, "text": "Refreshed"}]).to_string(),
