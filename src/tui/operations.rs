@@ -961,6 +961,7 @@ mod tests {
         assert_eq!(app.items_cache[&1][0].text, "done");
         assert!(app.live_refresh_after.is_some());
         assert!(app.cache_dirty);
+        assert_eq!(app.selected_item().map(|item| item.id), Some(1));
     }
 
     #[kramli_test_macros::test]
