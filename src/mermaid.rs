@@ -12,6 +12,7 @@ use std::path::PathBuf;
 #[cfg(test)]
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
+#[cfg(test)]
 use std::time::{Duration, Instant};
 
 use image::{load_from_memory, DynamicImage};
@@ -655,14 +656,19 @@ fn executable_in_path(name: &str) -> Option<PathBuf> {
     None
 }
 
+static RESVG_OPTIONS: std::sync::LazyLock<resvg::usvg::Options> = std::sync::LazyLock::new(|| {
+    let mut options = resvg::usvg::Options::default();
+    options.image_href_resolver.resolve_string = Box::new(|_, _| None);
+    options.fontdb_mut().load_system_fonts();
+    options
+});
+
 fn rasterize_svg(svg: &[u8]) -> Result<DynamicImage, String> {
     if svg.len() > MAX_SVG_BYTES {
         return Err("Mermaid SVG is too large".to_string());
     }
-    let mut options = resvg::usvg::Options::default();
-    options.image_href_resolver.resolve_string = Box::new(|_, _| None);
-    options.fontdb_mut().load_system_fonts();
-    let tree = resvg::usvg::Tree::from_data(svg, &options).map_err(|error| error.to_string())?;
+    let tree =
+        resvg::usvg::Tree::from_data(svg, &RESVG_OPTIONS).map_err(|error| error.to_string())?;
     let size = tree.size();
     let (width, height) = (size.width().ceil() as u32, size.height().ceil() as u32);
     if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
