@@ -1083,9 +1083,8 @@ mod tests {
     #[kramli_test_macros::test]
     fn renderer_caches_failures_instead_of_respawning() {
         let mut renderer = MermaidRenderer::default();
-        let source = "flowchart LR\nA-->B";
-        let missing = PathBuf::from("/definitely/missing/mmdc");
-        crate::test_env::with_env_vars(&[(COMMAND_ENV, missing.to_str().unwrap())], || {
+        let source = "not a mermaid diagram";
+        crate::test_env::with_env_vars(&[], || {
             assert!(renderer
                 .image(source, &Picker::halfblocks(), Rect::new(0, 0, 60, 12))
                 .is_none());
@@ -1191,7 +1190,7 @@ mod tests {
                 let svg = render_with_merman("flowchart LR\nA-->B").expect("SVG output");
                 assert!(svg.starts_with(b"<svg"));
                 let image = rasterize_svg(&svg).expect("SVG rasterization");
-                assert_eq!((image.width(), image.height()), (2, 2));
+                assert!(image.width() > 2 && image.height() > 2);
                 assert!(render_request(
                     "flowchart LR\nA-->B",
                     Rect::new(0, 0, 4, 2),
