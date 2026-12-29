@@ -60,6 +60,79 @@ pub(crate) struct OpaqueEmbed {
     pub(crate) ops: Vec<DeltaOp>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum NoteEmbedPreview {
+    HorizontalRule,
+    MarkdownTable(String),
+    Image {
+        source: String,
+        alt: Option<String>,
+    },
+    Video {
+        source: String,
+        title: Option<String>,
+    },
+    Other,
+}
+
+fn note_embed_preview(ops: &[DeltaOp]) -> NoteEmbedPreview {
+    let objects = ops
+        .iter()
+        .filter(|op| !op.insert.is_string())
+        .map(|op| &op.insert)
+        .collect::<Vec<_>>();
+    if objects.len() != 1 {
+        return NoteEmbedPreview::Other;
+    }
+    match objects[0].get("_type").and_then(Value::as_str) {
+        Some("horizontal-rule") => NoteEmbedPreview::HorizontalRule,
+        Some("table") => objects[0]
+            .get("markdown")
+            .and_then(Value::as_str)
+            .filter(|markdown| !markdown.trim().is_empty())
+            .map_or(NoteEmbedPreview::Other, |markdown| {
+                NoteEmbedPreview::MarkdownTable(markdown.to_string())
+            }),
+        Some("image") => embed_source(objects[0]).map_or(NoteEmbedPreview::Other, |source| {
+            NoteEmbedPreview::Image {
+                source,
+                alt: objects[0]
+                    .get("alt")
+                    .or_else(|| objects[0].get("title"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            }
+        }),
+        Some("video") => embed_source(objects[0]).map_or(NoteEmbedPreview::Other, |source| {
+            NoteEmbedPreview::Video {
+                source,
+                title: objects[0]
+                    .get("title")
+                    .or_else(|| objects[0].get("alt"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            }
+        }),
+        _ => NoteEmbedPreview::Other,
+    }
+}
+
+fn embed_source(embed: &Value) -> Option<String> {
+    embed
+        .get("source")
+        .or_else(|| embed.get("src"))
+        .or_else(|| embed.get("url"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|source| {
+            !source.is_empty()
+                && (source.starts_with('/')
+                    || reqwest::Url::parse(source)
+                        .is_ok_and(|url| matches!(url.scheme(), "http" | "https")))
+        })
+        .map(str::to_string)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum Segment {
     Text {
@@ -323,6 +396,60 @@ impl NoteDocument {
 
     pub(crate) fn quill_lines(&self) -> Vec<QuillLine> {
         quill_snapshot(self.rich_ops.as_deref().unwrap_or(&self.base_delta))
+    }
+
+    /// Read-only previews for the original embeds, in their document order.
+    /// Unsupported content remains opaque and is never reinterpreted for edits.
+    pub(crate) fn embed_previews(&self) -> Vec<NoteEmbedPreview> {
+        self.embeds
+            .iter()
+            .map(|embed| note_embed_preview(&embed.ops))
+            .collect()
+    }
+
+    /// Insert a member mention with the existing server-side link format.
+    /// `start` and `end` are character offsets into the visible Quill text.
+    pub(crate) fn insert_mention(
+        &mut self,
+        start: usize,
+        end: usize,
+        handle: &str,
+        user_id: i64,
+    ) -> Result<usize, String> {
+        let source = self
+            .rich_ops
+            .clone()
+            .unwrap_or_else(|| self.base_delta.clone());
+        let mut attributes = Map::new();
+        attributes.insert("a".to_string(), Value::String(format!("mention:{user_id}")));
+        let replacement = format!("@{handle}");
+        let chars = flatten_quill_chars(&source);
+        if start > end || end > chars.len() {
+            return Err(tr("cli-note-formatting-unsafe"));
+        }
+        if quill_line_ranges(&chars)
+            .into_iter()
+            .filter(|(line_start, line_end)| range_touches_line(start, end, *line_start, *line_end))
+            .any(|(line_start, line_end)| quill_line_is_opaque(&chars, line_start, line_end))
+        {
+            return Err(tr("note-embed-edit-blocked"));
+        }
+        let edited = replace_quill_chars(
+            &chars,
+            start,
+            end,
+            &replacement,
+            &attributes,
+            &Map::new(),
+            None,
+        );
+        let (lines, embeds) = project_lines(&rebuild_quill_ops(&edited));
+        self.markdown = render_lines(&lines);
+        self.lines = lines;
+        self.embeds = embeds;
+        self.rich_ops = Some(rebuild_quill_ops(&edited));
+        self.insertion_attributes = None;
+        Ok(start + replacement.chars().count())
     }
 
     /// Replace `start..end` using character offsets from `quill_lines`.

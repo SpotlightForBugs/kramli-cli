@@ -19,6 +19,18 @@ pub(crate) struct CalendarEvent {
     pub(crate) feed_id: Option<i64>,
     #[serde(default)]
     pub(crate) focus_id: Option<i64>,
+    #[serde(default)]
+    pub(crate) phase: Option<String>,
+    #[serde(default)]
+    pub(crate) source: Option<String>,
+    #[serde(default)]
+    pub(crate) started_at: Option<String>,
+    #[serde(default)]
+    pub(crate) ended_at: Option<String>,
+    #[serde(default)]
+    pub(crate) completed_at: Option<String>,
+    #[serde(default)]
+    pub(crate) note: Option<String>,
     pub(crate) title: String,
     pub(crate) date: String,
     #[serde(default)]
@@ -493,6 +505,12 @@ mod tests {
             list_id: Some(7),
             feed_id: None,
             focus_id: None,
+            phase: None,
+            source: None,
+            started_at: None,
+            ended_at: None,
+            completed_at: None,
+            note: None,
             title: "Example".to_string(),
             date: "2027-01-10".to_string(),
             start_date: Some("2027-01-10".to_string()),

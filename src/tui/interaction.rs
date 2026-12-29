@@ -115,9 +115,32 @@ impl TextBuffer {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum ConfirmationKind {
-    DeleteItem { item_id: i64, text: String },
-    DeleteList { list_id: i64, name: String },
-    DeleteFolder { folder_id: i64, name: String },
+    DeleteItem {
+        item_id: i64,
+        text: String,
+    },
+    DeleteList {
+        list_id: i64,
+        name: String,
+    },
+    LeaveList {
+        list_id: i64,
+        name: String,
+    },
+    DeleteFolder {
+        folder_id: i64,
+        name: String,
+    },
+    DeleteFocusSession {
+        session_id: i64,
+        title: String,
+    },
+    DeleteComment {
+        item_id: i64,
+        comment_id: i64,
+        text: String,
+    },
+    DiscardFocusSession,
     DiscardEditor,
     Quit,
 }
@@ -136,7 +159,7 @@ pub(crate) enum PaletteKey {
     Run(Option<FooterAction>),
 }
 
-pub(crate) const ALL_ACTIONS: [FooterAction; 15] = [
+pub(crate) const ALL_ACTIONS: [FooterAction; 17] = [
     FooterAction::Add,
     FooterAction::Edit,
     FooterAction::ToggleDone,
@@ -149,18 +172,21 @@ pub(crate) const ALL_ACTIONS: [FooterAction; 15] = [
     FooterAction::Members,
     FooterAction::Invite,
     FooterAction::ListSettings,
+    FooterAction::GlobalCalendar,
     FooterAction::Undo,
+    FooterAction::LeaveList,
     FooterAction::Help,
     FooterAction::Quit,
 ];
 
-pub(crate) const PRIMARY_ACTIONS: [FooterAction; 8] = [
+pub(crate) const PRIMARY_ACTIONS: [FooterAction; 9] = [
     FooterAction::Add,
     FooterAction::Edit,
     FooterAction::ToggleDone,
     FooterAction::Filter,
     FooterAction::ListSettings,
     FooterAction::Refresh,
+    FooterAction::Undo,
     FooterAction::Help,
     FooterAction::Quit,
 ];

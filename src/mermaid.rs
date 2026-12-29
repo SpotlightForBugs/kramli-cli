@@ -1,12 +1,15 @@
-//! Local Mermaid-to-SVG rendering and terminal image preparation.
+//! Self-contained Mermaid rendering and terminal image preparation.
 //!
-//! The optional `@mermaid-js/mermaid-cli` executable runs against a local
-//! Chromium installation. Nothing is downloaded or sent to a rendering service.
-//! If the executable or browser is unavailable, callers retain the source view.
+//! Merman parses and lays out supported diagrams in this process. SVGs are
+//! rasterized locally with resvg. No Node.js, Chromium, network renderer, or
+//! subprocess is used in production; unsupported diagrams retain their source.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+#[cfg(test)]
 use std::io::{Read, Write};
+#[cfg(test)]
 use std::path::PathBuf;
+#[cfg(test)]
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -20,12 +23,18 @@ use ratatui_image::{Resize, ResizeEncodeRender};
 const MAX_SOURCE_BYTES: usize = 128 * 1024;
 const MAX_SVG_BYTES: usize = 8 * 1024 * 1024;
 const MAX_DIMENSION: u32 = 4096;
+#[cfg(test)]
 const RENDER_TIMEOUT: Duration = Duration::from_secs(15);
-const COMMAND_ENV: &str = "KRAMLI_MERMAID_CLI";
-const PUPPETEER_ENV: &str = "KRAMLI_MERMAID_PUPPETEER_CONFIG";
-const CHROME_ENV: &str = "KRAMLI_MERMAID_CHROME";
-const CONFIG_ENV: &str = "KRAMLI_MERMAID_CONFIG";
+#[cfg(test)]
 const EDITOR_BACKGROUND: &str = "#121c27";
+#[cfg(test)]
+const COMMAND_ENV: &str = "KRAMLI_MERMAID_CLI";
+#[cfg(test)]
+const PUPPETEER_ENV: &str = "KRAMLI_MERMAID_PUPPETEER_CONFIG";
+#[cfg(test)]
+const CHROME_ENV: &str = "KRAMLI_MERMAID_CHROME";
+#[cfg(test)]
+const CONFIG_ENV: &str = "KRAMLI_MERMAID_CONFIG";
 
 pub(crate) fn looks_like_mermaid(source: &str) -> bool {
     let source = source.trim_start();
@@ -45,6 +54,56 @@ pub(crate) fn looks_like_mermaid(source: &str) -> bool {
     ]
     .iter()
     .any(|prefix| source.starts_with(prefix))
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct MermaidRange {
+    pub(crate) start_row: usize,
+    pub(crate) end_row: usize,
+    pub(crate) source: String,
+}
+
+pub(crate) fn mermaid_ranges(lines: &[crate::note::QuillLine]) -> Vec<MermaidRange> {
+    let mut ranges = Vec::new();
+    let mut source = String::default();
+    let mut source_row = 0;
+    let mut first_mermaid_row = None;
+    for (row, line) in lines.iter().enumerate() {
+        if line.block == crate::note::QuillBlockStyle::Code && !line.opaque {
+            if source.is_empty() {
+                source_row = row;
+            }
+            source.push_str(
+                &line
+                    .runs
+                    .iter()
+                    .map(|run| run.text.as_str())
+                    .collect::<String>(),
+            );
+            source.push('\n');
+            if looks_like_mermaid(&source) && first_mermaid_row.is_none() {
+                first_mermaid_row = Some(source_row);
+            }
+        } else if !source.is_empty() {
+            if looks_like_mermaid(&source) {
+                ranges.push(MermaidRange {
+                    start_row: first_mermaid_row.unwrap_or(source_row),
+                    end_row: row,
+                    source: source.clone(),
+                });
+            }
+            source.clear();
+            first_mermaid_row = None;
+        }
+    }
+    if !source.is_empty() && looks_like_mermaid(&source) {
+        ranges.push(MermaidRange {
+            start_row: first_mermaid_row.unwrap_or(source_row),
+            end_row: lines.len(),
+            source,
+        });
+    }
+    ranges
 }
 
 struct MermaidRequest {
@@ -130,7 +189,7 @@ fn render_request(
     let mut protocol = match protocol {
         Some(protocol) => protocol,
         None => {
-            let svg = render_with_mermaid_cli(source)?;
+            let svg = render_with_merman(source)?;
             let image = rasterize_svg(&svg)?;
             picker.new_resize_protocol(image)
         }
@@ -290,6 +349,7 @@ impl MermaidRenderer {
 }
 
 /// Render through a caller-provided executable for deterministic integration tests.
+#[cfg(test)]
 pub(crate) fn render_with_executable(
     executable: &std::path::Path,
     source: &str,
@@ -426,6 +486,7 @@ pub(crate) fn render_with_executable(
     Ok(output[start..].to_vec())
 }
 
+#[cfg(test)]
 fn read_bounded(
     reader: impl Read + Send + 'static,
     limit: u64,
@@ -437,6 +498,7 @@ fn read_bounded(
     })
 }
 
+#[cfg(test)]
 fn terminate_process_tree(child: &mut std::process::Child) {
     #[cfg(unix)]
     {
@@ -450,14 +512,33 @@ fn terminate_process_tree(child: &mut std::process::Child) {
     let _ = child.kill();
 }
 
-fn render_with_mermaid_cli(source: &str) -> Result<Vec<u8>, String> {
-    render_with_executable(&mermaid_executable(), source)
+fn render_with_merman(source: &str) -> Result<Vec<u8>, String> {
+    if source.trim().is_empty() || source.len() > MAX_SOURCE_BYTES {
+        return Err("empty or oversized Mermaid source".to_string());
+    }
+    let output = merman::Renderer::builder()
+        .with_theme_preset(
+            merman::theme::BuiltinPreset::Studio,
+            Some(merman::theme::Appearance::Dark),
+        )
+        .with_auto_output_profile()
+        .build()
+        .map_err(|error| error.to_string())?
+        .render_svg(source)
+        .map_err(|error| error.to_string())?;
+    let svg = output.svg().as_bytes().to_vec();
+    // Validate the actual SVG and dimensions through the same resvg path used
+    // for terminal images. Unsupported or oversized diagrams stay as source.
+    let _ = rasterize_svg(&svg)?;
+    Ok(svg)
 }
 
+#[cfg(test)]
 fn mermaid_executable() -> PathBuf {
     std::env::var_os(COMMAND_ENV).map_or_else(|| PathBuf::from("mmdc"), PathBuf::from)
 }
 
+#[cfg(test)]
 fn mermaid_config_arguments() -> Result<Vec<String>, String> {
     if let Some(path) = std::env::var_os(CONFIG_ENV) {
         return Ok(vec![
@@ -486,6 +567,7 @@ fn mermaid_config_arguments() -> Result<Vec<String>, String> {
     ])
 }
 
+#[cfg(test)]
 fn puppeteer_arguments() -> Result<Vec<String>, String> {
     if let Some(path) = std::env::var_os(PUPPETEER_ENV) {
         return Ok(vec![
@@ -509,6 +591,7 @@ fn puppeteer_arguments() -> Result<Vec<String>, String> {
     ])
 }
 
+#[cfg(test)]
 fn chrome_executable() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os(CHROME_ENV).map(PathBuf::from) {
         return path.is_file().then_some(path);
@@ -551,6 +634,7 @@ fn chrome_executable() -> Option<PathBuf> {
     .find_map(|name| executable_in_path(name))
 }
 
+#[cfg(test)]
 fn executable_in_path(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     for directory in std::env::split_paths(&path) {
@@ -1069,6 +1153,21 @@ mod tests {
     }
 
     #[kramli_test_macros::test]
+    fn merman_renders_supported_diagrams_without_external_tools() {
+        for source in [
+            "flowchart LR\nA[Start] --> B{Works?}\nB -->|Yes| C[Done]\nB -->|No| D[Retry]",
+            "sequenceDiagram\nAlice->>Bob: Request\nBob-->>Alice: Response",
+            "gantt\ntitle Roadmap\nsection Core\nTask one :a1, 2026-12-29, 3d\nTask two :a2, after a1, 2d",
+            "mindmap\n  root((Mermaid))\n    Flowchart\n    Sequence\n    Gantt",
+        ] {
+            let svg = render_with_merman(source).unwrap_or_else(|error| panic!("{source}: {error}"));
+            assert!(svg.starts_with(b"<svg"), "{source}");
+            let image = rasterize_svg(&svg).unwrap_or_else(|error| panic!("{source}: {error}"));
+            assert!(image.width() > 0 && image.height() > 0);
+        }
+    }
+
+    #[kramli_test_macros::test]
     #[cfg(unix)]
     fn executable_returns_only_the_svg_payload() {
         let root =
@@ -1089,7 +1188,7 @@ mod tests {
                 (PUPPETEER_ENV, root.to_str().unwrap()),
             ],
             || {
-                let svg = render_with_mermaid_cli("flowchart LR\nA-->B").expect("SVG output");
+                let svg = render_with_merman("flowchart LR\nA-->B").expect("SVG output");
                 assert!(svg.starts_with(b"<svg"));
                 let image = rasterize_svg(&svg).expect("SVG rasterization");
                 assert_eq!((image.width(), image.height()), (2, 2));

@@ -18,13 +18,12 @@ Markdown parsing uses `pulldown-cmark`; code highlighting uses `syntect`.
 Both are distributed under the MIT License. Their Rust packages retain the
 original license information in the Cargo dependency sources.
 
-## Mermaid CLI
+## Merman
 
-Optional local Mermaid preview invokes a user-installed `mmdc` executable from
-[`@mermaid-js/mermaid-cli`](https://github.com/mermaid-js/mermaid-cli) with a
-local Chromium-compatible browser. Mermaid CLI and Chromium are not bundled;
-refer to their respective distributions for license terms. No cloud rendering
-service is used.
+[`Merman`](https://github.com/Latias94/merman) parses, lays out, and renders
+Mermaid diagrams in the Kramli process. It is distributed under the MIT or
+Apache-2.0 licenses. No Node.js, Chromium, `mmdc`, or cloud rendering service
+is used.
 
 ## ratatui-image and resvg
 

@@ -14,6 +14,14 @@ pub(crate) struct PendingOperation {
     pub(crate) editor: Option<EditorState>,
     pub(crate) list_id: Option<i64>,
     pub(crate) before_items: Option<(i64, Vec<ListItem>)>,
+    pub(crate) toggle: Option<PendingToggle>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PendingToggle {
+    pub(crate) item_id: i64,
+    pub(crate) previous_done: bool,
+    pub(crate) generation: u64,
 }
 
 #[derive(Debug)]
@@ -46,11 +54,17 @@ pub(crate) enum OperationResult {
         item_id: i64,
         result: Result<ItemComment, String>,
     },
+    CommentDeleted {
+        item_id: i64,
+        comment_id: i64,
+        result: Result<Value, String>,
+    },
     AttachmentUploaded {
         item_id: i64,
         result: Result<crate::models::Attachment, String>,
     },
     Members {
+        list_id: i64,
         result: Result<Vec<Member>, String>,
     },
     Invite {
@@ -62,6 +76,13 @@ pub(crate) enum OperationResult {
     CalendarScheduleUpdated {
         item_id: i64,
         result: Result<Value, (String, Option<Value>)>,
+    },
+    FocusSessionUpdated {
+        result: Result<Value, String>,
+    },
+    FocusSessionDeleted {
+        session_id: i64,
+        result: Result<Value, String>,
     },
 }
 
@@ -90,6 +111,7 @@ impl App {
                 editor,
                 list_id,
                 before_items: None,
+                toggle: None,
             },
         );
         self.spawn_load(async move {
@@ -103,6 +125,15 @@ impl App {
     pub(crate) fn apply_operation_result(&mut self, operation_id: u64, result: OperationResult) {
         let Some(pending) = self.pending_operations.remove(&operation_id) else {
             return;
+        };
+        let current_toggle = match (&result, pending.toggle) {
+            (OperationResult::ItemToggled { item_id, .. }, Some(toggle))
+                if self.toggle_generations.get(item_id) == Some(&toggle.generation) =>
+            {
+                self.toggle_generations.remove(item_id);
+                Some(toggle)
+            }
+            _ => None,
         };
         self.saving_editor = self
             .pending_operations
@@ -119,7 +150,7 @@ impl App {
             self.live_refresh_after = Some(Instant::now() + Duration::from_millis(1200));
         }
         if operation_result_failed(&result) {
-            self.apply_failed_operation(pending, result);
+            self.apply_failed_operation(pending, result, current_toggle);
             return;
         }
 
@@ -131,18 +162,15 @@ impl App {
                 result: Ok(updated),
             } => self.apply_item_saved(mode, updated, pending),
             OperationResult::ItemToggled {
-                item_id,
+                item_id: _,
                 result: Ok(updated),
             } => {
-                replace_item_if_present(&mut self.items, updated);
-                if let Some(list_id) = self.selected_list_id() {
-                    self.items_cache.insert(list_id, self.items.clone());
+                if let Some(toggle) = current_toggle {
+                    self.apply_toggle_success(toggle.item_id, updated);
+                    self.set_status_text(tr("cli-item-toggled"));
                 }
-                self.mark_cache_dirty();
-                self.invalidate_item_link_previews(item_id);
-                self.set_selected_item_by_id(item_id);
-                self.set_status_text(tr("cli-item-toggled"));
-                self.load_link_previews_for_selected_item();
+                // Older completions belong to superseded toggles. They must
+                // not overwrite the latest optimistic state or move selection.
             }
             OperationResult::ItemDeleted {
                 item_id,
@@ -167,10 +195,11 @@ impl App {
                 item_id,
                 result: Ok(comment),
             } => {
-                self.comments_cache
-                    .entry(item_id)
-                    .or_default()
-                    .push(comment);
+                self.invalidate_comment_requests(item_id);
+                let comments = self.comments_cache.entry(item_id).or_default();
+                if !comments.iter().any(|current| current.id == comment.id) {
+                    comments.push(comment);
+                }
                 self.invalidate_item_link_previews(item_id);
                 if self.editor.as_ref().is_some_and(|editor| {
                     editor.mode == EditorMode::Comment && editor.item_id == Some(item_id)
@@ -178,8 +207,23 @@ impl App {
                     self.editor = None;
                 }
                 self.set_status_text(tr("label-comments"));
+                self.reconcile_comment_count(item_id);
+                if self.editor.is_none() {
+                    self.comment_browser = Some(comments::CommentBrowserState {
+                        item_id,
+                        selected: self
+                            .comments_cache
+                            .get(&item_id)
+                            .map_or(0, |comments| comments.len().saturating_sub(1)),
+                    });
+                }
                 self.load_link_previews_for_selected_item();
             }
+            OperationResult::CommentDeleted {
+                item_id,
+                comment_id,
+                result: Ok(_),
+            } => self.apply_comment_deleted(item_id, comment_id),
             OperationResult::AttachmentUploaded {
                 item_id,
                 result: Ok(attachment),
@@ -193,8 +237,10 @@ impl App {
                 self.reload_items_force_background();
             }
             OperationResult::Members {
+                list_id,
                 result: Ok(members),
             } => {
+                self.members_cache.insert(list_id, members.clone());
                 self.set_status_text(members_summary(&members));
             }
             OperationResult::Invite {
@@ -221,13 +267,60 @@ impl App {
                 item_id,
                 result: Ok(updated),
             } => self.apply_calendar_schedule_updated(item_id, updated),
+            OperationResult::FocusSessionUpdated {
+                result: Ok(updated),
+            } => {
+                let event_id = updated
+                    .get("session")
+                    .and_then(|session| session.get("id"))
+                    .and_then(Value::as_i64)
+                    .and_then(|session_id| {
+                        self.calendar_view.range.as_ref().and_then(|range| {
+                            range
+                                .events
+                                .iter()
+                                .find(|event| event.focus_id == Some(session_id))
+                        })
+                    })
+                    .map(|event| event.id.clone());
+                if let Some(updated_event) = updated
+                    .get("calendar_event")
+                    .or_else(|| updated.get("event"))
+                    .and_then(|event| serde_json::from_value(event.clone()).ok())
+                {
+                    self.update_focus_event(event_id.as_deref(), updated_event);
+                } else {
+                    self.apply_focus_session_update_to_range(event_id.as_deref(), &updated);
+                }
+                self.focus_session_editor = None;
+                self.set_status_text(tr("time-session-saved"));
+                self.refresh_calendar_after_focus_change();
+            }
+            OperationResult::FocusSessionDeleted {
+                session_id,
+                result: Ok(_),
+            } => {
+                self.remove_focus_session(session_id);
+                self.set_status_text(tr("time-session-deleted"));
+                self.refresh_calendar_after_focus_change();
+            }
             _ => {}
         }
     }
 
-    fn apply_failed_operation(&mut self, pending: PendingOperation, result: OperationResult) {
+    fn apply_failed_operation(
+        &mut self,
+        pending: PendingOperation,
+        result: OperationResult,
+        current_toggle: Option<PendingToggle>,
+    ) {
         let note_conflict = failed_note_conflict(&result);
         let failed_note = failed_note_identity(&result);
+        let focus_session_failed = matches!(
+            &result,
+            OperationResult::FocusSessionUpdated { .. }
+                | OperationResult::FocusSessionDeleted { .. }
+        );
         let calendar_result = matches!(&result, OperationResult::CalendarScheduleUpdated { .. });
         let error = operation_result_error(result);
         if calendar_result {
@@ -243,6 +336,9 @@ impl App {
                 payload,
                 &error,
             );
+        }
+        if let Some(toggle) = current_toggle {
+            self.restore_toggle(toggle);
         }
         if let Some((list_id, before)) = pending.before_items {
             self.items_cache.insert(list_id, before.clone());
@@ -267,6 +363,8 @@ impl App {
             if self.editor.is_none() {
                 self.editor = Some(editor);
             }
+            self.editor_status = Some(error);
+        } else if focus_session_failed {
             self.editor_status = Some(error);
         } else {
             self.set_error_status(error);
@@ -326,14 +424,17 @@ impl App {
         if self.selected_list_id() == list_id {
             upsert_item(&mut self.items, updated.clone());
             self.set_selected_item_by_id(updated_id);
-            if let Some(list_id) = list_id {
-                self.items_cache.insert(list_id, self.items.clone());
+            if list_id.is_some() {
+                self.sync_selected_items_cache();
             }
         } else if let Some(list_id) = list_id {
             self.items_cache
                 .entry(list_id)
                 .and_modify(|items| upsert_item(items, updated.clone()))
                 .or_insert_with(|| vec![updated.clone()]);
+        }
+        if let Some(list_id) = list_id {
+            self.reindex_cached_list(list_id);
         }
         self.mark_cache_dirty();
         if let Some(editor) = pending.editor {
@@ -367,9 +468,7 @@ impl App {
         if let Some(index) = self.items.iter().position(|item| item.id == item_id) {
             self.items.remove(index);
             self.selected_item = index.min(self.items.len().saturating_sub(1));
-            if let Some(list_id) = self.selected_list_id() {
-                self.items_cache.insert(list_id, self.items.clone());
-            }
+            self.sync_selected_items_cache();
         } else if reload_if_missing {
             self.reload_items_force_background();
         }
@@ -593,15 +692,29 @@ impl App {
         let Some(item_id) = self.selected_item().map(|item| item.id) else {
             return;
         };
-        let before_items = self
-            .selected_list_id()
-            .map(|list_id| (list_id, self.items.clone()));
+        let Some(list_id) = self.selected_list_id() else {
+            return;
+        };
+        let previous_done = self
+            .items
+            .iter()
+            .find(|item| item.id == item_id)
+            .map(|item| item.is_done.unwrap_or(false));
+        let Some(previous_done) = previous_done else {
+            return;
+        };
+        let generation = self
+            .toggle_generations
+            .get(&item_id)
+            .copied()
+            .unwrap_or(0)
+            .wrapping_add(1);
+        self.toggle_generations.insert(item_id, generation);
+        self.toggle_started_at.insert(item_id, Instant::now());
         if let Some(item) = self.items.iter_mut().find(|item| item.id == item_id) {
-            item.is_done = Some(!item.is_done.unwrap_or(false));
+            item.is_done = Some(!previous_done);
         }
-        if let Some(list_id) = self.selected_list_id() {
-            self.items_cache.insert(list_id, self.items.clone());
-        }
+        self.sync_selected_items_cache();
         let api = self.api.clone();
         self.spawn_operation(None, async move {
             let result = api
@@ -613,8 +726,56 @@ impl App {
             OperationResult::ItemToggled { item_id, result }
         });
         if let Some(pending) = self.pending_operations.get_mut(&self.next_operation_id) {
-            pending.before_items = before_items;
+            pending.toggle = Some(PendingToggle {
+                item_id,
+                previous_done,
+                generation,
+            });
+            pending.list_id = Some(list_id);
         }
+    }
+
+    fn apply_toggle_success(&mut self, item_id: i64, updated: ListItem) {
+        if let Some(item) = self.items.iter_mut().find(|item| item.id == item_id) {
+            item.is_done = updated.is_done;
+        }
+        if let Some(items) = self
+            .items_cache
+            .values_mut()
+            .find(|items| items.iter().any(|item| item.id == item_id))
+        {
+            if let Some(item) = items.iter_mut().find(|item| item.id == item_id) {
+                item.is_done = updated.is_done;
+            }
+        }
+        if let Some(list_id) = updated.list_id.or(self.selected_list_id()) {
+            if let Some(items) = self.items_cache.get(&list_id).cloned() {
+                self.update_list_counts(list_id, &items);
+            }
+        }
+        self.toggle_started_at.remove(&item_id);
+        self.mark_cache_dirty();
+        self.invalidate_item_link_previews(item_id);
+        self.load_link_previews_for_selected_item();
+    }
+
+    fn restore_toggle(&mut self, toggle: PendingToggle) {
+        for items in self
+            .items_cache
+            .values_mut()
+            .chain(std::iter::once(&mut self.items))
+        {
+            if let Some(item) = items.iter_mut().find(|item| item.id == toggle.item_id) {
+                item.is_done = Some(toggle.previous_done);
+            }
+        }
+        if let Some(list_id) = self.selected_list_id() {
+            if let Some(items) = self.items_cache.get(&list_id).cloned() {
+                self.update_list_counts(list_id, &items);
+            }
+        }
+        self.toggle_started_at.remove(&toggle.item_id);
+        self.mark_cache_dirty();
     }
 
     pub(crate) fn request_delete_item(&mut self) {
@@ -635,9 +796,7 @@ impl App {
             .selected_list_id()
             .map(|list_id| (list_id, self.items.clone()));
         self.items.retain(|item| item.id != item_id);
-        if let Some(list_id) = self.selected_list_id() {
-            self.items_cache.insert(list_id, self.items.clone());
-        }
+        self.sync_selected_items_cache();
         let api = self.api.clone();
         self.spawn_operation(None, async move {
             let result = api.delete(&format!("/items/{item_id}")).await;
@@ -655,7 +814,7 @@ impl App {
         let api = self.api.clone();
         self.spawn_operation(None, async move {
             let result = api.get(&format!("/lists/{list_id}/members")).await;
-            OperationResult::Members { result }
+            OperationResult::Members { list_id, result }
         });
     }
 
@@ -702,13 +861,17 @@ fn operation_result_failed(result: &OperationResult) -> bool {
         | OperationResult::Invite { result, .. }
         | OperationResult::Undo { result, .. } => result.is_err(),
         OperationResult::CalendarScheduleUpdated { result, .. } => result.is_err(),
+        OperationResult::FocusSessionUpdated { result }
+        | OperationResult::FocusSessionDeleted { result, .. } => result.is_err(),
         OperationResult::CommentAdded { result, .. } => result.is_err(),
+        OperationResult::CommentDeleted { result, .. } => result.is_err(),
         OperationResult::AttachmentUploaded { result, .. } => result.is_err(),
-        OperationResult::Members { result } => result.is_err(),
+        OperationResult::Members { result, .. } => result.is_err(),
         OperationResult::Folders { result } => result.is_err(),
         OperationResult::WorkspaceMutation(mutation) => match mutation {
             WorkspaceMutation::ListSaved { result, .. } => result.is_err(),
             WorkspaceMutation::ListDeleted { result, .. }
+            | WorkspaceMutation::ListLeft { result, .. }
             | WorkspaceMutation::FolderDeleted { result, .. } => result.is_err(),
             WorkspaceMutation::ViewModeSaved { result, .. } => result.is_err(),
             WorkspaceMutation::FolderSaved { result } => result.is_err(),
@@ -755,10 +918,13 @@ fn operation_result_error(result: OperationResult) -> String {
         | OperationResult::Invite { result, .. }
         | OperationResult::Undo { result, .. } => result.unwrap_err(),
         OperationResult::CalendarScheduleUpdated { result, .. } => result.unwrap_err().0,
+        OperationResult::FocusSessionUpdated { result }
+        | OperationResult::FocusSessionDeleted { result, .. } => result.unwrap_err(),
         OperationResult::NoteSaved { result, .. } => result.unwrap_err().0,
         OperationResult::CommentAdded { result, .. } => result.unwrap_err(),
+        OperationResult::CommentDeleted { result, .. } => result.unwrap_err(),
         OperationResult::AttachmentUploaded { result, .. } => result.unwrap_err(),
-        OperationResult::Members { result } => result.unwrap_err(),
+        OperationResult::Members { result, .. } => result.unwrap_err(),
         OperationResult::Folders { result } => result.unwrap_err(),
         OperationResult::WorkspaceMutation(mutation) => workspace_mutation_error(mutation),
     }
@@ -768,6 +934,7 @@ fn workspace_mutation_error(mutation: WorkspaceMutation) -> String {
     match mutation {
         WorkspaceMutation::ListSaved { result, .. } => result.unwrap_err(),
         WorkspaceMutation::ListDeleted { result, .. }
+        | WorkspaceMutation::ListLeft { result, .. }
         | WorkspaceMutation::FolderDeleted { result, .. } => result.unwrap_err(),
         WorkspaceMutation::ViewModeSaved { result, .. } => result.unwrap_err(),
         WorkspaceMutation::FolderSaved { result } => result.unwrap_err(),
@@ -779,12 +946,6 @@ fn upsert_item(items: &mut Vec<ListItem>, item: ListItem) {
         items[index] = item;
     } else {
         items.push(item);
-    }
-}
-
-fn replace_item_if_present(items: &mut [ListItem], item: ListItem) {
-    if let Some(slot) = items.iter_mut().find(|candidate| candidate.id == item.id) {
-        *slot = item;
     }
 }
 
@@ -837,7 +998,8 @@ mod tests {
             PendingOperation {
                 editor,
                 list_id: Some(1),
-                before_items: Some((1, vec![sample_item(1, "before")])),
+                before_items: None,
+                toggle: None,
             },
         );
         id
@@ -881,6 +1043,7 @@ mod tests {
                 editor: None,
                 list_id: Some(1),
                 before_items: None,
+                toggle: None,
             },
         );
         assert!(app.items_cache[&1].iter().any(|item| item.text == "other"));
@@ -965,7 +1128,14 @@ mod tests {
         let mut item = sample_item(1, "done");
         item.is_done = Some(true);
         app.items = vec![item];
+        app.items_cache.insert(1, app.items.clone());
+        app.toggle_generations.insert(1, 1);
         let id = pending(&mut app, None);
+        app.pending_operations.get_mut(&id).unwrap().toggle = Some(PendingToggle {
+            item_id: 1,
+            previous_done: false,
+            generation: 1,
+        });
         app.apply_operation_result(
             id,
             OperationResult::ItemToggled {
@@ -980,11 +1150,157 @@ mod tests {
         assert_eq!(app.selected_item().map(|item| item.id), Some(1));
     }
 
+    #[kramli_test_macros::tokio_test]
+    async fn rapid_toggle_completions_preserve_selection_and_latest_done_state() {
+        let mut app = test_app();
+        app.lists = vec![test_list()];
+        app.items = vec![sample_item(1, "first"), sample_item(2, "second")];
+        app.items_cache.insert(1, app.items.clone());
+        app.toggle_generations.insert(1, 1);
+        app.toggle_generations.insert(2, 1);
+        let first = pending(&mut app, None);
+        app.pending_operations.get_mut(&first).unwrap().before_items = None;
+        app.pending_operations.get_mut(&first).unwrap().toggle = Some(PendingToggle {
+            item_id: 1,
+            previous_done: false,
+            generation: 1,
+        });
+        let second = pending(&mut app, None);
+        app.pending_operations
+            .get_mut(&second)
+            .unwrap()
+            .before_items = None;
+        app.pending_operations.get_mut(&second).unwrap().toggle = Some(PendingToggle {
+            item_id: 2,
+            previous_done: false,
+            generation: 1,
+        });
+        app.selected_item = 1;
+
+        let mut updated_second = sample_item(2, "server second");
+        updated_second.is_done = Some(true);
+        app.apply_operation_result(
+            second,
+            OperationResult::ItemToggled {
+                item_id: 2,
+                result: Ok(updated_second),
+            },
+        );
+        assert_eq!(app.selected_item, 1);
+        let mut updated_first = sample_item(1, "server first");
+        updated_first.is_done = Some(true);
+        app.apply_operation_result(
+            first,
+            OperationResult::ItemToggled {
+                item_id: 1,
+                result: Ok(updated_first),
+            },
+        );
+        assert_eq!(app.selected_item, 1);
+        assert_eq!(app.selected_item().map(|item| item.id), Some(2));
+        assert_eq!(
+            app.items[0].text, "first",
+            "unrelated fields stay optimistic"
+        );
+        assert_eq!(app.items[0].is_done, Some(true));
+        assert_eq!(app.items[1].text, "second");
+        assert!(app.toggle_generations.is_empty());
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn superseded_toggle_response_cannot_overwrite_or_move_newer_selection() {
+        let mut app = test_app();
+        app.lists = vec![test_list()];
+        app.items = vec![sample_item(1, "first"), sample_item(2, "second")];
+        app.items_cache.insert(1, app.items.clone());
+        app.toggle_generations.insert(1, 2);
+        let first = pending(&mut app, None);
+        app.pending_operations.get_mut(&first).unwrap().before_items = None;
+        app.pending_operations.get_mut(&first).unwrap().toggle = Some(PendingToggle {
+            item_id: 1,
+            previous_done: false,
+            generation: 1,
+        });
+        let second = pending(&mut app, None);
+        app.pending_operations
+            .get_mut(&second)
+            .unwrap()
+            .before_items = None;
+        app.pending_operations.get_mut(&second).unwrap().toggle = Some(PendingToggle {
+            item_id: 1,
+            previous_done: false,
+            generation: 2,
+        });
+        app.items[0].is_done = Some(false);
+        app.items_cache.get_mut(&1).unwrap()[0].is_done = Some(false);
+        app.selected_item = 1;
+        let mut stale = sample_item(1, "stale");
+        stale.is_done = Some(true);
+        app.apply_operation_result(
+            first,
+            OperationResult::ItemToggled {
+                item_id: 1,
+                result: Ok(stale),
+            },
+        );
+        assert_eq!(app.items[0].is_done, Some(false));
+        assert_eq!(app.selected_item, 1);
+        assert_eq!(app.toggle_generations.get(&1), Some(&2));
+        app.apply_operation_result(
+            second,
+            OperationResult::ItemToggled {
+                item_id: 1,
+                result: Err("offline".into()),
+            },
+        );
+        assert_eq!(app.items[0].is_done, Some(false));
+        assert_eq!(app.items_cache[&1][0].is_done, Some(false));
+        assert_eq!(app.selected_item, 1);
+        assert!(app.toggle_generations.is_empty());
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn failed_toggle_restores_only_that_item_not_later_changes() {
+        let mut app = test_app();
+        app.lists = vec![test_list()];
+        app.items = vec![sample_item(1, "first"), sample_item(2, "second")];
+        app.items_cache.insert(1, app.items.clone());
+        app.toggle_generations.insert(1, 1);
+        let id = pending(&mut app, None);
+        app.pending_operations.get_mut(&id).unwrap().before_items = None;
+        app.pending_operations.get_mut(&id).unwrap().toggle = Some(PendingToggle {
+            item_id: 1,
+            previous_done: false,
+            generation: 1,
+        });
+        app.items[0].is_done = Some(true);
+        app.items[1].is_done = Some(true);
+        app.items_cache
+            .get_mut(&1)
+            .unwrap()
+            .iter_mut()
+            .for_each(|item| item.is_done = Some(true));
+        app.selected_item = 1;
+        app.apply_operation_result(
+            id,
+            OperationResult::ItemToggled {
+                item_id: 1,
+                result: Err("offline".into()),
+            },
+        );
+        assert_eq!(app.items[0].is_done, Some(false));
+        assert_eq!(app.items[1].is_done, Some(true));
+        assert_eq!(app.selected_item, 1);
+        assert_eq!(app.lists[0].done_count, Some(1));
+    }
+
     #[kramli_test_macros::test]
     fn operation_errors_restore_pending_state_and_prior_items() {
         let mut app = test_app();
         app.lists = vec![test_list()];
         let id = pending(&mut app, Some(EditorState::blank(EditorMode::Create, None)));
+        app.pending_operations.get_mut(&id).unwrap().before_items =
+            Some((1, vec![sample_item(1, "before")]));
         app.apply_operation_result(
             id,
             OperationResult::ItemSaved {
@@ -1030,6 +1346,7 @@ mod tests {
         app.apply_operation_result(
             id,
             OperationResult::Members {
+                list_id: 1,
                 result: Err("failed".into()),
             },
         );
@@ -1445,6 +1762,7 @@ mod tests {
                 editor: None,
                 list_id: Some(1),
                 before_items: None,
+                toggle: None,
             },
         );
         assert_eq!(app.items_cache[&1][0].text, "saved elsewhere");

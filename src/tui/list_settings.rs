@@ -82,6 +82,10 @@ pub(crate) enum WorkspaceMutation {
         list_id: i64,
         result: Result<ShoppingList, String>,
     },
+    ListLeft {
+        list_id: i64,
+        result: Result<Value, String>,
+    },
 }
 
 impl App {
@@ -135,6 +139,15 @@ impl App {
             KeyCode::Char('d') => {
                 if let Some(list_id) = state.list_id {
                     self.confirmation = Some(interaction::ConfirmationKind::DeleteList {
+                        list_id,
+                        name: state.name.clone(),
+                    });
+                }
+                return;
+            }
+            KeyCode::Char('X') => {
+                if let Some(list_id) = state.list_id {
+                    self.confirmation = Some(interaction::ConfirmationKind::LeaveList {
                         list_id,
                         name: state.name.clone(),
                     });
@@ -316,6 +329,22 @@ impl App {
         self.list_settings = None;
     }
 
+    pub(crate) fn start_leave_list(&mut self, list_id: i64) {
+        let api = self.api.clone();
+        self.spawn_operation(None, async move {
+            OperationResult::WorkspaceMutation(WorkspaceMutation::ListLeft {
+                list_id,
+                result: api
+                    .post(
+                        &format!("/lists/{list_id}/leave"),
+                        &Value::Object(Map::new()),
+                    )
+                    .await,
+            })
+        });
+        self.list_settings = None;
+    }
+
     pub(crate) fn start_view_mode(&mut self, list_id: i64, mode: String) {
         let api = self.api.clone();
         self.spawn_operation(None, async move {
@@ -400,13 +429,26 @@ impl App {
             WorkspaceMutation::ListDeleted {
                 list_id,
                 result: Ok(_),
+            }
+            | WorkspaceMutation::ListLeft {
+                list_id,
+                result: Ok(_),
             } => {
+                let leaving = matches!(mutation, WorkspaceMutation::ListLeft { .. });
                 self.lists.retain(|list| list.id != list_id);
                 self.items_cache.remove(&list_id);
+                self.items.clear();
                 self.selected_list = self.selected_list.min(self.lists.len().saturating_sub(1));
                 self.list_settings = None;
+                self.sync_mode_to_selected_list();
+                self.rebuild_local_search_index();
                 self.load_items_for_selected_list(false);
-                self.set_status_text(tr("cli-list-deleted"));
+                self.mark_cache_dirty();
+                self.set_status_text(if leaving {
+                    tr("cli-list-left")
+                } else {
+                    tr("cli-list-deleted")
+                });
             }
             WorkspaceMutation::FolderSaved { result: Ok(folder) } => {
                 if let Some(existing) = self.folders.iter_mut().find(|entry| entry.id == folder.id)
@@ -449,6 +491,9 @@ impl App {
                 result: Err(error), ..
             }
             | WorkspaceMutation::ListDeleted {
+                result: Err(error), ..
+            }
+            | WorkspaceMutation::ListLeft {
                 result: Err(error), ..
             }
             | WorkspaceMutation::FolderSaved { result: Err(error) }
@@ -514,8 +559,8 @@ pub(crate) fn draw_list_settings(frame: &mut Frame<'_>, app: &App) {
     frame.render_widget(
         Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(ACCENT))
-            .style(Style::default().bg(SURFACE_BG))
+            .border_style(Style::default().fg(ACCENT()))
+            .style(Style::default().bg(SURFACE_BG()))
             .title(tr("tui-list-settings-title")),
         outer,
     );
@@ -537,11 +582,11 @@ pub(crate) fn draw_list_settings(frame: &mut Frame<'_>, app: &App) {
         Line::from(vec![
             Span::styled(
                 format!("{}: ", tr("label-name").trim_end_matches(':')),
-                Style::default().fg(MUTED_TEXT),
+                Style::default().fg(MUTED_TEXT()),
             ),
             Span::styled(
                 format!("{}▏{}", &state.name[..cursor], &state.name[cursor..]),
-                Style::default().fg(Color::White).bg(FIELD_BG),
+                Style::default().fg(Color::White).bg(FIELD_BG()),
             ),
         ]),
         Line::from(format!(
@@ -590,7 +635,7 @@ fn view_mode_title(mode: ViewMode) -> String {
     match mode {
         ViewMode::List | ViewMode::Lists => tr("view-list"),
         ViewMode::Kanban => tr("view-board"),
-        ViewMode::Calendar => tr("view-calendar"),
+        ViewMode::Calendar | ViewMode::UnifiedCalendar => tr("view-calendar"),
     }
 }
 

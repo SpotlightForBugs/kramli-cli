@@ -7,6 +7,7 @@
 
 use crate::config::Config;
 use sentry::protocol::{Context, Event, Frame, Map, SpanStatus, Stacktrace, Value};
+#[cfg(not(test))]
 use sentry::transports::DefaultTransportFactory;
 use sentry::{Envelope, Transport, TransportFactory, TransportOptions};
 use std::path::Path;
@@ -64,6 +65,9 @@ static LAST_HTTP_CALL: Mutex<Option<HttpCallContext>> = Mutex::new(None);
 pub(crate) fn is_enabled() -> bool {
     Config::load().telemetry_enabled()
 }
+
+#[cfg(test)]
+pub(crate) static TEST_TELEMETRY_INIT_LOCK: Mutex<()> = Mutex::new(());
 
 /// Return the Sentry trace sampling rate from environment configuration.
 pub(crate) fn traces_sample_rate() -> f32 {
@@ -473,11 +477,35 @@ fn scrub_transaction(
     transaction
 }
 
+#[cfg(test)]
+struct NoopTransport;
+
+#[cfg(test)]
+impl Transport for NoopTransport {
+    fn send_envelope(&self, _envelope: Envelope) {}
+
+    fn flush(&self, _timeout: Duration) -> bool {
+        true
+    }
+
+    fn shutdown(&self, _timeout: Duration) -> bool {
+        true
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct ScrubbingTransportFactory;
 
 impl TransportFactory for ScrubbingTransportFactory {
     fn create_transport_with_options(&self, options: TransportOptions) -> Arc<dyn Transport> {
+        #[cfg(test)]
+        {
+            let _ = options;
+            Arc::new(ScrubbingTransport {
+                inner: Arc::new(NoopTransport),
+            })
+        }
+        #[cfg(not(test))]
         Arc::new(ScrubbingTransport {
             inner: DefaultTransportFactory.create_transport_with_options(options),
         })

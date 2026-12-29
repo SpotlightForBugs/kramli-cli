@@ -2,7 +2,7 @@ use crossterm::event::{KeyCode, KeyEvent};
 use serde_json::{Map, Value};
 
 use crate::i18n::{tr, tr_args};
-use crate::schedule_text::{resolve_sentence_schedule, SentenceSchedule};
+use crate::schedule_text::SentenceSchedule;
 
 use super::interaction::{
     fit_display_cell, handle_grouped_editor_key, is_palette_shortcut, paste_into_editor,
@@ -12,6 +12,79 @@ use super::operations::OperationResult;
 use super::*;
 
 impl App {
+    pub(crate) fn refresh_quick_add_schedule_preview(&mut self) {
+        self.quick_add_schedule_generation = self.quick_add_schedule_generation.wrapping_add(1);
+        self.quick_add_schedule_preview = None;
+        self.quick_add_schedule_loading = false;
+        let generation = self.quick_add_schedule_generation;
+        let Some(text) = self
+            .editor
+            .as_ref()
+            .filter(|editor| editor.mode == EditorMode::QuickAdd)
+            .map(|editor| editor.text.clone())
+        else {
+            return;
+        };
+        if !quick_add_schedule_candidate(&text) {
+            return;
+        }
+        self.quick_add_schedule_loading = true;
+        if let Some(task) = self.quick_add_schedule_task.take() {
+            task.abort();
+        }
+        let api = self.api.clone();
+        let (default_field, reference_date) = self.quick_add_schedule_context();
+        self.quick_add_schedule_task = Some(self.spawn_load(async move {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let result = if let Some(reference_date) = reference_date {
+                crate::schedule_text::resolve_sentence_schedule_with_context(
+                    &api,
+                    &text,
+                    default_field,
+                    Some(reference_date.as_str()),
+                )
+                .await
+            } else {
+                crate::schedule_text::resolve_sentence_schedule(&api, &text).await
+            }
+            .unwrap_or(None);
+            super::LoadMessage::QuickAddSchedulePreview {
+                generation,
+                text,
+                result,
+            }
+        }));
+    }
+
+    fn quick_add_schedule_context(&self) -> (&'static str, Option<String>) {
+        if matches!(self.mode, ViewMode::Calendar | ViewMode::UnifiedCalendar) {
+            (
+                "planned",
+                Some(format_iso_date(self.calendar_selected_or_today())),
+            )
+        } else {
+            ("due", None)
+        }
+    }
+
+    pub(crate) fn apply_quick_add_schedule_preview(
+        &mut self,
+        generation: u64,
+        text: String,
+        result: Option<SentenceSchedule>,
+    ) {
+        if generation != self.quick_add_schedule_generation
+            || self
+                .editor
+                .as_ref()
+                .is_none_or(|editor| editor.mode != EditorMode::QuickAdd || editor.text != text)
+        {
+            return;
+        }
+        self.quick_add_schedule_loading = false;
+        self.quick_add_schedule_preview = result;
+    }
+
     pub(crate) fn start_save_editor(&mut self) -> Result<(), String> {
         self.drain_load_messages();
         let Some(editor) = self.editor.as_ref().cloned() else {
@@ -67,7 +140,9 @@ impl App {
         };
         let mut body =
             build_item_editor_body(&editor, &text, &due_date, &progress, &current_progress)?;
-        if editor.mode == EditorMode::QuickAdd && self.mode == ViewMode::Calendar {
+        if editor.mode == EditorMode::QuickAdd
+            && matches!(self.mode, ViewMode::Calendar | ViewMode::UnifiedCalendar)
+        {
             body.insert(
                 "planned_date".to_string(),
                 Value::String(format_iso_date(self.calendar_selected_or_today())),
@@ -129,13 +204,21 @@ impl App {
             self.editor = None;
         }
         let api = self.api.clone();
+        let (default_field, reference_date) = self.quick_add_schedule_context();
         self.spawn_operation(Some(editor), async move {
             let mut body = body;
             if mode == EditorMode::QuickAdd {
                 if let Some(text) = body.get("text").and_then(Value::as_str) {
                     if quick_add_schedule_candidate(text) {
                         if let Some(schedule) =
-                            resolve_sentence_schedule(&api, text).await.unwrap_or(None)
+                            crate::schedule_text::resolve_sentence_schedule_with_context(
+                                &api,
+                                text,
+                                default_field,
+                                reference_date.as_deref(),
+                            )
+                            .await
+                            .unwrap_or(None)
                         {
                             apply_sentence_schedule(&mut body, schedule);
                         }
@@ -171,7 +254,7 @@ impl App {
         }
         if self.calendar_destination_list_id().is_none() {
             self.status = Some(
-                if self.mode == ViewMode::Calendar
+                if matches!(self.mode, ViewMode::Calendar | ViewMode::UnifiedCalendar)
                     && self.calendar_view.scope == calendar_view::CalendarScope::Unified
                 {
                     tr("tui-calendar-personal-unavailable")
@@ -183,6 +266,7 @@ impl App {
         }
         self.editor_status = None;
         self.editor = Some(EditorState::blank(EditorMode::QuickAdd, None));
+        self.refresh_quick_add_schedule_preview();
         Ok(())
     }
 
@@ -193,7 +277,12 @@ impl App {
     }
 
     pub(crate) fn request_editor_close(&mut self) {
-        if self.editor.as_ref().is_some_and(EditorState::is_dirty) {
+        if self.editor.as_ref().is_some_and(EditorState::is_dirty)
+            || self
+                .focus_session_editor
+                .as_ref()
+                .is_some_and(FocusSessionEditorState::is_dirty)
+        {
             self.confirmation = Some(ConfirmationKind::DiscardEditor);
         } else {
             self.editor = None;
@@ -203,6 +292,10 @@ impl App {
 
     pub(crate) fn request_quit(&mut self) {
         if self.editor.as_ref().is_some_and(EditorState::is_dirty)
+            || self
+                .focus_session_editor
+                .as_ref()
+                .is_some_and(FocusSessionEditorState::is_dirty)
             || self
                 .note_editor
                 .as_ref()
@@ -230,6 +323,16 @@ impl App {
             return self.start_save_editor();
         }
         if key.code == KeyCode::Esc {
+            if self
+                .editor
+                .as_ref()
+                .is_some_and(|editor| editor.mention_start.is_some())
+            {
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.mention_start = None;
+                }
+                return Ok(());
+            }
             self.request_editor_close();
             return Ok(());
         }
@@ -240,6 +343,12 @@ impl App {
             return self.handle_palette_editor_key(key).await;
         }
         let active_field = self.editor.as_ref().map(|editor| editor.active_field);
+        if self.handle_editor_mention_key(key) == Some(true) {
+            if mode == EditorMode::QuickAdd {
+                self.refresh_quick_add_schedule_preview();
+            }
+            return Ok(());
+        }
         if should_submit_editor_key(mode, active_field, key) {
             return self.start_save_editor();
         }
@@ -259,6 +368,7 @@ impl App {
         } else {
             Vec::new()
         };
+        let text_before = self.editor.as_ref().map(|editor| editor.text.clone());
         let tags = if matches!(mode, EditorMode::Create | EditorMode::Edit)
             && active_field == Some(EditorField::Tags)
             && (key.modifiers.contains(KeyModifiers::ALT)
@@ -269,10 +379,23 @@ impl App {
         } else {
             Vec::new()
         };
+        let active_field_before = active_field;
         let handled = self
             .editor
             .as_mut()
             .is_some_and(|editor| apply_grouped_editor_input(editor, mode, key, &choices, &tags));
+        if active_field_before != self.editor.as_ref().map(|editor| editor.active_field) {
+            if let Some(editor) = self.editor.as_mut() {
+                editor.mention_start = None;
+                editor.mention_completion.selected = 0;
+            }
+        }
+        self.update_editor_mention_start();
+        if mode == EditorMode::QuickAdd
+            && text_before != self.editor.as_ref().map(|editor| editor.text.clone())
+        {
+            self.refresh_quick_add_schedule_preview();
+        }
         if !handled {
             self.editor_status = Some(tr("tui-input-invalid"));
         }
@@ -306,7 +429,11 @@ impl App {
             KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
                 self.confirmation = None;
             }
-            KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+            KeyCode::Enter
+            | KeyCode::Char('y')
+            | KeyCode::Char('Y')
+            | KeyCode::Char('j')
+            | KeyCode::Char('J') => {
                 self.confirmation = None;
                 match confirmation {
                     ConfirmationKind::DeleteItem { item_id, .. } => {
@@ -315,8 +442,24 @@ impl App {
                     ConfirmationKind::DeleteList { list_id, .. } => {
                         self.start_delete_list(list_id);
                     }
+                    ConfirmationKind::LeaveList { list_id, .. } => {
+                        self.start_leave_list(list_id);
+                    }
                     ConfirmationKind::DeleteFolder { folder_id, .. } => {
                         self.start_delete_folder(folder_id);
+                    }
+                    ConfirmationKind::DeleteComment {
+                        item_id,
+                        comment_id,
+                        ..
+                    } => {
+                        self.start_comment_delete(item_id, comment_id);
+                    }
+                    ConfirmationKind::DeleteFocusSession { session_id, .. } => {
+                        self.delete_focus_session(session_id);
+                    }
+                    ConfirmationKind::DiscardFocusSession => {
+                        self.focus_session_editor = None;
                     }
                     ConfirmationKind::DiscardEditor => {
                         self.editor = None;
@@ -438,6 +581,10 @@ pub(crate) fn draw_workspace_editor(frame: &mut Frame<'_>, app: &mut App) {
     let Some(mode) = app.editor.as_ref().map(|editor| editor.mode) else {
         return;
     };
+    if app.local_search_return.is_some() {
+        draw_local_search(frame, app);
+        return;
+    }
     if mode == EditorMode::Palette {
         draw_palette(frame, app);
         return;
@@ -465,8 +612,8 @@ pub(crate) fn draw_workspace_editor(frame: &mut Frame<'_>, app: &mut App) {
     frame.render_widget(
         Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(ACCENT))
-            .style(Style::default().bg(SURFACE_BG))
+            .border_style(Style::default().fg(ACCENT()))
+            .style(Style::default().bg(SURFACE_BG()))
             .title(title),
         layout.outer,
     );
@@ -478,7 +625,7 @@ pub(crate) fn draw_workspace_editor(frame: &mut Frame<'_>, app: &mut App) {
     frame.render_widget(
         Paragraph::new(hint)
             .wrap(Wrap { trim: true })
-            .style(Style::default().fg(MUTED_TEXT)),
+            .style(Style::default().fg(MUTED_TEXT())),
         layout.progress,
     );
     if matches!(editor.mode, EditorMode::Create | EditorMode::Edit) {
@@ -513,17 +660,17 @@ pub(crate) fn draw_workspace_editor(frame: &mut Frame<'_>, app: &mut App) {
         (
             layout.prev,
             " [←] ",
-            Style::default().fg(Color::White).bg(SELECTED_BG),
+            Style::default().fg(SELECTED_FG()).bg(SELECTED_BG()),
         ),
         (
             layout.next,
             " [→] ",
-            Style::default().fg(Color::White).bg(SELECTED_BG),
+            Style::default().fg(SELECTED_FG()).bg(SELECTED_BG()),
         ),
         (
             layout.save,
             " [✓] ",
-            Style::default().fg(Color::White).bg(SAVE_BG),
+            Style::default().fg(theme::readable_on_save()).bg(SAVE_BG()),
         ),
         (
             layout.cancel,
@@ -536,8 +683,9 @@ pub(crate) fn draw_workspace_editor(frame: &mut Frame<'_>, app: &mut App) {
 }
 
 pub(crate) fn quick_add_layout(area: Rect) -> (Rect, Rect, Rect) {
-    let outer = centered_horizontal(area, 68, 7, 5);
-    let input = Rect::new(outer.x + 1, outer.y + 2, outer.width.saturating_sub(2), 1);
+    let outer = centered_horizontal(area, 68, 11, 5);
+    let rows = quick_add_rows(outer);
+    let input = rows[1];
     let save = Rect::new(
         outer.x + outer.width.saturating_sub(13),
         outer.y + outer.height.saturating_sub(2),
@@ -547,59 +695,162 @@ pub(crate) fn quick_add_layout(area: Rect) -> (Rect, Rect, Rect) {
     (outer, input, save)
 }
 
-fn draw_quick_add(frame: &mut Frame<'_>, app: &App) {
-    let Some(editor) = app.editor.as_ref() else {
-        return;
-    };
-    let outer = centered_horizontal(frame.area(), 68, 7, 5);
-    frame.render_widget(Clear, outer);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(ACCENT))
-        .style(Style::default().bg(SURFACE_BG))
-        .title(tr("tui-quick-add-title"));
+fn quick_add_rows(outer: Rect) -> std::rc::Rc<[Rect]> {
+    let block = Block::default().borders(Borders::ALL);
     let inner = block.inner(outer);
-    frame.render_widget(block, outer);
-    let rows = Layout::default()
+    Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(0),
         ])
-        .split(inner);
+        .split(inner)
+}
+
+fn quick_add_schedule_label(field: &str) -> String {
+    tr(if field == "planned" {
+        "tui-calendar-planned"
+    } else {
+        "tui-calendar-due"
+    })
+}
+
+fn quick_add_schedule_summary(schedule: &SentenceSchedule) -> String {
+    let mut summary = format!(
+        "{} · {} {}",
+        tr("tui-quick-add-duckling"),
+        quick_add_schedule_label(&schedule.field),
+        schedule.date
+    );
+    if let Some(time) = schedule.time.as_deref() {
+        summary.push_str(&format!(" · {} {time}", tr("tui-quick-add-schedule-time")));
+    }
+    match (schedule.end_date.as_deref(), schedule.end_time.as_deref()) {
+        (Some(end_date), end_time) if end_date != schedule.date => {
+            summary.push_str(&format!(
+                " · {} {end_date}",
+                tr("tui-quick-add-schedule-until")
+            ));
+            if let Some(end_time) = end_time {
+                summary.push_str(&format!(" {end_time}"));
+            }
+        }
+        (_, Some(end_time)) if Some(end_time) != schedule.time.as_deref() => {
+            summary.push_str(&format!(
+                " · {} {end_time}",
+                tr("tui-quick-add-schedule-until")
+            ));
+        }
+        _ => {}
+    }
+    summary
+}
+
+fn quick_add_remaining_title(text: &str, schedule: &SentenceSchedule) -> String {
+    if let (Some(start), Some(end), Some(matched_text)) = (
+        schedule.matched_start,
+        schedule.matched_end,
+        schedule.matched_text.as_deref(),
+    ) {
+        if text
+            .chars()
+            .skip(start)
+            .take(end.saturating_sub(start))
+            .eq(matched_text.chars())
+        {
+            if let Some(remaining) =
+                crate::schedule_text::remove_sentence_schedule_span(text, start, end)
+            {
+                return remaining;
+            }
+        }
+    }
+    let Some(matched_text) = schedule.matched_text.as_deref() else {
+        return text.to_string();
+    };
+    let Some(start) = text.find(matched_text) else {
+        return text.to_string();
+    };
+    let remaining = format!("{}{}", &text[..start], &text[start + matched_text.len()..]);
+    let remaining = remaining.split_whitespace().collect::<Vec<_>>().join(" ");
+    if remaining.is_empty() {
+        text.to_string()
+    } else {
+        remaining
+    }
+}
+
+fn quick_add_preview_lines(app: &App) -> Vec<Line<'static>> {
+    let Some(editor) = app.editor.as_ref() else {
+        return Vec::new();
+    };
+    if let Some(schedule) = app.quick_add_schedule_preview.as_ref() {
+        return vec![
+            Line::from(quick_add_schedule_summary(schedule)),
+            Line::from(format!(
+                "{}: {}",
+                tr("tui-quick-add-remaining-title"),
+                quick_add_remaining_title(&editor.text, schedule)
+            )),
+        ];
+    }
+    if app.quick_add_schedule_loading {
+        vec![Line::from(tr("tui-quick-add-duckling-loading"))]
+    } else {
+        Vec::new()
+    }
+}
+
+fn draw_quick_add(frame: &mut Frame<'_>, app: &App) {
+    let Some(editor) = app.editor.as_ref() else {
+        return;
+    };
+    let (outer, input, save) = quick_add_layout(frame.area());
+    frame.render_widget(Clear, outer);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(ACCENT()))
+        .style(Style::default().bg(SURFACE_BG()))
+        .title(tr("tui-quick-add-title"));
+    frame.render_widget(block, outer);
+    let rows = quick_add_rows(outer);
     frame.render_widget(
-        Paragraph::new(tr("tui-quick-add-hint")).style(Style::default().fg(MUTED_TEXT)),
+        Paragraph::new(tr("tui-quick-add-hint")).style(Style::default().fg(MUTED_TEXT())),
         rows[0],
     );
-    let input = Rect::new(rows[1].x, rows[1].y, rows[1].width, 1);
     frame.render_widget(
-        Paragraph::new(" ").style(Style::default().bg(FIELD_BG)),
+        Paragraph::new(" ").style(Style::default().bg(FIELD_BG())),
         input,
     );
+    for (row, line) in rows[2..4].iter().zip(quick_add_preview_lines(app)) {
+        frame.render_widget(
+            Paragraph::new(line).style(Style::default().fg(STATUS_COLOR)),
+            *row,
+        );
+    }
     frame.render_widget(
         Paragraph::new(format!(
             "{} · {}",
             tr("label-items"),
             app.selected_list_display_name()
         ))
-        .style(Style::default().fg(ACCENT)),
-        rows[2],
+        .style(Style::default().fg(ACCENT())),
+        rows[4],
     );
     frame.render_widget(
-        Paragraph::new(" [Enter] ✓ ").style(Style::default().fg(Color::White).bg(SAVE_BG)),
-        Rect::new(
-            outer.x + outer.width.saturating_sub(13),
-            outer.y + outer.height.saturating_sub(2),
-            12,
-            1,
-        ),
+        Paragraph::new(" [Enter] ✓ ")
+            .style(Style::default().fg(theme::readable_on_save()).bg(SAVE_BG())),
+        save,
     );
     let mut buffer = TextBuffer::new(editor.text.clone());
     buffer.cursor = editor.cursor.min(editor.text.len());
     frame.render_widget(
         Paragraph::new(buffer.rendered_value()).style(Style::default().fg(Color::White)),
-        Rect::new(rows[1].x + 1, rows[1].y, rows[1].width.saturating_sub(2), 1),
+        Rect::new(input.x + 1, input.y, input.width.saturating_sub(2), 1),
     );
 }
 
@@ -658,7 +909,7 @@ pub(crate) fn draw_palette(frame: &mut Frame<'_>, app: &mut App) {
         Block::default()
             .borders(Borders::ALL)
             .title(tr("tui-palette-title"))
-            .border_style(Style::default().fg(ACCENT)),
+            .border_style(Style::default().fg(ACCENT())),
         outer,
     );
     frame.render_widget(
@@ -679,7 +930,7 @@ pub(crate) fn draw_palette(frame: &mut Frame<'_>, app: &mut App) {
                 action.chip_label()
             );
             if index == palette.selected {
-                Line::styled(label, Style::default().fg(Color::White).bg(SELECTED_BG))
+                Line::styled(label, Style::default().fg(SELECTED_FG()).bg(SELECTED_BG()))
             } else {
                 Line::from(label)
             }
@@ -730,9 +981,25 @@ pub(crate) fn draw_confirmation(frame: &mut Frame<'_>, app: &App) {
             tr("tui-delete-list-title"),
             tr_args("tui-delete-list-body", &[("list", name.clone())]),
         ),
+        ConfirmationKind::LeaveList { name, .. } => (
+            tr("tui-leave-list-title"),
+            tr_args("tui-leave-list-body", &[("list", name.clone())]),
+        ),
         ConfirmationKind::DeleteFolder { name, .. } => (
             tr("tui-delete-folder-title"),
             tr_args("tui-delete-folder-body", &[("folder", name.clone())]),
+        ),
+        ConfirmationKind::DeleteComment { text, .. } => (
+            tr("tui-comment-delete-title"),
+            tr_args("tui-comment-delete-body", &[("comment", text.clone())]),
+        ),
+        ConfirmationKind::DeleteFocusSession { title, .. } => (
+            tr("tui-focus-delete-title"),
+            tr_args("tui-focus-delete-body", &[("title", title.clone())]),
+        ),
+        ConfirmationKind::DiscardFocusSession => (
+            tr("tui-confirm-discard-title"),
+            tr("tui-confirm-discard-body"),
         ),
         ConfirmationKind::DiscardEditor => (
             tr("tui-confirm-discard-title"),
@@ -932,7 +1199,7 @@ fn draw_grouped_fields(frame: &mut Frame<'_>, area: Rect, editor: &mut EditorSta
                 };
                 frame.render_widget(
                     Paragraph::new(format!("{marker} {}{summary}", section.title()))
-                        .style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))
+                        .style(Style::default().fg(ACCENT()).add_modifier(Modifier::BOLD))
                         .scroll((0, 0)),
                     Rect::new(area.x, y, area.width, 1),
                 );
@@ -949,7 +1216,7 @@ fn draw_grouped_fields(frame: &mut Frame<'_>, area: Rect, editor: &mut EditorSta
                         label_width,
                     ))
                     .style(if active {
-                        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+                        Style::default().fg(ACCENT()).add_modifier(Modifier::BOLD)
                     } else {
                         Style::default()
                     }),
@@ -957,7 +1224,7 @@ fn draw_grouped_fields(frame: &mut Frame<'_>, area: Rect, editor: &mut EditorSta
                 );
                 frame.render_widget(
                     Paragraph::new(lines.join("\n")).style(if active {
-                        Style::default().fg(Color::White).bg(SELECTED_BG)
+                        Style::default().fg(SELECTED_FG()).bg(SELECTED_BG())
                     } else {
                         Style::default()
                     }),
@@ -1286,6 +1553,45 @@ mod tests {
     }
 
     #[kramli_test_macros::tokio_test]
+    async fn calendar_quick_add_today_uses_planned_date_and_selected_reference_date() {
+        let title = "Review today";
+        let (api, requests) = quick_add_api_with_body_capture(vec![
+            (
+                200,
+                json!({"match": {"span": [7, 12], "start": 7, "end": 12, "field": "planned", "date": "2026-12-29", "time": null}}),
+            ),
+            (
+                200,
+                json!({"id": 91, "list_id": 1, "text": title, "is_done": false}),
+            ),
+        ])
+        .await;
+        let mut app = App::new(api);
+        app.lists = vec![crate::tui::tests::test_list()];
+        app.mode = ViewMode::Calendar;
+        app.calendar_view.selected_date = Some(SimpleDate {
+            year: 2026,
+            month: 12,
+            day: 29,
+        });
+        app.open_quick_add().unwrap();
+        app.editor.as_mut().unwrap().text = title.into();
+        app.handle_grouped_editor_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()))
+            .await
+            .unwrap();
+        app.settle_operation(app.next_operation_id).await.unwrap();
+        let requests = requests.await.unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[0].1,
+            json!({"sentence": title, "default_field": "planned", "reference_date": "2026-12-29"})
+        );
+        assert_eq!(requests[1].1["text"], title);
+        assert_eq!(requests[1].1["planned_date"], "2026-12-29");
+        assert_eq!(requests[1].1["due_date"], "");
+    }
+
+    #[kramli_test_macros::tokio_test]
     async fn quick_add_creates_original_item_when_schedule_preview_fails() {
         let title = "Dentist tomorrow 14:30";
         let (api, requests) = quick_add_api_with_body_capture(vec![
@@ -1392,6 +1698,7 @@ mod tests {
                 editor: app.editor.clone(),
                 list_id: Some(1),
                 before_items: None,
+                toggle: None,
             },
         );
         app.start_save_editor().unwrap();
@@ -1558,6 +1865,9 @@ mod tests {
                 time: Some("12:00".into()),
                 end_date: Some("2026-12-28".into()),
                 end_time: Some("13:00".into()),
+                matched_text: None,
+                matched_start: None,
+                matched_end: None,
             },
         );
         assert_eq!(body["due_date"], "2026-12-27");
@@ -1570,6 +1880,9 @@ mod tests {
                 time: None,
                 end_date: None,
                 end_time: None,
+                matched_text: None,
+                matched_start: None,
+                matched_end: None,
             },
         );
         assert_eq!(body["planned_date"], "2026-12-29");
@@ -1720,6 +2033,7 @@ mod tests {
                 editor: None,
                 list_id: None,
                 before_items: None,
+                toggle: None,
             },
         );
         app.tx
@@ -2066,6 +2380,208 @@ mod tests {
         assert!(app.pending_operations.is_empty());
         assert_eq!(app.next_operation_id, 0);
         assert_eq!(app.status, original_status);
+    }
+
+    fn preview_schedule() -> SentenceSchedule {
+        SentenceSchedule {
+            field: "planned".into(),
+            date: "2026-12-27".into(),
+            time: Some("14:30".into()),
+            end_date: Some("2026-12-27".into()),
+            end_time: Some("15:00".into()),
+            matched_text: Some("morgen 14:30".into()),
+            matched_start: Some(9),
+            matched_end: Some(21),
+        }
+    }
+
+    #[kramli_test_macros::test]
+    fn quick_add_schedule_preview_ignores_stale_generation_and_text_with_matching_identity() {
+        let mut app = App::new(ApiClient::for_tests("http://127.0.0.1:9"));
+        app.editor = Some(EditorState::blank(EditorMode::QuickAdd, None));
+        app.editor = Some(EditorState::blank(EditorMode::QuickAdd, None));
+        app.editor.as_mut().unwrap().text = "Zahnarzt morgen 14:30".into();
+        app.quick_add_schedule_generation = 5;
+        app.quick_add_schedule_loading = true;
+        app.apply_quick_add_schedule_preview(
+            5,
+            "Zahnarzt morgen 14:30".into(),
+            Some(preview_schedule()),
+        );
+        assert_eq!(app.quick_add_schedule_preview, Some(preview_schedule()));
+        assert!(!app.quick_add_schedule_loading);
+
+        app.apply_quick_add_schedule_preview(4, "Zahnarzt morgen 14:30".into(), None);
+        assert_eq!(app.quick_add_schedule_preview, Some(preview_schedule()));
+
+        app.editor.as_mut().unwrap().text = "Zahnarzt übermorgen 14:30".into();
+        app.apply_quick_add_schedule_preview(6, "Zahnarzt morgen 14:30".into(), None);
+        assert_eq!(app.quick_add_schedule_preview, Some(preview_schedule()));
+
+        app.editor = None;
+        app.apply_quick_add_schedule_preview(6, "Zahnarzt morgen 14:30".into(), None);
+        assert_eq!(app.quick_add_schedule_preview, Some(preview_schedule()));
+
+        app.editor = Some(EditorState::blank(EditorMode::QuickAdd, None));
+        app.editor.as_mut().unwrap().text = "Zahnarzt morgen 14:30".into();
+        app.quick_add_schedule_generation = 6;
+        app.quick_add_schedule_loading = true;
+        app.apply_quick_add_schedule_preview(6, "Zahnarzt morgen 14:30".into(), None);
+        assert!(app.quick_add_schedule_preview.is_none());
+        assert!(!app.quick_add_schedule_loading);
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn quick_add_schedule_preview_debounces_and_applies_only_latest_input() {
+        let title = "Zahnarzt morgen 14:30";
+        let (api, requests) = quick_add_api_with_body_capture(vec![(
+            200,
+            json!({"match": {"span": "morgen 14:30", "start": 9, "end": 21, "field": "planned", "date": "2026-12-27", "time": "14:30", "end_date": "2026-12-27", "end_time": "15:00"}}),
+        )])
+        .await;
+        let mut app = App::new(api);
+        app.editor = Some(EditorState::blank(EditorMode::QuickAdd, None));
+        app.editor.as_mut().unwrap().text = "Buy milk".into();
+        app.refresh_quick_add_schedule_preview();
+        let first_generation = app.quick_add_schedule_generation;
+        assert!(!app.quick_add_schedule_loading);
+
+        app.editor.as_mut().unwrap().text = title.into();
+        app.refresh_quick_add_schedule_preview();
+        app.apply_quick_add_schedule_preview(
+            first_generation,
+            "Buy milk".into(),
+            Some(preview_schedule()),
+        );
+        assert!(app.quick_add_schedule_preview.is_none());
+        assert!(app.quick_add_schedule_loading);
+
+        assert!(app.rx.try_recv().is_err());
+        let (generation, text, result) = tokio::time::timeout(
+            Duration::from_millis(400),
+            receive_quick_add_schedule_preview(&mut app),
+        )
+        .await
+        .expect("debounced schedule preview timed out");
+        assert_eq!(generation, first_generation.wrapping_add(1));
+        assert_eq!(text, title);
+        app.apply_quick_add_schedule_preview(generation, text, result);
+        assert_eq!(app.quick_add_schedule_preview, Some(preview_schedule()));
+        assert!(!app.quick_add_schedule_loading);
+        let requests = requests.await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].1,
+            json!({"sentence": title, "default_field": "due"})
+        );
+    }
+
+    async fn receive_quick_add_schedule_preview(
+        app: &mut App,
+    ) -> (u64, String, Option<SentenceSchedule>) {
+        let LoadMessage::QuickAddSchedulePreview {
+            generation,
+            text,
+            result,
+        } = app.rx.recv().await.unwrap()
+        else {
+            panic!("expected a schedule preview message");
+        };
+        (generation, text, result)
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn quick_add_renders_condensed_duckling_match_with_detailed_field() {
+        let title = "tomorrow at 12 PM";
+        let (api, requests) = quick_add_api_with_body_capture(vec![(
+            200,
+            json!({
+                "match": {"date": "2026-12-30", "end": 17, "end_date": null, "end_time": null,
+                    "span": title, "start": 0, "time": "12:00"},
+                "matches": [{"canSwitch": true, "date": "2026-12-30", "end": 17,
+                    "end_date": null, "end_time": null, "field": "due", "source": "relative",
+                    "span": title, "start": 0, "time": "12:00"}],
+                "results": []
+            }),
+        )])
+        .await;
+        let mut app = App::new(api);
+        app.lists = vec![crate::tui::tests::test_list()];
+        app.open_quick_add().unwrap();
+        app.editor.as_mut().unwrap().text = title.into();
+        app.refresh_quick_add_schedule_preview();
+        let (generation, text, result) = tokio::time::timeout(
+            Duration::from_secs(2),
+            receive_quick_add_schedule_preview(&mut app),
+        )
+        .await
+        .expect("Duckling preview should arrive");
+        app.apply_quick_add_schedule_preview(generation, text, result);
+        assert_eq!(
+            app.quick_add_schedule_preview
+                .as_ref()
+                .map(|schedule| schedule.field.as_str()),
+            Some("due")
+        );
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
+        terminal.draw(|frame| draw_quick_add(frame, &app)).unwrap();
+        let rendered = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(rendered.contains("Duckling"), "{rendered}");
+        assert!(rendered.contains("2026-12-30"), "{rendered}");
+        assert!(rendered.contains("12:00"), "{rendered}");
+        assert!(rendered.contains(&tr("tui-calendar-due")), "{rendered}");
+        assert_eq!(app.editor.as_ref().unwrap().text, title);
+        assert_eq!(requests.await.unwrap().len(), 1);
+    }
+
+    #[kramli_test_macros::test]
+    fn quick_add_draw_shows_duckling_schedule_and_remaining_title() {
+        let mut app = App::new(ApiClient::for_tests("http://127.0.0.1:9"));
+        app.lists = vec![crate::tui::tests::test_list()];
+        app.open_quick_add().unwrap();
+        let title = "Zahnarzt morgen 14:30 nacharbeiten";
+        app.editor.as_mut().unwrap().text = title.into();
+        app.quick_add_schedule_preview = Some(SentenceSchedule {
+            matched_text: Some("morgen 14:30 nacharbeiten".into()),
+            matched_start: None,
+            matched_end: None,
+            ..preview_schedule()
+        });
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
+        terminal.draw(|frame| draw_quick_add(frame, &app)).unwrap();
+        let rendered = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(rendered.contains("Duckling"));
+        assert!(rendered.contains(&tr("tui-calendar-planned")));
+        assert!(rendered.contains("2026-12-27"));
+        assert!(rendered.contains("14:30"));
+        assert!(rendered.contains("15:00"));
+        assert!(rendered.contains(&tr("tui-quick-add-remaining-title")));
+        assert!(rendered.contains("Zahnarzt"));
+        assert_eq!(app.editor.as_ref().unwrap().text, title);
+
+        app.quick_add_schedule_preview = None;
+        app.quick_add_schedule_loading = true;
+        terminal.draw(|frame| draw_quick_add(frame, &app)).unwrap();
+        let rendered = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(rendered.contains(&tr("tui-quick-add-duckling-loading")));
     }
 
     #[kramli_test_macros::test]

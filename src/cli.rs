@@ -659,6 +659,8 @@ mod tests {
             display_name: Some("Ada".to_string()),
             email: Some("ada@example.test".to_string()),
             photo_url: None,
+            theme_preference: None,
+            accent_color: None,
             lang: lang.map(str::to_string),
             is_anonymous: Some(false),
             created_at: Some("2026-01-01T00:00:00Z".to_string()),
@@ -12710,6 +12712,8 @@ async fn run_batch_json(file: &str, keep_going: bool) -> Result<(), String> {
         };
 
         let mut child = TokioCommand::new(&exe);
+        #[cfg(test)]
+        child.env("KRAMLI_NO_TELEMETRY", "1");
         child.arg("--json");
         if dry_run_active() {
             child.arg("--dry-run");

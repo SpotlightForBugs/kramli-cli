@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use unicode_width::UnicodeWidthStr;
 
 use crate::calendar::{fetch_calendar_range, RangeInput};
 use crate::calendar_events::{days_between, CalendarEvent, ScheduleMove};
@@ -51,14 +52,6 @@ impl CalendarViewKind {
             Self::Week => Self::Month,
             Self::Month => Self::Day,
             Self::Day => Self::Week,
-        }
-    }
-
-    pub(crate) fn title(self) -> String {
-        match self {
-            Self::Week => tr("tui-calendar-week"),
-            Self::Month => tr("tui-calendar-month"),
-            Self::Day => tr("tui-calendar-day"),
         }
     }
 }
@@ -223,7 +216,7 @@ impl App {
     }
 
     pub(crate) fn ensure_calendar_range(&mut self, force: bool) {
-        if self.mode != ViewMode::Calendar {
+        if !matches!(self.mode, ViewMode::Calendar | ViewMode::UnifiedCalendar) {
             return;
         }
         let (start, end) = self.calendar_range_bounds();
@@ -242,6 +235,10 @@ impl App {
         if scope == CalendarScope::SelectedList
             && self.selected_list().is_some_and(ShoppingList::is_note)
         {
+            self.calendar_view.range = None;
+            self.calendar_view.requested = None;
+            self.calendar_view.loading = None;
+            self.calendar_view.error = None;
             return;
         }
         let include_done = !self.item_filter.trim().is_empty();
@@ -326,7 +323,7 @@ impl App {
     pub(crate) fn apply_calendar_range_result(
         &mut self,
         identity: CalendarRequestIdentity,
-        result: Result<CalendarRangeData, String>,
+        mut result: Result<CalendarRangeData, String>,
     ) {
         let Some(loading) = self.calendar_view.loading.as_ref() else {
             return;
@@ -339,7 +336,9 @@ impl App {
         self.calendar_view.loading = None;
         let refresh = std::mem::take(&mut self.calendar_view.refresh_after_load);
         match result {
-            Ok(range) => {
+            Ok(ref mut range) => {
+                let mut ids = std::collections::HashSet::new();
+                range.events.retain(|event| ids.insert(event.id.clone()));
                 let cache_key = calendar_cache_key(
                     identity.scope,
                     identity.list_id,
@@ -348,7 +347,9 @@ impl App {
                     identity.include_done,
                 );
                 self.calendar_view.range = Some(range.clone());
-                self.calendar_view.range_cache.insert(cache_key, range);
+                self.calendar_view
+                    .range_cache
+                    .insert(cache_key, range.clone());
                 self.calendar_view.error = None;
                 self.ensure_calendar_selection();
                 self.mark_cache_dirty();
@@ -482,6 +483,10 @@ impl App {
     }
 
     pub(crate) fn toggle_calendar_scope(&mut self) {
+        if self.mode == ViewMode::UnifiedCalendar {
+            self.switch_mode(self.content_mode);
+            return;
+        }
         self.calendar_view.scope = match self.calendar_view.scope {
             CalendarScope::SelectedList => CalendarScope::Unified,
             CalendarScope::Unified => CalendarScope::SelectedList,
@@ -567,6 +572,40 @@ impl App {
             self.status = Some(tr("calendar-no-events"));
             return Ok(());
         };
+        if event.kind == "focus" {
+            if let Some(session_id) = event.focus_id.filter(|id| *id > 0) {
+                self.loading_focus_session = Some(event.id.clone());
+                self.status = Some(tr("tui-focus-loading"));
+                let api = self.api.clone();
+                let event_id = event.id.clone();
+                let date = event.date.clone();
+                self.spawn_load(async move {
+                    let result = api
+                        .get_query::<Value>(
+                            "/focus/sessions",
+                            &[("from", date.as_str()), ("to", date.as_str())],
+                        )
+                        .await
+                        .and_then(|payload| {
+                            payload
+                                .get("sessions")
+                                .and_then(Value::as_array)
+                                .and_then(|sessions| {
+                                    sessions.iter().find(|session| {
+                                        session.get("id").and_then(Value::as_i64)
+                                            == Some(session_id)
+                                    })
+                                })
+                                .cloned()
+                                .ok_or_else(|| tr("calendar-no-events"))
+                        });
+                    LoadMessage::FocusSessionDetail { event_id, result }
+                });
+            } else {
+                self.status = Some(tr("tui-calendar-read-only"));
+            }
+            return Ok(());
+        }
         if !self.calendar_event_can_edit(&event) {
             self.status = Some(tr("tui-calendar-read-only"));
             return Ok(());
@@ -740,15 +779,6 @@ impl App {
             return Ok(());
         };
         match hit {
-            CalendarHit::Date { date, .. }
-                if layout.week
-                    && rect_contains(self.calendar_week_area(area), mouse.column, mouse.row) =>
-            {
-                self.set_calendar_date(date, true);
-                if self.selected_calendar_event().is_some() {
-                    self.request_calendar_move(date, None);
-                }
-            }
             CalendarHit::Date { date, .. } => self.set_calendar_date(date, true),
             CalendarHit::Event { event_id, date, .. } => {
                 let double_click =
@@ -768,7 +798,16 @@ impl App {
                 let _ = date;
             }
             CalendarHit::TimeSlot { date, minutes, .. } => {
-                if self.selected_calendar_event().is_some() {
+                if let Some(event_id) = self
+                    .selected_calendar_event()
+                    .filter(|event| {
+                        self.calendar_event_can_edit(event)
+                            && parse_iso_date(&event.date) == Some(date)
+                            && event.kind != "focus"
+                    })
+                    .map(|event| event.id.clone())
+                {
+                    self.calendar_select_event(&event_id);
                     self.request_calendar_move(date, Some(format_minutes(minutes)));
                 } else {
                     self.set_calendar_date(date, false);
@@ -841,51 +880,28 @@ impl App {
     }
 
     fn build_calendar_controls(&self, area: Rect, layout: &mut CalendarLayout) {
-        let controls = [
-            (
-                CalendarHit::Previous(Rect::new(area.x, area.y, 4, 1)),
-                " ‹ ",
-            ),
-            (
-                CalendarHit::Today(Rect::new(area.x + 5, area.y, 12, 1)),
-                &tr("tui-calendar-today"),
-            ),
-            (
-                CalendarHit::Next(Rect::new(area.x + 18, area.y, 4, 1)),
-                " › ",
-            ),
-        ];
+        let controls = calendar_control_layout(self, area);
         for (hit, _) in controls {
             layout.hits.push(hit);
         }
-        let mut x = area.x + 26;
-        for scope in [CalendarScope::SelectedList, CalendarScope::Unified] {
-            let width: u16 = if scope == CalendarScope::SelectedList {
-                12
-            } else {
-                10
-            };
-            layout
-                .hits
-                .push(CalendarHit::Scope(scope, Rect::new(x, area.y, width, 1)));
-            x += width + 1;
-        }
-        let mut view_x = area.x;
-        for view in [
-            CalendarViewKind::Week,
-            CalendarViewKind::Month,
-            CalendarViewKind::Day,
-        ] {
-            let width = match view {
-                CalendarViewKind::Week => 8,
-                CalendarViewKind::Month => 9,
-                CalendarViewKind::Day => 7,
-            };
-            layout.hits.push(CalendarHit::View(
-                view,
-                Rect::new(view_x, area.y + 1, width, 1),
-            ));
-            view_x += width + 1;
+    }
+
+    fn calendar_period_title(&self) -> String {
+        let date = self.calendar_selected_or_today();
+        match self.calendar_view.view {
+            CalendarViewKind::Week => {
+                let start = start_of_week(date, calendar_first_weekday());
+                let end = shifted_date(start, 6);
+                format!("{} – {}", format_short_date(start), format_short_date(end))
+            }
+            CalendarViewKind::Month => tr_args(
+                "tui-calendar-month-title",
+                &[
+                    ("month", month_name(date.month)),
+                    ("year", date.year.to_string()),
+                ],
+            ),
+            CalendarViewKind::Day => format_full_date(date),
         }
     }
 
@@ -1076,7 +1092,7 @@ impl App {
             self.last_terminal_width.max(20),
             self.last_terminal_height.max(8),
         );
-        ui_layout(area, shows_list_mode_tabs(self)).content
+        selected_detail_layout(ui_layout(area, shows_list_mode_tabs(self)).content)[0]
     }
 
     fn week_span_blocks(&self, y: u16, columns: &[Rect]) -> Vec<EventBlock> {
@@ -1189,25 +1205,17 @@ impl App {
             events.sort_by_key(|event| (event.start_minutes().unwrap_or(0), event.end_minutes()));
             let first_visible = scroll * SLOT_MINUTES + FIRST_TIME_SLOT;
             let last_visible = first_visible + visible_slots * SLOT_MINUTES;
-            let visible: Vec<&&CalendarEvent> = events
-                .iter()
-                .filter(|event| {
-                    let start = event.start_minutes().unwrap_or(FIRST_TIME_SLOT);
-                    let end = event
-                        .end_minutes()
-                        .unwrap_or(start.saturating_add(30))
-                        .min(24 * 60);
-                    end > first_visible && start < last_visible
-                })
-                .collect();
             let mut lane_ends: Vec<u16> = Vec::new();
             let mut placements = Vec::new();
-            for event in visible {
+            for event in &events {
                 let start = event.start_minutes().unwrap_or(FIRST_TIME_SLOT);
                 let end = event
                     .end_minutes()
                     .unwrap_or(start.saturating_add(30))
                     .min(24 * 60);
+                if end <= first_visible || start >= last_visible {
+                    continue;
+                }
                 let lane = lane_ends
                     .iter()
                     .position(|end_time| *end_time <= start)
@@ -1219,8 +1227,16 @@ impl App {
                 placements.push((event, lane));
             }
             let lanes = lane_ends.len().max(1) as u16;
-            let width = (column.width.saturating_sub(1) / lanes).max(1);
+            let width = column.width / lanes;
             for (event, lane) in placements {
+                if event.end_minutes().unwrap_or(0) <= first_visible
+                    || event.start_minutes().unwrap_or(0) >= last_visible
+                {
+                    continue;
+                }
+                if lane >= usize::from(column.width) {
+                    continue;
+                }
                 let start = event.start_minutes().unwrap_or(FIRST_TIME_SLOT);
                 let end = event
                     .end_minutes()
@@ -1325,10 +1341,13 @@ impl App {
             .range
             .as_ref()
             .map_or_else(Vec::new, |range| {
+                let mut ids = std::collections::HashSet::new();
                 let mut events: Vec<&CalendarEvent> = range
                     .events
                     .iter()
-                    .filter(|event| parse_iso_date(&event.date) == Some(date))
+                    .filter(|event| {
+                        parse_iso_date(&event.date) == Some(date) && ids.insert(&event.id)
+                    })
                     .collect();
                 events.sort_by(|first, second| {
                     let first_all_day = first.all_day || first.start_minutes().is_none();
@@ -1351,9 +1370,9 @@ impl App {
     pub(crate) fn draw_calendar(&self, frame: &mut Frame<'_>, area: Rect) {
         let layout = self.calendar_workspace_layout(area);
         let border = if self.focus == FocusPane::Items {
-            ACCENT
+            ACCENT()
         } else {
-            PANEL_BORDER
+            PANEL_BORDER()
         };
         frame.render_widget(
             Block::default()
@@ -1383,7 +1402,7 @@ impl App {
                 } else {
                     tr("tui-calendar-loading")
                 })
-                .style(Style::default().fg(MUTED_TEXT)),
+                .style(Style::default().fg(MUTED_TEXT())),
                 body,
             );
             return;
@@ -1409,93 +1428,44 @@ impl App {
         let selected = |active: bool| {
             if active {
                 Style::default()
-                    .fg(Color::White)
-                    .bg(SELECTED_BG)
+                    .fg(SELECTED_FG())
+                    .bg(SELECTED_BG())
                     .add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(MUTED_TEXT)
+                Style::default().fg(MUTED_TEXT())
             }
         };
-        frame.render_widget(Paragraph::new(" ‹ "), Rect::new(area.x, area.y, 4, 1));
-        frame.render_widget(
-            Paragraph::new(format!(" {} ", tr("tui-calendar-today")))
-                .style(Style::default().fg(ACCENT)),
-            Rect::new(area.x + 5, area.y, 12, 1),
-        );
-        frame.render_widget(Paragraph::new(" › "), Rect::new(area.x + 18, area.y, 4, 1));
-        let mut x = area.x + 26;
-        for scope in [CalendarScope::SelectedList, CalendarScope::Unified] {
-            let (label, width) = match scope {
-                CalendarScope::SelectedList => (tr("tui-calendar-list-scope"), 12),
-                CalendarScope::Unified => (tr("tui-calendar-unified"), 10),
+        for (hit, label) in calendar_control_layout(self, area) {
+            let (rect, active) = match hit {
+                CalendarHit::Previous(rect) | CalendarHit::Next(rect) => (rect, false),
+                CalendarHit::Today(rect) => (rect, false),
+                CalendarHit::Scope(scope, rect) => (rect, self.calendar_view.scope == scope),
+                CalendarHit::View(view, rect) => (rect, self.calendar_view.view == view),
+                _ => continue,
             };
-            frame.render_widget(
-                Paragraph::new(label).style(selected(self.calendar_view.scope == scope)),
-                Rect::new(x, area.y, width, 1),
-            );
-            x += width + 1;
+            frame.render_widget(Paragraph::new(label).style(selected(active)), rect);
         }
-        let period = self.calendar_period_title();
-        frame.render_widget(
-            Paragraph::new(period).alignment(Alignment::Right).style(
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Rect::new(x + 2, area.y, area.width.saturating_sub(x - area.x + 2), 1),
-        );
-        let mut view_x = area.x;
-        for view in [
-            CalendarViewKind::Week,
-            CalendarViewKind::Month,
-            CalendarViewKind::Day,
-        ] {
-            let width = match view {
-                CalendarViewKind::Week => 8,
-                CalendarViewKind::Month => 9,
-                CalendarViewKind::Day => 7,
-            };
+        if area.width >= 100 {
+            let period = self.calendar_period_title();
+            let width = UnicodeWidthStr::width(period.as_str()).min(area.width as usize) as u16;
             frame.render_widget(
-                Paragraph::new(view.title()).style(selected(self.calendar_view.view == view)),
-                Rect::new(view_x, area.y + 1, width, 1),
+                Paragraph::new(period).style(
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Rect::new(area.right().saturating_sub(width), area.y, width, 1),
             );
-            view_x += width + 1;
-        }
-        let legend = format!("{}  {}", tr("tui-calendar-planned"), tr("tui-calendar-due"));
-        frame.render_widget(
-            Paragraph::new(legend)
-                .alignment(Alignment::Right)
-                .style(Style::default().fg(MUTED_TEXT)),
-            Rect::new(
-                view_x + 2,
-                area.y + 1,
-                area.width.saturating_sub(view_x - area.x + 2),
-                1,
-            ),
-        );
-    }
-
-    fn calendar_period_title(&self) -> String {
-        let date = self.calendar_selected_or_today();
-        match self.calendar_view.view {
-            CalendarViewKind::Week => {
-                let start = start_of_week(date, calendar_first_weekday());
-                let end = shifted_date(start, 6);
-                format!("{} – {}", format_short_date(start), format_short_date(end))
-            }
-            CalendarViewKind::Month => tr_args(
-                "tui-calendar-month-title",
-                &[
-                    ("month", month_name(date.month)),
-                    ("year", date.year.to_string()),
-                ],
-            ),
-            CalendarViewKind::Day => format_full_date(date),
         }
     }
 
     fn draw_week_grid(&self, frame: &mut Frame<'_>, area: Rect) {
-        let layout = self.calendar_workspace_layout(area);
+        let layout = self.calendar_workspace_layout(Rect::new(
+            area.x.saturating_sub(1),
+            area.y.saturating_sub(3),
+            area.width.saturating_add(2),
+            area.height.saturating_add(3),
+        ));
         let area = self.calendar_week_area(area);
         let first = start_of_week(self.calendar_selected_or_today(), calendar_first_weekday());
         let columns = week_columns(
@@ -1514,8 +1484,8 @@ impl App {
             let weekend = weekday_monday0(date.year, date.month, date.day) >= 5;
             let style = if selected {
                 Style::default()
-                    .fg(Color::White)
-                    .bg(SELECTED_BG)
+                    .fg(SELECTED_FG())
+                    .bg(SELECTED_BG())
                     .add_modifier(Modifier::BOLD)
             } else if date == today {
                 Style::default()
@@ -1524,7 +1494,7 @@ impl App {
             } else if weekend {
                 Style::default().fg(CALENDAR_WEEKEND)
             } else {
-                Style::default().fg(MUTED_TEXT)
+                Style::default().fg(MUTED_TEXT())
             };
             frame.render_widget(
                 Paragraph::new(format!("{} {:02}", weekday_name(date, true), date.day))
@@ -1538,13 +1508,13 @@ impl App {
                     .style(Style::default().fg(if date == today {
                         CALENDAR_TODAY
                     } else {
-                        MUTED_TEXT
+                        MUTED_TEXT()
                     })),
                 Rect::new(column.x, area.y + 1, column.width, 1),
             );
             frame.render_widget(
                 Paragraph::new("─".repeat(column.width as usize))
-                    .style(Style::default().fg(PANEL_BORDER)),
+                    .style(Style::default().fg(PANEL_BORDER())),
                 Rect::new(column.x, area.y + 2, column.width, 1),
             );
             for row in 0..WEEK_ALL_DAY_HEIGHT {
@@ -1568,7 +1538,7 @@ impl App {
         for row in 0..layout.visible_slots {
             let minutes = FIRST_TIME_SLOT + (scroll + row) * SLOT_MINUTES;
             frame.render_widget(
-                Paragraph::new(format_minutes(minutes)).style(Style::default().fg(MUTED_TEXT)),
+                Paragraph::new(format_minutes(minutes)).style(Style::default().fg(MUTED_TEXT())),
                 Rect::new(area.x, body_y + row, TIME_GUTTER_WIDTH.saturating_sub(1), 1),
             );
             for column in &columns {
@@ -1616,7 +1586,7 @@ impl App {
             frame.render_widget(
                 Paragraph::new(label)
                     .alignment(Alignment::Center)
-                    .style(Style::default().fg(MUTED_TEXT)),
+                    .style(Style::default().fg(MUTED_TEXT())),
                 Rect::new(
                     area.x + weekday * MINI_MONTH_WEEKDAY_WIDTH,
                     area.y + 2,
@@ -1634,7 +1604,7 @@ impl App {
                 let style = if selected {
                     Style::default()
                         .fg(Color::White)
-                        .bg(SELECTED_BG)
+                        .bg(SELECTED_BG())
                         .add_modifier(Modifier::BOLD)
                 } else if cell == today {
                     Style::default()
@@ -1656,7 +1626,7 @@ impl App {
                 let count = self.events_on(cell).len();
                 if count > 0 {
                     frame.render_widget(
-                        Paragraph::new("•").style(Style::default().fg(ACCENT)),
+                        Paragraph::new("•").style(Style::default().fg(ACCENT())),
                         Rect::new(x + 1, y + 1, 1, 1),
                     );
                 }
@@ -1672,7 +1642,11 @@ impl App {
             frame.render_widget(
                 Paragraph::new(weekday_name(date, true))
                     .alignment(Alignment::Center)
-                    .style(Style::default().fg(MUTED_TEXT).add_modifier(Modifier::BOLD)),
+                    .style(
+                        Style::default()
+                            .fg(MUTED_TEXT())
+                            .add_modifier(Modifier::BOLD),
+                    ),
                 Rect::new(column.x, area.y, column.width, 1),
             );
         }
@@ -1687,7 +1661,7 @@ impl App {
                 let style = if selected {
                     Style::default()
                         .fg(Color::White)
-                        .bg(SELECTED_BG)
+                        .bg(SELECTED_BG())
                         .add_modifier(Modifier::BOLD)
                 } else if date == today {
                     Style::default()
@@ -1704,7 +1678,7 @@ impl App {
                 );
                 frame.render_widget(
                     Paragraph::new("─".repeat(column.width as usize))
-                        .style(Style::default().fg(PANEL_BORDER)),
+                        .style(Style::default().fg(PANEL_BORDER())),
                     Rect::new(column.x, y + 1, column.width, 1),
                 );
                 let events = self.events_on(date);
@@ -1729,7 +1703,7 @@ impl App {
                                 (events.len() - rows.saturating_sub(3) as usize).to_string(),
                             )],
                         ))
-                        .style(Style::default().fg(ACCENT)),
+                        .style(Style::default().fg(ACCENT())),
                         Rect::new(column.x, y + rows - 1, column.width, 1),
                     );
                 }
@@ -1751,7 +1725,7 @@ impl App {
         let events = self.events_on(date);
         if events.is_empty() {
             frame.render_widget(
-                Paragraph::new(tr("calendar-no-events")).style(Style::default().fg(MUTED_TEXT)),
+                Paragraph::new(tr("calendar-no-events")).style(Style::default().fg(MUTED_TEXT())),
                 Rect::new(area.x, area.y + header, area.width, 1),
             );
             return;
@@ -1778,7 +1752,7 @@ impl App {
                     events.len()
                 ))
                 .alignment(Alignment::Right)
-                .style(Style::default().fg(MUTED_TEXT)),
+                .style(Style::default().fg(MUTED_TEXT())),
                 Rect::new(area.x, area.y, area.width, 1),
             );
         }
@@ -1841,13 +1815,20 @@ impl App {
             Rect::new(rect.x, rect.y, rect.width, 1),
         );
         if rect.height > 1 {
-            let details = event_display_details(event);
-            for row in 1..rect.height {
-                frame.render_widget(
-                    Paragraph::new(fit_display_cell(&details, rect.width as usize)).style(base),
-                    Rect::new(rect.x, rect.y + row, rect.width, 1),
-                );
-            }
+            let clipped = matches!(display, EventDisplay::Timed)
+                && event.start_minutes().is_some_and(|minutes| {
+                    minutes.saturating_sub(FIRST_TIME_SLOT) / SLOT_MINUTES
+                        < self.calendar_view.time_scroll
+                });
+            let details = if clipped {
+                tr("tui-calendar-continued")
+            } else {
+                event_display_details(event)
+            };
+            frame.render_widget(
+                Paragraph::new(fit_display_cell(&details, rect.width as usize)).style(base),
+                Rect::new(rect.x, rect.y + 1, rect.width, 1),
+            );
         }
     }
 
@@ -1861,7 +1842,7 @@ impl App {
             Block::default()
                 .borders(Borders::ALL)
                 .title(tr("tui-calendar-series-title"))
-                .border_style(Style::default().fg(ACCENT)),
+                .border_style(Style::default().fg(ACCENT())),
             outer,
         );
         let lines = vec![
@@ -1972,6 +1953,149 @@ fn event_display_title(event: &CalendarEvent, display: EventDisplay, unified: bo
         String::new()
     };
     format!("{marker}{time}{}{suffix}", event.title)
+}
+
+fn calendar_control_layout(_app: &App, area: Rect) -> Vec<(CalendarHit, String)> {
+    let compact = area.width < 100;
+    if area.width < 48 {
+        let mut controls = Vec::new();
+        for (scope, y) in [
+            (CalendarScope::SelectedList, area.y),
+            (CalendarScope::Unified, area.y + 1),
+        ] {
+            let label = tr(if scope == CalendarScope::SelectedList {
+                "tui-calendar-list-scope"
+            } else {
+                "tui-calendar-unified"
+            });
+            let label = format!(" {label} ");
+            let width = UnicodeWidthStr::width(label.as_str()) as u16;
+            controls.push((
+                CalendarHit::Scope(scope, Rect::new(area.x, y, width.min(area.width), 1)),
+                label,
+            ));
+        }
+        return controls;
+    }
+    let mut controls = Vec::new();
+    let mut push = |hit: CalendarHit, label: String, rect: Rect| {
+        if rect.width > 0 && rect.x < area.right() {
+            let right = rect.right().min(area.right());
+            let rect = Rect::new(rect.x, rect.y, right.saturating_sub(rect.x), rect.height);
+            let hit = match hit {
+                CalendarHit::Previous(_) => CalendarHit::Previous(rect),
+                CalendarHit::Today(_) => CalendarHit::Today(rect),
+                CalendarHit::Next(_) => CalendarHit::Next(rect),
+                CalendarHit::Scope(scope, _) => CalendarHit::Scope(scope, rect),
+                CalendarHit::View(view, _) => CalendarHit::View(view, rect),
+                other => other,
+            };
+            controls.push((hit, label));
+        }
+    };
+    push(
+        CalendarHit::Previous(Rect::default()),
+        " ‹ ".into(),
+        Rect::new(area.x, area.y, 3, 1),
+    );
+    let today = format!(" {} ", tr("tui-calendar-today"));
+    let today_width = UnicodeWidthStr::width(today.as_str()) as u16;
+    let mut x = area.x.saturating_add(4);
+    push(
+        CalendarHit::Today(Rect::default()),
+        today,
+        Rect::new(x, area.y, today_width, 1),
+    );
+    x = x.saturating_add(today_width + 1);
+    push(
+        CalendarHit::Next(Rect::default()),
+        " › ".into(),
+        Rect::new(x, area.y, 3, 1),
+    );
+    x = x.saturating_add(5);
+    if !compact {
+        for scope in [CalendarScope::SelectedList, CalendarScope::Unified] {
+            let label = tr(if scope == CalendarScope::SelectedList {
+                "tui-calendar-list-scope"
+            } else {
+                "tui-calendar-unified"
+            });
+            let width = UnicodeWidthStr::width(label.as_str()) as u16 + 2;
+            push(
+                CalendarHit::Scope(scope, Rect::default()),
+                format!(" {label} "),
+                Rect::new(x, area.y, width, 1),
+            );
+            x = x.saturating_add(width + 1);
+        }
+    }
+    let views = [
+        (CalendarViewKind::Week, tr("tui-calendar-week")),
+        (CalendarViewKind::Month, tr("tui-calendar-month")),
+        (CalendarViewKind::Day, tr("tui-calendar-day")),
+    ];
+    let widths = views
+        .clone()
+        .map(|(_, label)| UnicodeWidthStr::width(label.as_str()) as u16 + 2);
+    let total_width: u16 = widths.iter().sum::<u16>() + 4;
+    let mut view_x = if compact {
+        area.right().saturating_sub(total_width).max(area.x)
+    } else {
+        area.x
+    };
+    if !compact || area.width >= 76 {
+        for ((view, label), width) in views.into_iter().zip(widths) {
+            push(
+                CalendarHit::View(view, Rect::default()),
+                format!(" {label} "),
+                Rect::new(view_x, area.y + 1, width, 1),
+            );
+            view_x = view_x.saturating_add(width + 1);
+        }
+    }
+    if compact {
+        if area.width < 76 {
+            let scopes = [
+                (CalendarScope::SelectedList, tr("tui-calendar-list-scope")),
+                (CalendarScope::Unified, tr("tui-calendar-unified")),
+            ];
+            let mut x = area.x;
+            for (scope, label) in scopes {
+                let label = format!(" {label} ");
+                let width = UnicodeWidthStr::width(label.as_str()) as u16;
+                push(
+                    CalendarHit::Scope(scope, Rect::default()),
+                    label,
+                    Rect::new(x, area.y + 1, width, 1),
+                );
+                x = x.saturating_add(width + 1);
+            }
+            return controls;
+        }
+        let scopes = [
+            (CalendarScope::SelectedList, tr("tui-calendar-list-scope")),
+            (CalendarScope::Unified, tr("tui-calendar-unified")),
+        ];
+        let scope_widths = scopes
+            .clone()
+            .map(|(_, label)| UnicodeWidthStr::width(label.as_str()) as u16 + 2);
+        let mut scope_x = if scope_widths.iter().sum::<u16>() + total_width + 2 <= area.width {
+            area.x
+        } else {
+            area.right()
+                .saturating_sub(scope_widths.iter().sum::<u16>() + 1)
+                .max(area.x)
+        };
+        for ((scope, label), width) in scopes.into_iter().zip(scope_widths) {
+            push(
+                CalendarHit::Scope(scope, Rect::default()),
+                format!(" {label} "),
+                Rect::new(scope_x, area.y + 1, width, 1),
+            );
+            scope_x = scope_x.saturating_add(width + 1);
+        }
+    }
+    controls
 }
 
 fn event_display_details(event: &CalendarEvent) -> String {
@@ -2090,6 +2214,7 @@ fn format_minutes(minutes: u16) -> String {
 mod tests {
     use serde_json::json;
 
+    use super::interaction::ConfirmationKind;
     use super::*;
 
     fn date(year: i32, month: u32, day: u32) -> SimpleDate {
@@ -2316,6 +2441,69 @@ mod tests {
         assert!(text(&terminal).contains(&tr("calendar-no-events")));
     }
 
+    #[kramli_test_macros::test]
+    fn duplicate_ids_are_not_duplicated_but_same_time_sessions_stay_separate() {
+        let mut first = event("focus:7:2026-07-14", "2026-07-14", "First", Some("09:00"));
+        first.kind = "focus".into();
+        first.focus_id = Some(7);
+        let mut second = first.clone();
+        second.id = "focus:8:2026-07-14".into();
+        second.focus_id = Some(8);
+        let app = app_with(vec![first.clone(), first, second]);
+        let events = app.events_on(date(2026, 7, 14));
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].focus_id, Some(7));
+        assert_eq!(events[1].focus_id, Some(8));
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn global_calendar_is_directly_reachable_and_restores_the_previous_scope() {
+        let mut app = app_with(vec![]);
+        app.content_mode = ViewMode::List;
+        app.calendar_view.scope = CalendarScope::SelectedList;
+        app.handle_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::empty()))
+            .await
+            .unwrap();
+        assert_eq!(app.mode, ViewMode::UnifiedCalendar);
+        assert_eq!(app.calendar_view.scope, CalendarScope::Unified);
+        assert!(!app
+            .pending_operations
+            .values()
+            .any(|operation| operation.editor.is_some()));
+        app.switch_mode(ViewMode::List);
+        assert_eq!(app.calendar_view.scope, CalendarScope::SelectedList);
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn focus_edit_and_delete_target_the_selected_session() {
+        let mut focus = event("focus:8:2026-07-14", "2026-07-14", "Work", Some("09:00"));
+        focus.kind = "focus".into();
+        focus.focus_id = Some(8);
+        let mut app = app_with(vec![focus]);
+        app.calendar_view.selected_event_id = Some("focus:8:2026-07-14".into());
+        app.open_calendar_event().unwrap();
+        assert_eq!(
+            app.loading_focus_session.as_deref(),
+            Some("focus:8:2026-07-14")
+        );
+        app.apply_focus_session_detail(
+            "focus:8:2026-07-14".into(),
+            Ok(json!({"session": {"id": 8, "task_text": "Work", "start_time": "09:00", "end_time": "10:00", "note": "Original"}})),
+        );
+        let editor = app.focus_session_editor.as_ref().unwrap();
+        assert_eq!(editor.session_id, 8);
+        assert_eq!(editor.start_time, "09:00");
+        assert_eq!(editor.end_time, "10:00");
+        app.request_delete_focus_session();
+        assert!(matches!(
+            app.confirmation,
+            Some(ConfirmationKind::DeleteFocusSession { session_id: 8, .. })
+        ));
+        app.handle_confirmation_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+        assert_eq!(app.pending_operations.len(), 1);
+        assert!(app.focus_session_editor.is_none());
+    }
+
     #[kramli_test_macros::tokio_test]
     async fn range_identity_stale_responses_and_read_only_sources_are_enforced() {
         let mut app = app_with(vec![event(
@@ -2389,6 +2577,158 @@ mod tests {
             None,
             "an ordinary selected list is not a silent unified destination"
         );
+    }
+
+    #[kramli_test_macros::test]
+    fn clipped_focus_event_shows_continuation_instead_of_repeated_times() {
+        let mut focus = event(
+            "focus:42:2026-07-14",
+            "2026-07-14",
+            "Deep work",
+            Some("05:00"),
+        );
+        focus.kind = "focus".into();
+        focus.focus_id = Some(42);
+        focus.end_time = Some("14:00".into());
+        let mut app = app_with(vec![focus]);
+        app.calendar_view.time_scroll = 16;
+        let area = Rect::new(0, 0, 120, 34);
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 34)).unwrap();
+        terminal
+            .draw(|frame| app.draw_calendar(frame, area))
+            .unwrap();
+        let rendered = text(&terminal);
+        assert_eq!(rendered.matches("05:00–14:00").count(), 0);
+        assert!(rendered.contains(&tr("tui-calendar-continued")));
+        assert_eq!(rendered.matches("Deep work").count(), 1);
+    }
+
+    #[kramli_test_macros::test]
+    fn scrolling_preserves_event_lanes_and_does_not_move_selected_events() {
+        let mut first = event("first", "2026-07-14", "First", Some("04:00"));
+        first.end_time = Some("15:00".into());
+        let mut second = event("second", "2026-07-14", "Second", Some("05:00"));
+        second.end_time = Some("16:00".into());
+        let mut app = app_with(vec![first, second]);
+        let area = Rect::new(0, 0, 120, 32);
+        let first_date = start_of_week(app.calendar_selected_or_today(), calendar_first_weekday());
+        let columns = week_columns(7, 112, 7);
+        let before = app.week_event_blocks(first_date, 14, 0, 20, &columns);
+        let after = app.week_event_blocks(first_date, 14, 10, 20, &columns);
+        for id in ["first", "second"] {
+            let before_rect = before
+                .iter()
+                .find(|block| block.event.id == id)
+                .unwrap()
+                .rect;
+            let after_rect = after
+                .iter()
+                .find(|block| block.event.id == id)
+                .unwrap()
+                .rect;
+            assert_eq!(before_rect.x, after_rect.x);
+            assert_eq!(before_rect.width, after_rect.width);
+            assert!(after_rect.y >= 14);
+        }
+        app.calendar_view.selected_event_id = Some("first".into());
+        app.calendar_mouse(
+            mouse(MouseEventKind::Down(MouseButton::Left), columns[0].x, 20),
+            area,
+        )
+        .unwrap();
+        assert!(app.pending_operations.is_empty());
+        assert_eq!(
+            app.calendar_view.selected_event_id.as_deref(),
+            Some("first")
+        );
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn calendar_double_click_survives_mouse_release_for_tasks_and_focus_sessions() {
+        let mut focus = event(
+            "focus:8:2026-07-14",
+            "2026-07-14",
+            "Focus work",
+            Some("10:00"),
+        );
+        focus.kind = "focus".into();
+        focus.focus_id = Some(8);
+        let mut app = app_with(vec![
+            event("event:7", "2026-07-14", "Task", Some("09:00")),
+            focus,
+        ]);
+        app.items = vec![existing_tests::sample_item(7, "Task")];
+        app.items_cache.insert(1, app.items.clone());
+        let area = Rect::new(0, 0, 140, 50);
+        let content = selected_detail_layout(ui_layout(area, true).content)[0];
+
+        for event_id in ["event:7", "focus:8:2026-07-14"] {
+            let rect = app
+                .calendar_workspace_layout(content)
+                .hits
+                .iter()
+                .find_map(|hit| match hit {
+                    CalendarHit::Event {
+                        event_id: id, rect, ..
+                    } if id == event_id => Some(*rect),
+                    _ => None,
+                })
+                .expect("event should have a clickable hit area");
+            let x = rect.x + rect.width / 2;
+            let y = rect.y + rect.height / 2;
+            for kind in [
+                MouseEventKind::Down(MouseButton::Left),
+                MouseEventKind::Up(MouseButton::Left),
+                MouseEventKind::Down(MouseButton::Left),
+                MouseEventKind::Up(MouseButton::Left),
+            ] {
+                app.handle_mouse(mouse(kind, x, y), area).await.unwrap();
+            }
+            if event_id == "event:7" {
+                assert_eq!(
+                    app.editor.as_ref().map(|editor| editor.item_id),
+                    Some(Some(7)),
+                    "release after the first click must preserve its timestamp"
+                );
+                app.editor = None;
+            } else {
+                assert_eq!(app.loading_focus_session.as_deref(), Some(event_id));
+                assert!(
+                    app.editor.is_none(),
+                    "opening a focus session must not edit the previously selected task"
+                );
+            }
+        }
+    }
+
+    #[kramli_test_macros::test]
+    fn localized_calendar_controls_stay_measured_and_non_overlapping() {
+        let app = app_with(vec![]);
+        for width in [32, 48, 72, 96, 120] {
+            let area = Rect::new(0, 0, width, 2);
+            let controls = calendar_control_layout(&app, area);
+            let mut previous: Vec<(&String, Rect)> = Vec::new();
+            for (hit, label) in &controls {
+                let rect = match hit {
+                    CalendarHit::Previous(rect)
+                    | CalendarHit::Today(rect)
+                    | CalendarHit::Next(rect) => *rect,
+                    CalendarHit::Scope(_, rect) | CalendarHit::View(_, rect) => *rect,
+                    _ => unreachable!(),
+                };
+                assert!(rect.right() <= area.right());
+                assert!(UnicodeWidthStr::width(label.as_str()) as u16 >= rect.width);
+                for (_, other_rect) in &previous {
+                    if rect.y == other_rect.y {
+                        assert!(rect.right() <= other_rect.x || other_rect.right() <= rect.x);
+                    }
+                }
+                previous.push((label, rect));
+            }
+            assert!(controls
+                .iter()
+                .any(|(hit, _)| matches!(hit, CalendarHit::Scope(CalendarScope::Unified, _))));
+        }
     }
 
     #[kramli_test_macros::tokio_test]

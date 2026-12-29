@@ -89,6 +89,12 @@ Controls:
 q              quit; confirm if the current editor has unsaved changes
 Tab / Shift+Tab switch mode (list / board / calendar)
 1, 2, 3        switch mode directly
+4 or G         open the global calendar from any workspace
+g              switch between list and global calendar scope
+v              cycle week, month, and day in the calendar
+Enter          open a task or edit the selected focus-time session
+e              edit the selected task or focus-time session
+d              delete the selected focus-time session after confirmation
 l              open the full-width list menu; Enter returns to the work view
 Arrow keys     move selection or the text cursor in the editor
 Enter          load list (left pane) or open editor (right pane)
@@ -119,7 +125,7 @@ Notes:
 - Select a note and press `e` or `Enter` to open the Quill-style rich-text editor. Click to place the cursor or drag to select. The bottom toolbar provides bold, italic, underline, `H1`, `H2`, bullet and numbered lists, quote, code block, and links.
 - `Ctrl` or `Cmd` with `B`, `I`, or `U` formats text; `C`, `X`, and `V` use the system clipboard; `Z` and `Y` undo and redo. `Ctrl+S`/`Cmd+S` saves in the background without closing. `Ctrl+Enter`/`Cmd+Enter` saves and closes only after a successful, conflict-free response. `Esc` closes with confirmation for unsaved changes. `Tab` and arrow keys reach the toolbar.
 - Rich notes with formatting and embedded content are fully editable; unknown Delta attributes and embeds are preserved.
-- Mermaid code blocks show editable source above a local preview when `mmdc` from [`@mermaid-js/mermaid-cli`](https://github.com/mermaid-js/mermaid-cli) and a local Chromium-compatible browser are installed. The preview uses the terminal's graphics protocol or Unicode half blocks. If either dependency is unavailable or rendering fails, the source remains visible. No cloud renderer is used, and nothing is downloaded at render time. Override discovery with `KRAMLI_MERMAID_CLI`, `KRAMLI_MERMAID_CONFIG`, `KRAMLI_MERMAID_PUPPETEER_CONFIG`, or `KRAMLI_MERMAID_CHROME`.
+- Mermaid code blocks render inline in read-only note view and in the full-screen editor. Merman parses and lays out diagrams inside Kramli, and resvg rasterizes them locally. No Node.js, Chromium, `mmdc`, cloud renderer, or downloads are required. Unsupported diagrams keep their source visible.
 - Force a specific inline image protocol with `KRAMLI_TUI_IMAGE_PROTOCOL`:
   - `imgcat` / `iterm2`
   - `kitty`

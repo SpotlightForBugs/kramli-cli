@@ -14,6 +14,7 @@ mod inline_icons;
 mod internal_links;
 mod live_sync;
 mod mcp;
+mod mentions;
 mod mermaid;
 mod models;
 mod note;
@@ -179,6 +180,10 @@ fn init_telemetry() -> Option<sentry::ClientInitGuard> {
 }
 
 fn init_telemetry_when(enabled: bool) -> Option<sentry::ClientInitGuard> {
+    #[cfg(test)]
+    let _telemetry_init_lock = crate::telemetry::TEST_TELEMETRY_INIT_LOCK
+        .lock()
+        .expect("telemetry test init lock poisoned");
     enabled.then(|| {
         let options = telemetry::init_client_options().transport(telemetry::ScrubbingTransportFactory);
         sentry::init((

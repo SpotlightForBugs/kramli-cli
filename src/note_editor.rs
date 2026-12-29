@@ -12,13 +12,12 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::i18n::tr;
-use crate::mermaid::{looks_like_mermaid, MermaidRenderer};
+use crate::mentions::{matching_members, MentionCandidate, MentionCompletionState};
+use crate::mermaid::MermaidRenderer;
 use crate::note::{ConflictHunk, NoteDocument, QuillBlockStyle, QuillLine, QuillRun};
-
-const ACCENT: Color = Color::Rgb(126, 200, 255);
-const MUTED: Color = Color::Rgb(146, 160, 176);
-const PANEL: Color = Color::Rgb(18, 28, 39);
-const SELECTED: Color = Color::Rgb(35, 103, 197);
+use crate::tui::theme::{
+    accent as ACCENT, muted_text as MUTED, selected_bg as SELECTED_BG, selected_fg as SELECTED_FG,
+};
 const HISTORY_LIMIT: usize = 128;
 const MERMAID_IMAGE_ROWS: usize = 12;
 const TOOLBAR_BUTTONS: &[ToolbarButton] = &[
@@ -33,7 +32,7 @@ const TOOLBAR_BUTTONS: &[ToolbarButton] = &[
     ToolbarButton::Code,
     ToolbarButton::Link,
 ];
-const TOOLBAR_BUTTON_WIDTH: u16 = 4;
+const TOOLBAR_BUTTON_WIDTH: u16 = 5;
 const EDITOR_CONTENT_TOP: u16 = 2;
 const EDITOR_CONTENT_LEFT: u16 = 1;
 const EDITOR_TOOLBAR_FROM_BOTTOM: u16 = 2;
@@ -175,6 +174,9 @@ pub(crate) struct NoteEditorState {
     system_clipboard: Box<dyn TextClipboard>,
     mouse_selecting: bool,
     toolbar_icons: crate::icon_images::IconImageRenderer,
+    mention_members: Vec<MentionCandidate>,
+    mention_completion: MentionCompletionState,
+    mention_start: Option<usize>,
 }
 
 impl NoteEditorState {
@@ -210,7 +212,93 @@ impl NoteEditorState {
             system_clipboard: Box::<SystemClipboard>::default(),
             mouse_selecting: false,
             toolbar_icons: crate::icon_images::IconImageRenderer::default(),
+            mention_members: Vec::new(),
+            mention_completion: MentionCompletionState::default(),
+            mention_start: None,
         }
+    }
+
+    pub(crate) fn has_mention_prefix(&self) -> bool {
+        self.mention_start.is_some()
+    }
+
+    pub(crate) fn set_mention_members(&mut self, members: Vec<MentionCandidate>) {
+        self.mention_members = members;
+        self.update_mention_start();
+    }
+
+    fn active_mention(&self) -> Option<(usize, usize, Vec<MentionCandidate>)> {
+        if self.mode != NoteEditorMode::Hybrid || self.link_editing || self.toolbar_focus {
+            return None;
+        }
+        let text = self.text();
+        let cursor = self
+            .text()
+            .char_indices()
+            .nth(self.cursor)
+            .map_or(text.len(), |(index, _)| index);
+        let (range, matches) = matching_members(&text, cursor, &self.mention_members)?;
+        if self.mention_start != Some(range.start) {
+            return None;
+        }
+        Some((
+            range.start,
+            range.end,
+            matches.into_iter().cloned().collect(),
+        ))
+    }
+
+    fn handle_mention_key(&mut self, key: KeyEvent) -> Option<NoteEditorAction> {
+        let (start, end, matches) = self.active_mention()?;
+        let text = self.text();
+        let start_char = text[..start].chars().count();
+        let end_char = text[..end].chars().count();
+        match key.code {
+            KeyCode::Up | KeyCode::Down => {
+                let length = matches.len() as isize;
+                self.mention_completion.selected = (self.mention_completion.selected as isize
+                    + if key.code == KeyCode::Up { -1 } else { 1 })
+                .rem_euclid(length) as usize;
+            }
+            KeyCode::Enter | KeyCode::Tab => {
+                let candidate =
+                    matches.get(self.mention_completion.selected.min(matches.len() - 1))?;
+                self.record_history();
+                match self.document.insert_mention(
+                    start_char,
+                    end_char,
+                    &candidate.handle,
+                    candidate.user_id,
+                ) {
+                    Ok(cursor) => {
+                        self.cursor = cursor;
+                        self.anchor = None;
+                        self.revision = self.revision.wrapping_add(1);
+                        self.close_after_save = false;
+                        self.mention_start = None;
+                        self.mention_completion.selected = 0;
+                        self.status = None;
+                    }
+                    Err(error) => self.status = Some(error),
+                }
+            }
+            KeyCode::Esc => {
+                self.mention_start = None;
+                self.mention_completion.selected = 0;
+            }
+            _ => return None,
+        }
+        Some(NoteEditorAction::None)
+    }
+
+    fn update_mention_start(&mut self) {
+        let text = self.text();
+        let cursor = text
+            .char_indices()
+            .nth(self.cursor)
+            .map_or(text.len(), |(index, _)| index);
+        self.mention_start = crate::mentions::mention_range(&text, cursor).map(|range| range.start);
+        self.mention_completion.selected = 0;
     }
 
     pub(crate) fn text(&self) -> String {
@@ -707,6 +795,8 @@ impl NoteEditorState {
     }
 
     pub(crate) fn refresh_from_document(&mut self) {
+        self.mention_start = None;
+        self.mention_completion.selected = 0;
         self.cursor = next_grapheme_boundary(
             &self.text(),
             previous_grapheme_boundary(&self.text(), self.cursor),
@@ -742,6 +832,9 @@ impl NoteEditorState {
         if self.link_editing {
             return self.handle_link_key(key);
         }
+        if let Some(action) = self.handle_mention_key(key) {
+            return action;
+        }
         if key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER)
@@ -751,7 +844,13 @@ impl NoteEditorState {
         if self.toolbar_focus {
             return self.handle_toolbar_key(key);
         }
-        self.handle_document_key(key)
+        let previous_start = self.mention_start;
+        let action = self.handle_document_key(key);
+        self.update_mention_start();
+        if previous_start != self.mention_start {
+            self.mention_completion.selected = 0;
+        }
+        action
     }
 
     fn handle_discard_key(&mut self, key: KeyEvent) -> NoteEditorAction {
@@ -1247,6 +1346,14 @@ fn is_plain_control_quit(key: KeyEvent) -> bool {
         && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
 }
 
+fn native_shortcut_hint(hint: String) -> String {
+    if cfg!(target_os = "macos") {
+        hint.replace("Ctrl+S", "Cmd+S")
+    } else {
+        hint
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum ToolbarButton {
     Bold,
@@ -1298,7 +1405,7 @@ impl ToolbarButton {
             Self::Bold => "B",
             Self::Italic => "I",
             Self::Underline => "U",
-            Self::Link => "Link",
+            Self::Link => "🔗",
             Self::Heading1 => "H1",
             Self::Heading2 => "H2",
             Self::Bullet => "•",
@@ -1336,12 +1443,15 @@ pub(crate) fn draw_note_editor_with_images(
     let area = frame.area();
     let layout = editor_layout(area);
     frame.render_widget(Clear, area);
-    frame.render_widget(Block::default().style(Style::default().bg(PANEL)), area);
+    frame.render_widget(
+        Block::default().style(Style::default().bg(crate::tui::theme::surface_bg())),
+        area,
+    );
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(
                 " ‹ ",
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                Style::default().fg(ACCENT()).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 title.to_string(),
@@ -1356,12 +1466,12 @@ pub(crate) fn draw_note_editor_with_images(
                 Span::styled(
                     " ✓ ",
                     Style::default()
-                        .fg(Color::White)
-                        .bg(Color::Rgb(38, 132, 78)),
+                        .fg(crate::tui::theme::readable_on_save())
+                        .bg(crate::tui::theme::save_bg()),
                 ),
                 Span::styled(
                     format!(" {}", tr("tui-editor-done")),
-                    Style::default().fg(ACCENT),
+                    Style::default().fg(ACCENT()),
                 ),
             ]))
             .alignment(Alignment::Right),
@@ -1384,38 +1494,91 @@ pub(crate) fn draw_note_editor_with_images(
         }
         draw_toolbar(frame, state, area, picker);
         draw_status(frame, state, layout);
+        draw_mention_completion(frame, state, layout.content);
         return;
     }
     draw_toolbar(frame, state, area, None);
     draw_status(frame, state, layout);
 }
 
+fn draw_mention_completion(frame: &mut Frame<'_>, state: &NoteEditorState, content: Rect) {
+    let Some((_, _, matches)) = state.active_mention() else {
+        return;
+    };
+    let width = matches
+        .iter()
+        .fold(24_u16, |width, member| {
+            width.max(member.handle.width() as u16 + member.display_name.width() as u16 + 9)
+        })
+        .min(frame.area().width.saturating_sub(2));
+    let height = matches.len() as u16 + 2;
+    let area = Rect::new(
+        content.x + content.width.saturating_sub(width) / 2,
+        content.bottom().saturating_sub(height + 1),
+        width,
+        height.min(frame.area().height),
+    );
+    frame.render_widget(Clear, area);
+    let lines = matches
+        .iter()
+        .enumerate()
+        .map(|(index, member)| {
+            Line::styled(
+                format!(" @{}  {}", member.handle, member.display_name),
+                if index == state.mention_completion.selected {
+                    Style::default().fg(SELECTED_FG()).bg(SELECTED_BG())
+                } else {
+                    Style::default()
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    frame.render_widget(
+        Paragraph::new(lines).block(Block::default().borders(ratatui::widgets::Borders::ALL)),
+        area,
+    );
+}
+
 fn draw_status(frame: &mut Frame<'_>, state: &NoteEditorState, layout: EditorLayout) {
-    let status = if state.link_editing {
-        format!("{}: {}", tr("note-editor-link"), state.link_buffer)
-    } else if state.pending_discard {
+    if state.link_editing {
+        let label = tr("note-editor-link");
+        let prefix = format!(" {label}: ");
+        let cursor_column = prefix.width()
+            + state
+                .link_buffer
+                .graphemes(true)
+                .take(state.link_cursor)
+                .map(UnicodeWidthStr::width)
+                .sum::<usize>();
+        frame.render_widget(
+            Paragraph::new(format!("{prefix}{}", state.link_buffer))
+                .style(Style::default().fg(MUTED())),
+            layout.status,
+        );
+        let max_cursor = layout.status.width.saturating_sub(1) as usize;
+        let x = layout
+            .status
+            .x
+            .saturating_add(cursor_column.min(max_cursor) as u16);
+        if layout.status.contains((x, layout.status.y).into()) {
+            frame.set_cursor_position((x, layout.status.y));
+        }
+        return;
+    }
+    let status = if state.pending_discard {
         tr("note-editor-discard-confirm")
     } else if let Some(error) = &state.status {
         error.clone()
     } else if state.saving {
         tr("tui-saving")
     } else {
-        tr("note-editor-quill-hint")
+        native_shortcut_hint(tr("note-editor-quill-hint"))
     };
     frame.render_widget(
         Paragraph::new(format!(" {} {status}", state.toolbar_label()))
-            .style(Style::default().fg(MUTED)),
+            .style(Style::default().fg(MUTED())),
         layout.status,
     );
-    if state.link_editing {
-        let prefix_width = tr("note-editor-link").width() + 3;
-        let x = layout.status.x.saturating_add(
-            (prefix_width + state.link_buffer.chars().take(state.link_cursor).count()) as u16,
-        );
-        if layout.status.contains((x, layout.status.y).into()) {
-            frame.set_cursor_position((x, layout.status.y));
-        }
-    }
 }
 
 fn draw_conflicts(frame: &mut Frame<'_>, state: &NoteEditorState, area: Rect) {
@@ -1443,55 +1606,7 @@ fn draw_conflicts(frame: &mut Frame<'_>, state: &NoteEditorState, area: Rect) {
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct MermaidRange {
-    start_row: usize,
-    end_row: usize,
-    source: String,
-}
-
-fn mermaid_ranges(lines: &[QuillLine]) -> Vec<MermaidRange> {
-    let mut ranges = Vec::new();
-    let mut source = String::default();
-    let mut source_row = 0;
-    let mut first_mermaid_row = None;
-    for (row, line) in lines.iter().enumerate() {
-        if line.block == QuillBlockStyle::Code && !line.opaque {
-            if source.is_empty() {
-                source_row = row;
-            }
-            source.push_str(
-                &line
-                    .runs
-                    .iter()
-                    .map(|run| run.text.as_str())
-                    .collect::<String>(),
-            );
-            source.push('\n');
-            if looks_like_mermaid(&source) && first_mermaid_row.is_none() {
-                first_mermaid_row = Some(source_row);
-            }
-        } else if !source.is_empty() {
-            if looks_like_mermaid(&source) {
-                ranges.push(MermaidRange {
-                    start_row: first_mermaid_row.unwrap_or(source_row),
-                    end_row: row,
-                    source: source.clone(),
-                });
-            }
-            source.clear();
-            first_mermaid_row = None;
-        }
-    }
-    if !source.is_empty() && looks_like_mermaid(&source) {
-        ranges.push(MermaidRange {
-            start_row: first_mermaid_row.unwrap_or(source_row),
-            end_row: lines.len(),
-            source,
-        });
-    }
-    ranges
-}
+use crate::mermaid::mermaid_ranges;
 
 fn visual_row_for_source_row(lines: &[QuillLine], row: usize) -> usize {
     row + mermaid_ranges(lines)
@@ -1530,17 +1645,36 @@ fn source_row_for_visual_row(lines: &[QuillLine], visual_row: usize) -> usize {
 
 fn line_prefix(line: &QuillLine) -> Option<(&'static str, Style)> {
     match line.block {
-        QuillBlockStyle::Bullet => Some(("•", Style::default().fg(MUTED))),
-        QuillBlockStyle::Ordered => Some(("1.", Style::default().fg(MUTED))),
-        QuillBlockStyle::Quote => Some(("│", Style::default().fg(MUTED))),
+        QuillBlockStyle::Bullet => Some(("•", Style::default().fg(MUTED()))),
+        QuillBlockStyle::Ordered => Some(("1.", Style::default().fg(MUTED()))),
+        QuillBlockStyle::Quote => Some(("│", Style::default().fg(MUTED()))),
         _ => None,
     }
+}
+
+fn selection_spans(
+    run: &QuillRun,
+    block: QuillBlockStyle,
+    start: usize,
+    end: usize,
+) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let mut position = run.start;
+    for grapheme in run.text.graphemes(true) {
+        let next = position + grapheme.chars().count();
+        spans.push(Span::styled(
+            grapheme.to_string(),
+            run_style(run, block, position < end && next > start),
+        ));
+        position = next;
+    }
+    spans
 }
 
 fn run_style(run: &QuillRun, block: QuillBlockStyle, selected: bool) -> Style {
     let mut style = Style::default().fg(Color::White);
     if selected {
-        style = style.bg(SELECTED);
+        style = style.bg(SELECTED_BG());
     }
     if run.bold {
         style = style.add_modifier(Modifier::BOLD);
@@ -1560,7 +1694,7 @@ fn run_style(run: &QuillRun, block: QuillBlockStyle, selected: bool) -> Style {
     if let QuillBlockStyle::Heading(level) = block {
         style = style
             .fg(match level {
-                1 => ACCENT,
+                1 => ACCENT(),
                 2 => Color::Cyan,
                 _ => Color::Magenta,
             })
@@ -1589,10 +1723,7 @@ fn draw_rich_text(
             ));
         } else {
             for run in &line.runs {
-                spans.push(Span::styled(
-                    run.text.clone(),
-                    run_style(run, line.block, run.start < end && run.end > start),
-                ));
+                spans.extend(selection_spans(run, line.block, start, end));
             }
         }
         let line_area = Rect::new(
@@ -1631,10 +1762,10 @@ fn draw_rich_text(
             );
             frame.render_widget(
                 Paragraph::new(Line::from(vec![
-                    Span::styled("◇ ", Style::default().fg(ACCENT)),
+                    Span::styled("◇ ", Style::default().fg(ACCENT())),
                     Span::styled(
                         tr("note-editor-mermaid-preview"),
-                        Style::default().fg(MUTED),
+                        Style::default().fg(MUTED()),
                     ),
                 ])),
                 label_area,
@@ -1665,7 +1796,7 @@ fn draw_toolbar(
     picker: Option<&Picker>,
 ) {
     let toolbar = editor_layout(area).toolbar;
-    let background = Color::Rgb(24, 36, 49);
+    let background = crate::tui::theme::field_bg();
     frame.render_widget(
         Block::default().style(Style::default().bg(background)),
         toolbar,
@@ -1681,29 +1812,30 @@ fn draw_toolbar(
         let active = (state.toolbar_focus && state.toolbar_selection == index)
             || state.format_active(button);
         let style = if active {
-            Style::default().fg(Color::White).bg(SELECTED)
+            Style::default().fg(SELECTED_FG()).bg(SELECTED_BG())
         } else {
-            Style::default().fg(MUTED).bg(background)
+            Style::default().fg(MUTED()).bg(background)
         };
         frame.render_widget(Block::default().style(style), rect);
-        let glyph = state.toolbar_glyph(button);
-        let fallback_style = match (active, button) {
-            (false, ToolbarButton::Bold) => style.add_modifier(Modifier::BOLD),
-            (false, ToolbarButton::Italic) => style.add_modifier(Modifier::ITALIC),
-            (false, ToolbarButton::Underline) => style.add_modifier(Modifier::UNDERLINED),
-            _ => style,
-        };
-        frame.render_widget(
-            Paragraph::new(glyph)
-                .style(fallback_style)
-                .alignment(Alignment::Center),
-            rect,
-        );
         if let Some(protocol) = state.toolbar_protocol(button, picker, rect) {
             frame.render_stateful_widget(
                 StatefulImage::default().resize(Resize::Fit(None)),
                 rect,
                 protocol,
+            );
+        } else {
+            let glyph = state.toolbar_glyph(button);
+            let fallback_style = match (active, button) {
+                (false, ToolbarButton::Bold) => style.add_modifier(Modifier::BOLD),
+                (false, ToolbarButton::Italic) => style.add_modifier(Modifier::ITALIC),
+                (false, ToolbarButton::Underline) => style.add_modifier(Modifier::UNDERLINED),
+                _ => style,
+            };
+            frame.render_widget(
+                Paragraph::new(glyph)
+                    .style(fallback_style)
+                    .alignment(Alignment::Center),
+                rect,
             );
         }
     }
@@ -1784,6 +1916,34 @@ mod tests {
     }
 
     #[kramli_test_macros::test]
+    fn member_completion_replaces_only_the_active_token_and_preserves_mention_metadata() {
+        let payload = serde_json::json!({
+            "list_type": "note", "note_version": 1,
+            "note_delta": serde_json::to_string(&serde_json::json!([{"insert":"Ask @Jo now\n"}])).unwrap()
+        });
+        let mut editor = NoteEditorState::new(1, NoteDocument::from_payload(&payload).unwrap());
+        for _ in 0..7 {
+            editor.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::empty()));
+        }
+        editor.set_mention_members(vec![MentionCandidate {
+            user_id: 42,
+            handle: "johannes".into(),
+            display_name: "Johannes Häusler".into(),
+        }]);
+        editor.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+        assert_eq!(editor.text(), "Ask @johannes now\n");
+        let delta: serde_json::Value =
+            serde_json::from_str(&editor.document.quill_ops_json()).unwrap();
+        assert!(delta
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|op| { op["insert"] == "@johannes" && op["attributes"]["a"] == "mention:42" }));
+        assert!(editor.document.is_dirty());
+        assert_eq!(editor.cursor, 13);
+    }
+
+    #[kramli_test_macros::test]
     fn quill_typing_navigation_and_selection_use_standard_shortcuts() {
         let mut editor = plain_editor("first");
         key(&mut editor, 'i');
@@ -1829,11 +1989,11 @@ mod tests {
         ] {
             assert_eq!(button.text_fallback().chars().count(), 1);
         }
-        assert_eq!(ToolbarButton::Link.text_fallback(), "Link");
+        assert_eq!(ToolbarButton::Link.text_fallback(), "🔗");
         let toolbar = editor_layout(Rect::new(0, 0, 80, 24)).toolbar;
-        let bold = buffer.cell((toolbar.x + 2, toolbar.y)).unwrap();
-        let italic = buffer.cell((toolbar.x + 6, toolbar.y)).unwrap();
-        let underline = buffer.cell((toolbar.x + 10, toolbar.y)).unwrap();
+        let bold = buffer.cell((toolbar.x + 3, toolbar.y)).unwrap();
+        let italic = buffer.cell((toolbar.x + 8, toolbar.y)).unwrap();
+        let underline = buffer.cell((toolbar.x + 13, toolbar.y)).unwrap();
         assert!(bold.modifier.contains(Modifier::BOLD));
         assert!(italic.modifier.contains(Modifier::ITALIC));
         assert!(underline.modifier.contains(Modifier::UNDERLINED));
@@ -2002,6 +2162,94 @@ mod tests {
     }
 
     #[kramli_test_macros::test]
+    fn partial_selection_splits_runs_at_grapheme_boundaries_and_preserves_styles() {
+        let mut editor = NoteEditorState::new(
+            1,
+            NoteDocument::from_delta(
+                "[{\"insert\":\"A👩‍👩‍👧‍👧e\\u0301B\",\"attributes\":{\"b\":true,\"i\":true,\"u\":true,\"s\":true,\"a\":\"https://example.com\"}},{\"insert\":\"\\n\"}]",
+                1,
+            )
+            .unwrap(),
+        );
+        editor.anchor = Some(1);
+        editor.cursor = 10;
+        assert_eq!(editor.selection(), (1, 10));
+        let run = &editor.document.quill_lines()[0].runs[0];
+        let spans = selection_spans(run, QuillBlockStyle::Plain, 1, 10);
+        assert_eq!(
+            spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>(),
+            "A👩‍👩‍👧‍👧e\u{301}B"
+        );
+        let selected = spans
+            .iter()
+            .map(|span| span.style.bg == Some(SELECTED_BG()))
+            .collect::<Vec<_>>();
+        assert_eq!(selected, [false, true, true, false]);
+        for span in &spans {
+            for modifier in [
+                Modifier::BOLD,
+                Modifier::ITALIC,
+                Modifier::UNDERLINED,
+                Modifier::CROSSED_OUT,
+            ] {
+                assert!(span.style.add_modifier.contains(modifier));
+            }
+        }
+        assert_eq!(run.link.as_deref(), Some("https://example.com"));
+        let terminal = rendered(&mut editor);
+        let buffer = terminal.backend().buffer();
+        for (column, expected) in [(1, false), (2, true), (4, true), (5, false)] {
+            assert_eq!(
+                buffer.cell((column, 2)).unwrap().bg == SELECTED_BG(),
+                expected,
+                "unexpected selection at column {column}"
+            );
+        }
+        assert_ne!(buffer.cell((3, 2)).unwrap().symbol(), "e");
+    }
+
+    #[kramli_test_macros::test]
+    fn native_hint_and_both_save_shortcuts_remain_available() {
+        let hint = "Ctrl+S: save · Ctrl+S";
+        let expected = if cfg!(target_os = "macos") {
+            "Cmd+S: save · Cmd+S"
+        } else {
+            hint
+        };
+        assert_eq!(native_shortcut_hint(hint.to_string()), expected);
+        let mut editor = plain_editor("save");
+        assert!(
+            text(&rendered(&mut editor)).contains(if cfg!(target_os = "macos") {
+                "Cmd+S"
+            } else {
+                "Ctrl+S"
+            })
+        );
+        assert_eq!(control(&mut editor, 's'), NoteEditorAction::Save);
+        assert_eq!(
+            editor.handle_key(modified(KeyCode::Char('s'), KeyModifiers::SUPER)),
+            NoteEditorAction::Save
+        );
+    }
+
+    #[kramli_test_macros::test]
+    fn mouse_selection_tracks_wide_grapheme_cells() {
+        let mut editor = plain_editor("A👩‍👩‍👧‍👧B");
+        let area = Rect::new(0, 0, 80, 24);
+        editor.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 1, 2), area);
+        editor.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 3, 2), area);
+        assert_eq!(editor.selection(), (0, 1));
+        assert_eq!(editor.selected_text(), "A");
+        editor.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 4, 2), area);
+        editor.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 4, 2), area);
+        assert_eq!(editor.selection(), (0, 8));
+        assert_eq!(editor.selected_text(), "A👩‍👩‍👧‍👧");
+    }
+
+    #[kramli_test_macros::test]
     fn graphics_protocol_toolbar_draws_inactive_icons_after_worker_completion() {
         let mut picker = Picker::halfblocks();
         picker.set_protocol_type(ratatui_image::picker::ProtocolType::Kitty);
@@ -2029,6 +2277,10 @@ mod tests {
             })
             .unwrap();
         assert_eq!(editor.toolbar_icons.rendered_count(), TOOLBAR_BUTTONS.len());
+        for (rect, button) in toolbar_hit_areas(Rect::new(0, 0, 80, 24)) {
+            let protocol = editor.toolbar_protocol(button, Some(&picker), rect);
+            assert!(protocol.is_some(), "{button:?} uses only the image branch");
+        }
         terminal
             .draw(|frame| {
                 draw_note_editor_with_images(
@@ -2256,6 +2508,27 @@ mod tests {
         control(&mut editor, 'z');
         assert_eq!(editor.document.to_delta_json().unwrap(), base);
         assert!(editor.format_active(ToolbarButton::Bold));
+    }
+
+    #[kramli_test_macros::test]
+    fn link_editor_displays_one_label_and_places_cursor_after_url() {
+        let mut editor = plain_editor("website");
+        control(&mut editor, 'a');
+        editor.apply_toolbar(ToolbarButton::Link);
+        editor.link_buffer = "https://example.com/ä".into();
+        editor.link_cursor = editor.link_buffer.chars().count();
+        let mut terminal = rendered(&mut editor);
+        let rendered = text(&terminal);
+        assert_eq!(rendered.matches("Link:").count(), 1);
+        assert!(rendered.contains("Link: https://example.com/ä"));
+        let position = terminal.backend_mut().get_cursor_position().unwrap();
+        let row = editor_layout(Rect::new(0, 0, 80, 24)).status.y;
+        let expected_x =
+            format!(" {}: ", tr("note-editor-link")).width() + "https://example.com/ä".width();
+        assert_eq!(
+            position,
+            ratatui::layout::Position::new(expected_x as u16, row)
+        );
     }
 
     #[kramli_test_macros::test]
@@ -3100,7 +3373,7 @@ mod tests {
         assert_eq!(editor.toolbar_label(), "");
         editor.toolbar_selection = 0;
         assert_eq!(editor.toolbar_label(), ToolbarButton::Bold.label());
-        assert_eq!(editor.toolbar_glyph(ToolbarButton::Link), "Link");
+        assert_eq!(editor.toolbar_glyph(ToolbarButton::Link), "🔗");
         assert!(editor
             .toolbar_protocol(ToolbarButton::Bold, None, Rect::new(0, 0, 4, 1))
             .is_none());
@@ -3207,8 +3480,8 @@ mod tests {
         assert!(selected.add_modifier.contains(Modifier::ITALIC));
         assert!(selected.add_modifier.contains(Modifier::UNDERLINED));
         assert!(selected.add_modifier.contains(Modifier::CROSSED_OUT));
-        assert_eq!(selected.bg, Some(SELECTED));
-        for (level, color) in [(1, ACCENT), (2, Color::Cyan), (3, Color::Magenta)] {
+        assert_eq!(selected.bg, Some(SELECTED_BG()));
+        for (level, color) in [(1, ACCENT()), (2, Color::Cyan), (3, Color::Magenta)] {
             assert_eq!(
                 run_style(&run, QuillBlockStyle::Heading(level), false).fg,
                 Some(color)

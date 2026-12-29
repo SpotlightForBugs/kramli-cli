@@ -33,6 +33,9 @@ pub(crate) struct SentenceSchedule {
     pub(crate) time: Option<String>,
     pub(crate) end_date: Option<String>,
     pub(crate) end_time: Option<String>,
+    pub(crate) matched_text: Option<String>,
+    pub(crate) matched_start: Option<usize>,
+    pub(crate) matched_end: Option<usize>,
 }
 
 /// Return whether a value is an actual ISO calendar date, not just a date-shaped string.
@@ -119,17 +122,24 @@ pub(crate) async fn resolve_sentence_schedule(
     api: &ApiClient,
     sentence: &str,
 ) -> Result<Option<SentenceSchedule>, String> {
+    resolve_sentence_schedule_with_context(api, sentence, "due", None).await
+}
+
+pub(crate) async fn resolve_sentence_schedule_with_context(
+    api: &ApiClient,
+    sentence: &str,
+    default_field: &str,
+    reference_date: Option<&str>,
+) -> Result<Option<SentenceSchedule>, String> {
     let sentence = sentence.trim();
     if sentence.is_empty() {
         return Ok(None);
     }
-    let Ok(response) = api
-        .post::<_, Value>(
-            "/schedule/preview",
-            &json!({"sentence": sentence, "default_field": "due"}),
-        )
-        .await
-    else {
+    let mut request = json!({"sentence": sentence, "default_field": default_field});
+    if let Some(date) = reference_date {
+        request["reference_date"] = Value::String(date.to_string());
+    }
+    let Ok(response) = api.post::<_, Value>("/schedule/preview", &request).await else {
         return Ok(None);
     };
     if response
@@ -140,31 +150,90 @@ pub(crate) async fn resolve_sentence_schedule(
     {
         return Ok(None);
     }
-    let Some(candidate) = response
+    let candidates = response.get("matches").and_then(Value::as_array);
+    let candidate = response
         .get("match")
         .filter(|candidate| !candidate.is_null())
-        .or_else(|| {
-            response
-                .get("matches")
-                .and_then(Value::as_array)
-                .and_then(|matches| matches.first())
-        })
-    else {
+        .or_else(|| candidates.and_then(|matches| matches.first()));
+    let Some(candidate) = candidate else {
         return Ok(None);
     };
     let Some(date) = candidate.get("date").and_then(Value::as_str) else {
         return Ok(None);
     };
-    let Some(field) = candidate.get("field").and_then(Value::as_str) else {
+    // The server's condensed `match` object omits `field`; its first detailed
+    // match carries the selected field. Without this fallback, valid relative
+    // dates such as "tomorrow at 12 PM" disappear from quick add.
+    let Some(field) = candidate
+        .get("field")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            candidates
+                .and_then(|matches| matches.first())
+                .and_then(|first| first.get("field"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| candidates.is_some().then_some(default_field))
+    else {
         return Ok(None);
     };
+    let matched_text = optional_response_string(Some(candidate), "span").or_else(|| {
+        match (
+            optional_response_index(candidate, "start"),
+            optional_response_index(candidate, "end"),
+        ) {
+            (Some(start), Some(end)) => slice_response_span(sentence, start, end),
+            _ => None,
+        }
+    });
     Ok(Some(SentenceSchedule {
         field: field.to_string(),
         date: date.to_string(),
         time: optional_response_string(Some(candidate), "time"),
         end_date: optional_response_string(Some(candidate), "end_date"),
         end_time: optional_response_string(Some(candidate), "end_time"),
+        matched_text,
+        matched_start: optional_response_index(candidate, "start"),
+        matched_end: optional_response_index(candidate, "end"),
     }))
+}
+
+fn optional_response_index(value: &Value, key: &str) -> Option<usize> {
+    value
+        .get(key)?
+        .as_u64()
+        .and_then(|index| usize::try_from(index).ok())
+}
+
+/// The server indexes sentence spans by Unicode scalar value, not UTF-8 bytes.
+pub(crate) fn remove_sentence_schedule_span(
+    sentence: &str,
+    start: usize,
+    end: usize,
+) -> Option<String> {
+    if start >= end || end > sentence.chars().count() {
+        return None;
+    }
+    let byte_start = sentence
+        .char_indices()
+        .nth(start)
+        .map(|(index, _)| index)
+        .unwrap_or(sentence.len());
+    let byte_end = sentence
+        .char_indices()
+        .nth(end)
+        .map(|(index, _)| index)
+        .unwrap_or(sentence.len());
+    let remaining = format!("{}{}", &sentence[..byte_start], &sentence[byte_end..]);
+    let remaining = remaining.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!remaining.is_empty()).then_some(remaining)
+}
+
+fn slice_response_span(sentence: &str, start: usize, end: usize) -> Option<String> {
+    if start >= end || end > sentence.chars().count() {
+        return None;
+    }
+    Some(sentence.chars().skip(start).take(end - start).collect())
 }
 
 fn validate_phrase_length(phrase: &str) -> Result<(), String> {
@@ -366,7 +435,7 @@ mod tests {
             json!({
                 "match": null,
                 "matches": [
-                    {"span": [9, 21], "field": "planned", "date": "2026-12-27", "time": "14:30", "end_date": "2026-12-27", "end_time": "15:00"},
+                    {"span": "morgen 14:30", "start": 9, "end": 21, "field": "planned", "date": "2026-12-27", "time": "14:30", "end_date": "2026-12-27", "end_time": "15:00"},
                     {"span": [0, 3], "field": "due", "date": "2027-01-01", "time": null}
                 ]
             }),
@@ -380,12 +449,66 @@ mod tests {
                 time: Some("14:30".to_string()),
                 end_date: Some("2026-12-27".to_string()),
                 end_time: Some("15:00".to_string()),
+                matched_text: Some("morgen 14:30".to_string()),
+                matched_start: Some(9),
+                matched_end: Some(21),
             })
         );
         assert_eq!(
             request_body(&request.await.unwrap()),
             json!({"sentence": sentence, "default_field": "due"})
         );
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn condensed_match_uses_requested_default_when_detailed_field_is_absent() {
+        let (api, request) = api_with_response(
+            200,
+            json!({
+                "match": {"date": "2026-12-30", "span": "tomorrow", "start": 0, "end": 8},
+                "matches": [{"date": "2026-12-30", "span": "tomorrow", "start": 0, "end": 8}]
+            }),
+        )
+        .await;
+        let schedule = resolve_sentence_schedule(&api, "tomorrow")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(schedule.field, "due");
+        assert_eq!(schedule.date, "2026-12-30");
+        request.await.unwrap();
+    }
+
+    #[kramli_test_macros::tokio_test]
+    async fn condensed_match_uses_detailed_match_field_for_relative_time() {
+        let (api, request) = api_with_response(
+            200,
+            json!({
+                "match": {"date": "2026-12-30", "end": 17, "end_date": null, "end_time": null,
+                    "span": "tomorrow at 12 PM", "start": 0, "time": "12:00"},
+                "matches": [{"canSwitch": true, "date": "2026-12-30", "end": 17,
+                    "end_date": null, "end_time": null, "field": "due", "source": "relative",
+                    "span": "tomorrow at 12 PM", "start": 0, "time": "12:00"}],
+                "results": []
+            }),
+        )
+        .await;
+        assert_eq!(
+            resolve_sentence_schedule(&api, "tomorrow at 12 PM")
+                .await
+                .unwrap(),
+            Some(SentenceSchedule {
+                field: "due".into(),
+                date: "2026-12-30".into(),
+                time: Some("12:00".into()),
+                end_date: None,
+                end_time: None,
+                matched_text: Some("tomorrow at 12 PM".into()),
+                matched_start: Some(0),
+                matched_end: Some(17),
+            })
+        );
+        request.await.unwrap();
     }
 
     #[kramli_test_macros::tokio_test]
@@ -422,6 +545,28 @@ mod tests {
             None
         );
         request.await.unwrap();
+    }
+
+    #[kramli_test_macros::test]
+    fn schedule_span_removal_handles_unicode_and_repeated_phrases() {
+        assert_eq!(
+            remove_sentence_schedule_span("morgen morgen Zahnarzt", 7, 13).as_deref(),
+            Some("morgen Zahnarzt")
+        );
+        assert_eq!(
+            remove_sentence_schedule_span("Ärztin morgen 14:30", 7, 19).as_deref(),
+            Some("Ärztin")
+        );
+        assert_eq!(
+            remove_sentence_schedule_span("Dentist tomorrow", 0, 8).as_deref(),
+            Some("tomorrow")
+        );
+        assert!(remove_sentence_schedule_span("morgen", 0, 99).is_none());
+        assert!(remove_sentence_schedule_span("morgen", 4, 2).is_none());
+        assert_eq!(
+            slice_response_span("Ärztin morgen", 7, 13).as_deref(),
+            Some("morgen")
+        );
     }
 
     #[kramli_test_macros::tokio_test]

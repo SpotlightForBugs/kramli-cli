@@ -19,6 +19,12 @@ pub(crate) struct ShoppingList {
     pub(crate) role: Option<String>,
     #[serde(default)]
     pub(crate) list_type: Option<String>,
+    #[serde(default)]
+    pub(crate) note_content: Option<String>,
+    #[serde(default)]
+    pub(crate) note_delta: Option<String>,
+    #[serde(default)]
+    pub(crate) note_version: Option<i64>,
     pub(crate) item_count: Option<i64>,
     pub(crate) done_count: Option<i64>,
     pub(crate) state_config: Option<String>,
@@ -542,7 +548,7 @@ pub(crate) struct CreateFolder {
 
 // ── Member ──
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 /// List member or pending invite returned by the API.
 pub(crate) struct Member {
     pub(crate) user_id: Option<i64>,
@@ -606,6 +612,10 @@ pub(crate) struct Profile {
     pub(crate) display_name: Option<String>,
     pub(crate) email: Option<String>,
     pub(crate) photo_url: Option<String>,
+    #[serde(default)]
+    pub(crate) theme_preference: Option<String>,
+    #[serde(default)]
+    pub(crate) accent_color: Option<String>,
     #[serde(default, alias = "language", alias = "locale")]
     pub(crate) lang: Option<String>,
     pub(crate) is_anonymous: Option<bool>,
@@ -1259,6 +1269,9 @@ mod tests {
                 view_mode: None,
                 role: None,
                 list_type: Some(list_type.to_string()),
+                note_content: None,
+                note_delta: None,
+                note_version: None,
                 item_count: None,
                 done_count: None,
                 state_config: None,

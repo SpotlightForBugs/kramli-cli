@@ -1,8 +1,16 @@
 mod calendar_view;
+mod comments;
+mod focus_session;
 mod interaction;
 mod list_settings;
 mod live_sync;
+mod markdown_preview;
+mod marquee;
+mod mention_ui;
+mod note_embeds;
 mod operations;
+mod search_index;
+pub(crate) mod theme;
 mod workspace;
 
 use std::cmp::Ordering;
@@ -38,6 +46,7 @@ use serde_json::{Map, Value};
 #[cfg(not(test))]
 use tokio::process::Command as TokioCommand;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use unicode_width::UnicodeWidthStr;
 
 use crate::api::ApiClient;
 use crate::config::Config;
@@ -50,18 +59,19 @@ use crate::models::{
 };
 #[cfg(test)]
 use crate::models::{HEALTH_METRICS, HEALTH_WORKOUT_TYPE_SUGGESTIONS};
-use crate::note::{collect_note_link_sources, note_content, NoteDocument};
+#[cfg(test)]
+use crate::note::note_content;
+use crate::note::{collect_note_link_sources, NoteDocument};
 use crate::note_editor::{NoteEditorAction, NoteEditorState};
 
-const ACCENT: Color = Color::Rgb(126, 200, 255);
+use theme::{
+    accent as ACCENT, field_bg as FIELD_BG, muted_text as MUTED_TEXT, panel_border as PANEL_BORDER,
+    save_bg as SAVE_BG, selected_bg as SELECTED_BG, selected_fg as SELECTED_FG,
+    surface_bg as SURFACE_BG,
+};
+
 const STATUS_COLOR: Color = Color::Rgb(126, 231, 155);
-const SELECTED_BG: Color = Color::Rgb(35, 103, 197);
-const PANEL_BORDER: Color = Color::Rgb(56, 75, 94);
-const SURFACE_BG: Color = Color::Rgb(18, 28, 39);
-const FIELD_BG: Color = Color::Rgb(26, 39, 53);
-const MUTED_TEXT: Color = Color::Rgb(146, 160, 176);
 const CANCEL_BG: Color = Color::Rgb(96, 104, 122);
-const SAVE_BG: Color = Color::Rgb(38, 132, 78);
 const DRAG_TARGET_COLOR: Color = Color::Yellow;
 const MAX_ICON_PIXELS: u32 = 4096;
 const DEFAULT_LIST_ICON: &str = "tag";
@@ -87,13 +97,14 @@ enum ViewMode {
     List,
     Kanban,
     Calendar,
+    UnifiedCalendar,
     Lists,
 }
 
 impl ViewMode {
     fn next(self) -> Self {
         match self {
-            Self::List | Self::Lists => Self::Kanban,
+            Self::List | Self::Lists | Self::UnifiedCalendar => Self::Kanban,
             Self::Kanban => Self::Calendar,
             Self::Calendar => Self::List,
         }
@@ -103,7 +114,7 @@ impl ViewMode {
         match self {
             Self::List => Self::Calendar,
             Self::Kanban => Self::List,
-            Self::Calendar => Self::Kanban,
+            Self::Calendar | Self::UnifiedCalendar => Self::Kanban,
             Self::Lists => Self::Calendar,
         }
     }
@@ -175,6 +186,8 @@ enum FooterAction {
     Members,
     Invite,
     ListSettings,
+    GlobalCalendar,
+    LeaveList,
     Help,
     Quit,
 }
@@ -195,7 +208,9 @@ impl FooterAction {
             Self::Members => "M",
             Self::Invite => "I",
             Self::Undo => "U",
+            Self::LeaveList => "X",
             Self::ListSettings => "S",
+            Self::GlobalCalendar => "G",
             Self::Quit => "Q",
         }
     }
@@ -215,7 +230,9 @@ impl FooterAction {
             Self::Members => tr("tui-footer-members"),
             Self::Invite => tr("tui-footer-invite"),
             Self::Undo => tr("tui-footer-undo"),
+            Self::LeaveList => tr("tui-footer-leave-list"),
             Self::ListSettings => tr("tui-footer-list-settings"),
+            Self::GlobalCalendar => tr("view-all-calendars"),
             Self::Quit => tr("tui-footer-quit"),
         }
     }
@@ -234,8 +251,10 @@ impl FooterAction {
             Self::Undo => "KRAMLI_TUI_KEY_UNDO",
             Self::Members => "KRAMLI_TUI_KEY_MEMBERS",
             Self::Invite => "KRAMLI_TUI_KEY_INVITE",
+            Self::LeaveList => "KRAMLI_TUI_KEY_LEAVE_LIST",
             Self::Help => "KRAMLI_TUI_KEY_HELP",
             Self::ListSettings => "KRAMLI_TUI_KEY_LIST_SETTINGS",
+            Self::GlobalCalendar => "KRAMLI_TUI_KEY_GLOBAL_CALENDAR",
             Self::Quit => "KRAMLI_TUI_KEY_QUIT",
         }
     }
@@ -258,12 +277,12 @@ impl KeyBinding {
     }
 
     fn matches(&self, key: KeyEvent) -> bool {
-        let mut key_modifiers = key
-            .modifiers
-            .intersection(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT);
-        let expected_modifiers = self
-            .modifiers
-            .intersection(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT);
+        let mut key_modifiers = key.modifiers.intersection(
+            KeyModifiers::CONTROL | KeyModifiers::SUPER | KeyModifiers::ALT | KeyModifiers::SHIFT,
+        );
+        let expected_modifiers = self.modifiers.intersection(
+            KeyModifiers::CONTROL | KeyModifiers::SUPER | KeyModifiers::ALT | KeyModifiers::SHIFT,
+        );
         if !expected_modifiers.contains(KeyModifiers::SHIFT) {
             key_modifiers.remove(KeyModifiers::SHIFT);
         }
@@ -368,8 +387,16 @@ fn default_key_bindings() -> Vec<(FooterAction, KeyBinding)> {
             KeyBinding::new(KeyCode::Char('u'), KeyModifiers::empty(), "U"),
         ),
         (
+            FooterAction::LeaveList,
+            KeyBinding::new(KeyCode::Char('X'), KeyModifiers::SHIFT, "X"),
+        ),
+        (
             FooterAction::ListSettings,
             KeyBinding::new(KeyCode::Char('s'), KeyModifiers::empty(), "S"),
+        ),
+        (
+            FooterAction::GlobalCalendar,
+            KeyBinding::new(KeyCode::Char('G'), KeyModifiers::SHIFT, "G"),
         ),
         (
             FooterAction::Quit,
@@ -414,7 +441,13 @@ fn parse_key_binding_parts(trimmed: &str) -> Option<(KeyModifiers, String)> {
             "ctrl" | "control" | "strg" | "steuerung" => modifiers |= KeyModifiers::CONTROL,
             "alt" | "option" | "meta" | "opt" => modifiers |= KeyModifiers::ALT,
             "shift" | "umschalt" => modifiers |= KeyModifiers::SHIFT,
-            "cmd" | "command" | "super" | "win" => modifiers |= KeyModifiers::CONTROL,
+            "cmd" | "command" | "super" | "win" => {
+                if cfg!(target_os = "macos") {
+                    modifiers |= KeyModifiers::SUPER;
+                } else {
+                    modifiers |= KeyModifiers::CONTROL;
+                }
+            }
             key => key_part = Some(key),
         }
     }
@@ -476,6 +509,9 @@ fn single_char_key_code_label(key: &str) -> Option<(KeyCode, String)> {
 
 fn key_binding_modifier_label(modifiers: KeyModifiers) -> String {
     let mut label = String::default();
+    if modifiers.contains(KeyModifiers::SUPER) {
+        label.push_str(platform_command_label());
+    }
     if modifiers.contains(KeyModifiers::CONTROL) {
         label.push_str(platform_control_label());
     }
@@ -486,6 +522,21 @@ fn key_binding_modifier_label(modifiers: KeyModifiers) -> String {
         label.push_str("S+");
     }
     label
+}
+
+fn platform_command_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        if std::env::var_os("KRAMLI_TUI_KEY_STYLE")
+            .as_deref()
+            .is_some_and(|v| v == "text")
+        {
+            "Cmd+"
+        } else {
+            "⌘"
+        }
+    } else {
+        "Super+"
+    }
 }
 
 fn platform_control_label() -> &'static str {
@@ -727,6 +778,47 @@ struct EditorState {
     expanded_sections: HashSet<EditorSection>,
     original: Option<Box<EditorState>>,
     palette: Option<interaction::CommandPalette>,
+    mention_completion: crate::mentions::MentionCompletionState,
+    mention_start: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
+struct FocusSessionEditorState {
+    session_id: i64,
+    date: SimpleDate,
+    title: String,
+    start_time: String,
+    end_time: String,
+    note: String,
+    original_times: Option<(String, String)>,
+    active_field: usize,
+    cursors: [usize; 4],
+    original: Box<FocusSessionEditorValues>,
+    mention_completion: crate::mentions::MentionCompletionState,
+    mention_start: Option<usize>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct FocusSessionEditorValues {
+    title: String,
+    start_time: String,
+    end_time: String,
+    note: String,
+}
+
+impl FocusSessionEditorState {
+    fn values(&self) -> FocusSessionEditorValues {
+        FocusSessionEditorValues {
+            title: self.title.clone(),
+            start_time: self.start_time.clone(),
+            end_time: self.end_time.clone(),
+            note: self.note.clone(),
+        }
+    }
+
+    fn is_dirty(&self) -> bool {
+        self.values() != *self.original
+    }
 }
 
 impl EditorState {
@@ -768,6 +860,8 @@ impl EditorState {
             expanded_sections: HashSet::new(),
             original: None,
             palette: None,
+            mention_completion: Default::default(),
+            mention_start: None,
         }
     }
 
@@ -852,12 +946,18 @@ enum LoadMessage {
     },
     Comments {
         item_id: i64,
+        generation: u64,
         result: Result<Vec<ItemComment>, String>,
+    },
+    MembersLoaded {
+        list_id: i64,
+        result: Result<Vec<crate::models::Member>, String>,
     },
     NoteDetail {
         list_id: i64,
         result: Result<Value, String>,
     },
+
     LinkPreviews {
         owner: String,
         identity: PreviewRequestIdentity,
@@ -871,12 +971,27 @@ enum LoadMessage {
         source: String,
         result: Result<Vec<u8>, String>,
     },
+    DecodedImage {
+        source: String,
+        result: Result<DynamicImage, String>,
+    },
+    NoteEmbedBytes {
+        source: String,
+        bytes: Vec<u8>,
+    },
+    NoteEmbedImage {
+        list_id: i64,
+        source: String,
+        generation: u64,
+        result: Result<DynamicImage, String>,
+    },
     ProfileImage {
         source: String,
         result: Result<Vec<u8>, String>,
     },
     ListIcon {
         icon: String,
+        color: String,
         result: Result<DynamicImage, String>,
     },
     OpenImage {
@@ -906,6 +1021,15 @@ enum LoadMessage {
         identity: calendar_view::CalendarRequestIdentity,
         result: Result<calendar_view::CalendarRangeData, String>,
     },
+    FocusSessionDetail {
+        event_id: String,
+        result: Result<Value, String>,
+    },
+    QuickAddSchedulePreview {
+        generation: u64,
+        text: String,
+        result: Option<crate::schedule_text::SentenceSchedule>,
+    },
 }
 
 struct App {
@@ -917,6 +1041,10 @@ struct App {
     items: Vec<ListItem>,
     items_cache: HashMap<i64, Vec<ListItem>>,
     comments_cache: HashMap<i64, Vec<ItemComment>>,
+    comment_generations: HashMap<i64, u64>,
+    comment_browser: Option<comments::CommentBrowserState>,
+    members_cache: HashMap<i64, Vec<crate::models::Member>>,
+    loading_members: HashSet<i64>,
     note_detail_cache: HashMap<i64, Value>,
     link_previews: HashMap<String, Vec<LinkPreview>>,
     link_preview_fingerprints: HashMap<String, u64>,
@@ -930,13 +1058,22 @@ struct App {
     pending_open_item_id: Option<i64>,
     selected_list: usize,
     selected_item: usize,
+    list_title_marquee: marquee::SelectedTitleMarquee,
+    #[cfg(test)]
+    marquee_now: Option<Instant>,
+    theme_icon_color: String,
     list_scroll: usize,
     item_scroll: usize,
     item_filter: String,
+    local_search_index: search_index::LocalSearchIndex,
+    local_search_matches: Vec<(i64, i64)>,
+    local_search_selected: usize,
+    local_search_return: Option<(usize, ViewMode)>,
     mode: ViewMode,
     content_mode: ViewMode,
     last_terminal_width: u16,
     last_terminal_height: u16,
+    last_sidebar_width: u16,
     focus: FocusPane,
     status: Option<String>,
     status_is_error: bool,
@@ -944,6 +1081,8 @@ struct App {
     help_scroll: u16,
     saving_editor: bool,
     pending_operations: HashMap<u64, operations::PendingOperation>,
+    toggle_generations: HashMap<i64, u64>,
+    toggle_started_at: HashMap<i64, Instant>,
     next_operation_id: u64,
     items_generations: HashMap<i64, u64>,
     lists_generation: u64,
@@ -952,17 +1091,35 @@ struct App {
     inline_images_enabled: bool,
     loading_lists: bool,
     loading_items_for: Option<i64>,
+    refreshing_items: HashSet<i64>,
+    refreshing_notes: HashSet<i64>,
+    item_load_errors: HashMap<i64, String>,
+    note_load_errors: HashMap<i64, String>,
     pending_detail_image: Option<String>,
+    pending_decoded_image: Option<String>,
+    #[cfg(test)]
+    decoded_image_cache: HashMap<String, DynamicImage>,
+    note_embed_images: HashMap<(i64, String), StatefulProtocol>,
+    loading_note_embed_images: HashSet<(i64, String)>,
+    note_embed_image_generations: HashMap<(i64, String), u64>,
     pending_profile_image: Option<String>,
     pending_open_image: Option<String>,
-    pending_list_icons: HashSet<String>,
+    pending_list_icons: HashMap<String, String>,
     failed_list_icons: HashSet<String>,
     last_item_click: Option<(ViewMode, usize, Instant)>,
+    last_note_click: Option<(i64, Instant)>,
     kanban_drag_item: Option<usize>,
     kanban_drag_source_column: Option<usize>,
     kanban_drag_target_column: Option<usize>,
     kanban_drag_started: bool,
     calendar_view: calendar_view::CalendarState,
+    calendar_return_scope: Option<calendar_view::CalendarScope>,
+    focus_session_editor: Option<FocusSessionEditorState>,
+    loading_focus_session: Option<String>,
+    quick_add_schedule_generation: u64,
+    quick_add_schedule_preview: Option<crate::schedule_text::SentenceSchedule>,
+    quick_add_schedule_loading: bool,
+    quick_add_schedule_task: Option<tokio::task::JoinHandle<()>>,
 
     beta_consent_pending: bool,
     legal_consent_pending: bool,
@@ -985,8 +1142,10 @@ struct App {
     status_set_at: Instant,
     last_cache_save: Option<Instant>,
     detail_image: Option<DetailImageState>,
+    image_cache: HashMap<String, Vec<u8>>,
     detail_image_note: Option<String>,
     profile_name: Option<String>,
+    theme_preferences: theme::ThemePreferences,
     profile_photo_url: Option<String>,
     profile_image: Option<DetailImageState>,
     list_icon_images: HashMap<String, Protocol>,
@@ -1052,6 +1211,7 @@ struct WorkspaceHeaderLayout {
     list: Rect,
     kanban: Rect,
     calendar: Rect,
+    all_calendars: Rect,
     status: Rect,
 }
 
@@ -1334,6 +1494,9 @@ fn navigation_action_for_key(code: KeyCode) -> NavigationAction {
         KeyCode::Char('2') => NavigationAction::SwitchMode(ViewMode::Kanban),
         KeyCode::Char('l') | KeyCode::Char('L') => NavigationAction::SwitchMode(ViewMode::Lists),
         KeyCode::Char('3') => NavigationAction::SwitchMode(ViewMode::Calendar),
+        KeyCode::Char('4') | KeyCode::Char('G') => {
+            NavigationAction::SwitchMode(ViewMode::UnifiedCalendar)
+        }
         KeyCode::PageUp | KeyCode::Char('[') => NavigationAction::MoveMonth(-1),
         KeyCode::PageDown | KeyCode::Char(']') => NavigationAction::MoveMonth(1),
         KeyCode::Left => NavigationAction::MoveHorizontal {
@@ -1389,8 +1552,17 @@ async fn handle_runtime_key_event(app: &mut App, key: KeyEvent) -> Result<bool, 
     } else if app.list_settings.is_some() {
         app.handle_list_settings_key(key);
         Ok(())
+    } else if app.focus_session_editor.is_some() {
+        app.handle_focus_session_key(key);
+        Ok(())
+    } else if app.comment_browser.is_some() && app.editor.is_none() {
+        app.handle_comment_browser_key(key);
+        Ok(())
     } else if app.note_editor.is_some() {
         app.handle_note_editor_key(key);
+        Ok(())
+    } else if app.local_search_return.is_some() {
+        app.handle_local_search_key(key);
         Ok(())
     } else if app.editor.is_some() {
         app.handle_grouped_editor_key(key).await
@@ -1410,6 +1582,9 @@ async fn handle_runtime_mouse_event<B: Backend>(
 ) -> Result<bool, String> {
     let size = terminal.size().map_err(|e| e.to_string())?;
     let area = Rect::new(0, 0, size.width, size.height);
+    if app.confirmation.is_none() && app.handle_editor_mention_mouse(mouse, area) {
+        return Ok(true);
+    }
     let result = if app.confirmation.is_some() {
         app.handle_editor_mouse(mouse, area).await
     } else if app.requires_beta_consent() {
@@ -1420,6 +1595,12 @@ async fn handle_runtime_mouse_event<B: Backend>(
         Ok(())
     } else if app.list_settings.is_some() {
         list_settings::handle_list_settings_mouse(app, mouse, area);
+        Ok(())
+    } else if app.focus_session_editor.is_some() {
+        app.handle_focus_session_mouse(mouse, area);
+        Ok(())
+    } else if app.comment_browser.is_some() && app.editor.is_none() {
+        app.handle_comment_browser_mouse(mouse, area);
         Ok(())
     } else if app.note_editor.is_some() {
         app.handle_note_editor_mouse(mouse, area);
@@ -1439,6 +1620,21 @@ fn handle_runtime_paste(app: &mut App, value: &str) -> Result<bool, String> {
     if app.confirmation.is_some() {
         return Ok(false);
     }
+    if app.focus_session_editor.is_some() {
+        if let Some(editor) = app.focus_session_editor.as_mut() {
+            let text = value.replace(['\r', '\n'], " ");
+            let current = match editor.active_field {
+                0 => &mut editor.title,
+                1 => &mut editor.start_time,
+                2 => &mut editor.end_time,
+                _ => &mut editor.note,
+            };
+            let cursor = editor.cursors[editor.active_field].min(current.len());
+            current.insert_str(cursor, &text);
+            editor.cursors[editor.active_field] = cursor + text.len();
+        }
+        return Ok(true);
+    }
     if let Some(editor) = app.note_editor.as_mut() {
         editor.paste(value);
         return Ok(true);
@@ -1456,6 +1652,9 @@ fn handle_runtime_paste(app: &mut App, value: &str) -> Result<bool, String> {
             }
         } else {
             interaction::paste_into_editor(editor, value);
+        }
+        if !submits_quick_capture {
+            app.refresh_quick_add_schedule_preview();
         }
         if submits_quick_capture {
             if let Err(error) = app.start_save_editor() {
@@ -1496,7 +1695,7 @@ where
         if app.drain_load_messages() {
             dirty = true;
         }
-        if dirty || app.has_pending_images() {
+        if dirty || app.has_pending_images() || app.selected_list_title_needs_marquee() {
             app.refresh_image_workers();
             terminal
                 .draw(|frame| draw_ui(frame, app))
@@ -1508,8 +1707,15 @@ where
             return Ok(());
         }
 
+        app.refresh_note_embed_images();
         app.flush_live_refreshes();
-        if !poll_event(Duration::from_millis(80))? {
+        let timeout = toggle_spinner_deadline(app).map_or(Duration::from_millis(80), |deadline| {
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(80))
+        });
+        if !poll_event(timeout)? {
+            dirty = dirty || !app.toggle_generations.is_empty();
             continue;
         }
 
@@ -1526,6 +1732,83 @@ where
 }
 
 impl App {
+    fn marquee_time(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(now) = self.marquee_now {
+            return now;
+        }
+        Instant::now()
+    }
+
+    fn apply_theme_preferences(&mut self, preferences: theme::ThemePreferences) {
+        self.theme_preferences = preferences;
+        theme::set_preferences(&self.theme_preferences);
+        let color = theme::hex_color_for_icon();
+        if color != self.theme_icon_color {
+            self.theme_icon_color = color;
+            self.list_icon_images.clear();
+            self.failed_list_icons.clear();
+        }
+    }
+
+    fn selected_list_title_needs_marquee(&self) -> bool {
+        if self.lists.is_empty()
+            || self.note_editor.is_some()
+            || self.editor.is_some()
+            || self.focus_session_editor.is_some()
+            || self.list_settings.is_some()
+            || self.confirmation.is_some()
+            || self.show_help
+            || self.requires_beta_consent()
+            || self.requires_legal_consent()
+        {
+            return false;
+        }
+        let sidebar_width = self.last_sidebar_width;
+        if sidebar_width == 0 {
+            return false;
+        }
+        let rows = list_panel_rows(&self.lists);
+        let Some(row) = rows
+            .iter()
+            .find(|row| row.list_index == Some(self.selected_list))
+        else {
+            return false;
+        };
+        let Some(list) = self.lists.get(self.selected_list) else {
+            return false;
+        };
+        let icon_asset = list_icon_asset_name(list.icon.as_deref())
+            .filter(|asset| crate::bundled_icons::bootstrap_svg(asset).is_some());
+        let icon = if list_icon_image_enabled(
+            self.inline_images_enabled,
+            self.picker.protocol_type(),
+            icon_asset.as_deref(),
+        ) {
+            "  ".to_string()
+        } else {
+            list_icon_for_tui(list.icon.as_deref())
+        };
+        let total = list.item_count.unwrap_or(0);
+        let counts = if total == 0 {
+            "–".to_string()
+        } else {
+            format!(
+                "{}/{}",
+                (total - list.done_count.unwrap_or(0)).max(0),
+                total
+            )
+        };
+        let name_width = sidebar_title_width(
+            sidebar_width,
+            row.depth,
+            &icon,
+            &counts,
+            list.archived.unwrap_or(false),
+        );
+        UnicodeWidthStr::width(row.label.as_str()) > name_width
+    }
+
     fn new(api: ApiClient) -> Self {
         let (tx, rx) = unbounded_channel();
         #[allow(unused_mut)]
@@ -1538,6 +1821,10 @@ impl App {
             items: Vec::new(),
             items_cache: HashMap::new(),
             comments_cache: HashMap::new(),
+            comment_browser: None,
+            comment_generations: HashMap::new(),
+            members_cache: HashMap::new(),
+            loading_members: HashSet::new(),
             note_detail_cache: HashMap::new(),
             link_previews: HashMap::new(),
             link_preview_fingerprints: HashMap::new(),
@@ -1553,13 +1840,22 @@ impl App {
             pending_open_item_id: None,
             selected_list: 0,
             selected_item: 0,
+            list_title_marquee: marquee::SelectedTitleMarquee::default(),
+            #[cfg(test)]
+            marquee_now: None,
+            theme_icon_color: theme::hex_color_for_icon(),
             list_scroll: 0,
             item_scroll: 0,
             item_filter: String::default(),
+            local_search_index: search_index::LocalSearchIndex::default(),
+            local_search_matches: Vec::new(),
+            local_search_selected: 0,
+            local_search_return: None,
             mode: ViewMode::List,
             content_mode: ViewMode::List,
             last_terminal_width: 120,
             last_terminal_height: 40,
+            last_sidebar_width: 30,
             focus: FocusPane::Lists,
             status: Some(tr("cli-interactive-beta-notice")),
             status_is_error: false,
@@ -1567,6 +1863,8 @@ impl App {
             help_scroll: 0,
             saving_editor: false,
             pending_operations: HashMap::new(),
+            toggle_generations: HashMap::new(),
+            toggle_started_at: HashMap::new(),
             next_operation_id: 0,
             items_generations: HashMap::new(),
             lists_generation: 0,
@@ -1575,17 +1873,35 @@ impl App {
             inline_images_enabled: false,
             loading_lists: false,
             loading_items_for: None,
+            refreshing_items: HashSet::new(),
+            refreshing_notes: HashSet::new(),
+            item_load_errors: HashMap::new(),
+            note_load_errors: HashMap::new(),
             pending_detail_image: None,
+            pending_decoded_image: None,
+            #[cfg(test)]
+            decoded_image_cache: HashMap::new(),
+            note_embed_images: HashMap::new(),
+            loading_note_embed_images: HashSet::new(),
+            note_embed_image_generations: HashMap::new(),
             pending_profile_image: None,
             pending_open_image: None,
-            pending_list_icons: HashSet::new(),
+            pending_list_icons: HashMap::new(),
             failed_list_icons: HashSet::new(),
             last_item_click: None,
+            last_note_click: None,
             kanban_drag_item: None,
             kanban_drag_source_column: None,
             kanban_drag_target_column: None,
             kanban_drag_started: false,
             calendar_view: calendar_view::CalendarState::default(),
+            calendar_return_scope: None,
+            focus_session_editor: None,
+            loading_focus_session: None,
+            quick_add_schedule_generation: 0,
+            quick_add_schedule_preview: None,
+            quick_add_schedule_loading: false,
+            quick_add_schedule_task: None,
             beta_consent_pending: true,
             legal_consent_pending: false,
             legal_accepting: false,
@@ -1607,8 +1923,10 @@ impl App {
             status_set_at: Instant::now(),
             last_cache_save: None,
             detail_image: None,
+            image_cache: HashMap::new(),
             detail_image_note: None,
             profile_name: None,
+            theme_preferences: theme::ThemePreferences::default(),
             profile_photo_url: None,
             profile_image: None,
             list_icon_images: HashMap::new(),
@@ -1638,6 +1956,7 @@ impl App {
     }
 
     fn has_pending_images(&mut self) -> bool {
+        self.refresh_note_embed_images();
         let mermaid = self.mermaid_renderer.needs_redraw();
         let toolbar = self
             .note_editor
@@ -1781,7 +2100,7 @@ impl App {
         }
     }
 
-    fn spawn_load<F>(&self, task: F)
+    fn spawn_load<F>(&self, task: F) -> tokio::task::JoinHandle<()>
     where
         F: std::future::Future<Output = LoadMessage> + Send + 'static,
     {
@@ -1792,7 +2111,7 @@ impl App {
                 let _ = tx.send(task.await);
             }
             .bind_hub(hub),
-        );
+        )
     }
 
     fn load_profile_background(&mut self) {
@@ -1807,6 +2126,32 @@ impl App {
             span.finish();
             LoadMessage::Profile { generation, result }
         });
+    }
+
+    fn cache_note_snapshot_from_list(&mut self, list_id: i64) {
+        if let Some(list) = self.lists.iter().find(|list| list.id == list_id).cloned() {
+            self.cache_note_snapshot(&list);
+        }
+    }
+
+    fn cache_note_snapshot(&mut self, list: &ShoppingList) {
+        // /lists already includes the complete note document. Older servers
+        // may omit it, so retain the last complete snapshot in that case.
+        if list.note_content.is_none() || list.note_delta.is_none() {
+            return;
+        }
+        let newer = list.note_version.is_none_or(|incoming| {
+            self.note_detail_cache
+                .get(&list.id)
+                .and_then(|cached| cached.get("note_version"))
+                .and_then(Value::as_i64)
+                .is_none_or(|cached| incoming >= cached)
+        });
+        if newer {
+            self.note_detail_cache
+                .insert(list.id, serde_json::to_value(list).unwrap_or(Value::Null));
+            self.reconcile_note_embed_images(list.id);
+        }
     }
 
     fn reload_lists_background(&mut self) {
@@ -1844,12 +2189,21 @@ impl App {
                     list_id,
                     result,
                 } => self.apply_items_result(generation, list_id, result),
-                LoadMessage::Comments { item_id, result } => {
-                    self.apply_comments_result(item_id, result)
+                LoadMessage::Comments {
+                    item_id,
+                    generation,
+                    result,
+                } => self.apply_comments_result(item_id, generation, result),
+                LoadMessage::MembersLoaded { list_id, result } => {
+                    self.loading_members.remove(&list_id);
+                    if let Ok(members) = result {
+                        self.members_cache.insert(list_id, members);
+                    }
                 }
                 LoadMessage::NoteDetail { list_id, result } => {
                     self.apply_note_detail_result(list_id, result)
                 }
+
                 LoadMessage::LinkPreviews {
                     owner,
                     identity,
@@ -1862,8 +2216,18 @@ impl App {
                     if previews.iter().all(|preview| preview.resolved) {
                         self.link_preview_fingerprints
                             .insert(owner.clone(), identity.fingerprint);
+                    } else {
+                        self.link_preview_fingerprints.remove(&owner);
+                    }
+                    self.selected_link_preview = self
+                        .selected_link_preview
+                        .min(previews.len().saturating_sub(1));
+                    if previews.is_empty() {
+                        self.link_previews.remove(&owner);
+                    } else if previews.iter().all(|preview| preview.resolved)
+                        || self.link_previews.contains_key(&owner)
+                    {
                         self.link_previews.insert(owner, previews);
-                        self.selected_link_preview = 0;
                     }
                 }
                 LoadMessage::AcceptInvite { list_id, result } => {
@@ -1872,10 +2236,43 @@ impl App {
                 LoadMessage::DetailImage { source, result } => {
                     self.apply_detail_image_result(source, result)
                 }
+                LoadMessage::DecodedImage { source, result } => {
+                    self.apply_decoded_image_result(source, result)
+                }
+                LoadMessage::NoteEmbedBytes { source, bytes } => {
+                    self.image_cache.insert(source, bytes);
+                    self.mark_cache_dirty();
+                }
+                LoadMessage::NoteEmbedImage {
+                    list_id,
+                    source,
+                    generation,
+                    result,
+                } => {
+                    let key = (list_id, source.clone());
+                    if self.note_embed_image_generations.get(&key) != Some(&generation) {
+                        continue;
+                    }
+                    self.loading_note_embed_images.remove(&key);
+                    match result {
+                        Ok(image) => {
+                            let protocol = self.picker.new_resize_protocol(image);
+                            self.note_embed_images.insert(key, protocol);
+                        }
+                        Err(_) => {
+                            self.image_cache.remove(&source);
+                            self.mark_cache_dirty();
+                        }
+                    }
+                }
                 LoadMessage::ProfileImage { source, result } => {
                     self.apply_profile_image_result(source, result)
                 }
-                LoadMessage::ListIcon { icon, result } => self.apply_list_icon_result(icon, result),
+                LoadMessage::ListIcon {
+                    icon,
+                    color,
+                    result,
+                } => self.apply_list_icon_result(icon, color, result),
                 LoadMessage::OpenImage { source, result } => {
                     self.apply_open_image_result(source, result)
                 }
@@ -1904,6 +2301,14 @@ impl App {
                 LoadMessage::CalendarRange { identity, result } => {
                     self.apply_calendar_range_result(identity, result)
                 }
+                LoadMessage::FocusSessionDetail { event_id, result } => {
+                    self.apply_focus_session_detail(event_id, result);
+                }
+                LoadMessage::QuickAddSchedulePreview {
+                    generation,
+                    text,
+                    result,
+                } => self.apply_quick_add_schedule_preview(generation, text, result),
             }
         }
         self.flush_live_refreshes();
@@ -1931,30 +2336,33 @@ impl App {
 
     fn restore_cache(&mut self) {
         let cache = crate::tui_cache::TuiCache::load();
-        let empty = cache.lists.is_empty() && cache.all_list_items().is_empty();
+        let empty = cache.lists.is_empty()
+            && cache.all_list_items().is_empty()
+            && cache.note_details.is_empty();
         self.calendar_view.range_cache = cache.calendar_ranges.into_iter().collect();
+        self.image_cache = cache.images.into_iter().collect();
         if empty {
             return;
         }
         self.profile_name = cache.profile_name;
+        self.apply_theme_preferences(cache.theme_preferences);
         self.items_cache = cache.items_by_list.into_iter().collect();
+        self.note_detail_cache = cache.note_details.into_iter().collect();
         self.lists = cache.lists;
+        self.rebuild_local_search_index();
         sort_lists_for_tui(&mut self.lists);
+        for list_id in self.items_cache.keys().copied().collect::<Vec<_>>() {
+            if let Some(items) = self.items_cache.get(&list_id).cloned() {
+                self.update_list_counts(list_id, &items);
+            }
+        }
         if let Some(target_list_id) = self.pending_open_list_id {
             if let Some(index) = self.lists.iter().position(|list| list.id == target_list_id) {
                 self.selected_list = index;
                 self.pending_open_list_id = None;
             }
         }
-        if let Some(mode) = self
-            .selected_list()
-            .map(|list| ViewMode::from_api(list.view_mode.as_deref()))
-        {
-            self.content_mode = mode;
-            if self.mode != ViewMode::Lists {
-                self.mode = mode;
-            }
-        }
+        self.sync_mode_to_selected_list();
         self.load_items_for_selected_list(false);
     }
 
@@ -1978,16 +2386,22 @@ impl App {
         self.last_cache_save = Some(Instant::now());
         let snapshot = crate::tui_cache::TuiCache::new(
             self.profile_name.clone(),
+            self.theme_preferences.clone(),
             self.lists.clone(),
             self.items_cache
                 .iter()
                 .map(|(id, items)| (*id, items.clone()))
+                .collect(),
+            self.note_detail_cache
+                .iter()
+                .map(|(id, detail)| (*id, detail.clone()))
                 .collect(),
             self.calendar_view
                 .range_cache
                 .iter()
                 .map(|(key, range)| (key.clone(), range.clone()))
                 .collect(),
+            self.image_cache.clone().into_iter().collect(),
         );
         let tx = self.tx.clone();
         tokio::task::spawn_blocking(move || {
@@ -2054,6 +2468,7 @@ impl App {
         } else if let Some(list_id) = list_id {
             self.merge_live_list(list_id, list, payload);
             sort_lists_for_tui(&mut self.lists);
+            self.sync_mode_to_selected_list();
         }
         self.schedule_live_reconciliation();
     }
@@ -2061,10 +2476,6 @@ impl App {
     fn merge_live_list(&mut self, list_id: i64, list: Option<Value>, payload: &Value) {
         if let Some(existing) = self.lists.iter_mut().find(|list| list.id == list_id) {
             merge_list_json(existing, list.as_ref().unwrap_or(payload));
-            self.content_mode = ViewMode::from_api(existing.view_mode.as_deref());
-            if self.mode != ViewMode::Lists {
-                self.mode = self.content_mode;
-            }
         } else if let Some(updated) =
             list.and_then(|value| serde_json::from_value::<ShoppingList>(value).ok())
         {
@@ -2207,8 +2618,12 @@ impl App {
             }
             "item:toggled" | "item:progress" => {
                 if let Some(item) = items.iter_mut().find(|item| Some(item.id) == item_id) {
-                    if let Some(done) = payload.get("is_done").and_then(Value::as_bool) {
-                        item.is_done = Some(done);
+                    let pending = item_id
+                        .is_some_and(|item_id| self.toggle_generations.contains_key(&item_id));
+                    if !pending {
+                        if let Some(done) = payload.get("is_done").and_then(Value::as_bool) {
+                            item.is_done = Some(done);
+                        }
                     }
                     if let Some(progress) = payload.get("progress").and_then(Value::as_str) {
                         item.progress = Some(progress.to_string());
@@ -2254,6 +2669,7 @@ impl App {
             list.item_count = Some(count);
             list.done_count = Some(done);
         }
+        self.reindex_cached_list(list_id);
     }
 
     fn schedule_live_reconciliation(&mut self) {
@@ -2271,6 +2687,19 @@ impl App {
             }
         }
         self.live_subscription = list_id;
+    }
+
+    fn refresh_notes_from_lists(&mut self) {
+        let note_ids = self
+            .lists
+            .iter()
+            .filter(|list| list.is_note())
+            .map(|list| list.id)
+            .collect::<HashSet<_>>();
+        self.refreshing_notes
+            .retain(|list_id| note_ids.contains(list_id));
+        self.refreshing_notes.extend(note_ids);
+        self.reload_lists_background();
     }
 
     fn flush_live_refreshes(&mut self) {
@@ -2297,6 +2726,8 @@ impl App {
             return;
         }
         if let Ok(profile) = result {
+            self.apply_theme_preferences(theme::preferences_from_profile(&profile));
+            self.mark_cache_dirty();
             let pending_docs = profile_pending_legal_docs(&profile);
             self.legal_pending_docs.clone_from(&pending_docs);
             self.legal_consent_pending = !pending_docs.is_empty();
@@ -2382,7 +2813,10 @@ impl App {
     }
 
     fn selected_item(&self) -> Option<&ListItem> {
-        self.items.get(self.selected_item)
+        self.visible_item_indices()
+            .contains(&self.selected_item)
+            .then(|| self.items.get(self.selected_item))
+            .flatten()
     }
 
     fn visible_item_indices(&self) -> Vec<usize> {
@@ -2428,34 +2862,44 @@ impl App {
             self.status = Some(tr("output-no-lists"));
             self.lists.clear();
             self.items.clear();
+            self.items_cache.clear();
+            self.note_detail_cache.clear();
+            self.refreshing_notes.clear();
+            self.loading_items_for = None;
             return;
         }
         sort_lists_for_tui(&mut lists);
+        for list in &lists {
+            if list.is_note() {
+                self.cache_note_snapshot(list);
+                self.refreshing_notes.remove(&list.id);
+            }
+        }
         self.lists = lists;
         self.items_cache
+            .retain(|id, _| self.lists.iter().any(|list| list.id == *id));
+        self.note_detail_cache
             .retain(|id, _| self.lists.iter().any(|list| list.id == *id));
 
         let target_list_id = self.pending_open_list_id.take().or(previous_list_id);
         self.selected_list = target_list_id
             .and_then(|id| self.lists.iter().position(|list| list.id == id))
             .unwrap_or(0);
-        if let Some(mode) = self
-            .selected_list()
-            .map(|list| ViewMode::from_api(list.view_mode.as_deref()))
-        {
-            self.content_mode = mode;
-            if self.mode != ViewMode::Lists {
-                self.mode = mode;
-            }
-        }
+        self.sync_mode_to_selected_list();
 
         self.clamp_scrolls();
         if self.selected_list().is_none() {
             self.selected_list = 0;
         }
         self.load_items_for_selected_list(false);
+        self.prefetch_uncached_list_items();
         self.subscribe_to_selected_list();
         self.mark_cache_dirty();
+        self.local_search_index
+            .retain_lists(&self.lists.iter().map(|list| list.id).collect());
+        if let Some(list_id) = self.selected_list_id() {
+            self.reindex_cached_list(list_id);
+        }
         self.send_auto_handoff_viewing_background();
     }
 
@@ -2562,15 +3006,20 @@ impl App {
             self.selected_item = 0;
             self.pending_open_item_id = None;
             self.detail_scroll = 0;
-            self.focus = FocusPane::Items;
-            self.loading_items_for = Some(list_id);
-            self.load_note_detail_background(list_id);
+            self.cache_note_snapshot_from_list(list_id);
+            let cached = self.note_detail_cache.contains_key(&list_id);
+            self.loading_items_for = (!cached).then_some(list_id);
+            if cached {
+                self.load_link_previews_for_note(list_id);
+            } else {
+                self.load_note_detail_background(list_id);
+            }
             return;
         }
 
-        if let Some(cached) = self.items_cache.get(&list_id) {
-            self.items.clone_from(cached);
-            self.loading_items_for = None;
+        if let Some(cached) = self.items_cache.get(&list_id).cloned() {
+            self.update_list_counts(list_id, &cached);
+            self.items = cached;
             let target_item_id = self.pending_open_item_id.take().or(previous_item_id);
             self.apply_item_selection(target_item_id);
             self.status = Some(format!(
@@ -2608,6 +3057,105 @@ impl App {
             &[("list", self.selected_list_display_name())],
         ));
         self.fetch_items_background(list_id);
+        self.ensure_calendar_range(false);
+    }
+
+    fn loading_indicator(&mut self) -> Option<String> {
+        if self.loading_lists {
+            return Some(format!("⟳ {}", tr("tui-lists-loading")));
+        }
+        if self
+            .status
+            .as_deref()
+            .is_some_and(|status| status.contains(" | "))
+        {
+            return None;
+        }
+        let task_lists = self.lists.iter().filter(|list| !list.is_note()).count();
+        let loaded = self
+            .lists
+            .iter()
+            .filter(|list| !list.is_note() && self.items_cache.contains_key(&list.id))
+            .count();
+        if loaded < task_lists {
+            return Some(format!(
+                "⇩ {}",
+                tr_args(
+                    "tui-background-lists-loading",
+                    &[
+                        ("loaded", loaded.to_string()),
+                        ("total", task_lists.to_string())
+                    ],
+                )
+            ));
+        }
+        let list_id = self.selected_list_id()?;
+        if let Some(error) = self.item_load_errors.get(&list_id) {
+            return Some(format!("⚠ {error}"));
+        }
+        if let Some(error) = self.note_load_errors.get(&list_id) {
+            return Some(format!("⚠ {error}"));
+        }
+        if self.loading_items_for == Some(list_id) || self.refreshing_notes.contains(&list_id) {
+            let key = if self.selected_list().is_some_and(ShoppingList::is_note) {
+                "tui-note-refreshing"
+            } else {
+                "tui-items-refreshing"
+            };
+            return Some(format!("⟳ {}", tr(key)));
+        }
+        None
+    }
+
+    fn sync_selected_items_cache(&mut self) {
+        if let Some(list_id) = self.selected_list_id() {
+            self.update_list_counts(list_id, &self.items.clone());
+            self.items_cache.insert(list_id, self.items.clone());
+            self.reindex_cached_list(list_id);
+        }
+    }
+
+    fn apply_pending_toggle_states(&self, list_id: i64, items: &mut [ListItem]) {
+        for item in items
+            .iter_mut()
+            .filter(|item| item.list_id.is_none_or(|id| id == list_id))
+        {
+            if self.toggle_generations.contains_key(&item.id) {
+                if let Some(pending) = self
+                    .pending_operations
+                    .values()
+                    .filter_map(|operation| operation.toggle)
+                    .filter(|toggle| toggle.item_id == item.id)
+                    .max_by_key(|toggle| toggle.generation)
+                {
+                    item.is_done = Some(!pending.previous_done);
+                }
+            }
+        }
+    }
+
+    fn update_list_counts(&mut self, list_id: i64, items: &[ListItem]) {
+        if let Some(list) = self.lists.iter_mut().find(|list| list.id == list_id) {
+            list.item_count = Some(items.len() as i64);
+            list.done_count = Some(
+                items
+                    .iter()
+                    .filter(|item| item.is_done == Some(true))
+                    .count() as i64,
+            );
+        }
+    }
+
+    fn prefetch_uncached_list_items(&mut self) {
+        let list_id = self.lists.iter().find_map(|list| {
+            (!list.is_note()
+                && !self.items_cache.contains_key(&list.id)
+                && !self.refreshing_items.contains(&list.id))
+            .then_some(list.id)
+        });
+        if let Some(list_id) = list_id {
+            self.fetch_items_background(list_id);
+        }
     }
 
     fn fetch_items_background(&mut self, list_id: i64) {
@@ -2620,7 +3168,10 @@ impl App {
                 .wrapping_add(1),
         );
         let generation = self.items_generations[&list_id];
-        self.loading_items_for = Some(list_id);
+        self.refreshing_items.insert(list_id);
+        if self.selected_list_id() == Some(list_id) {
+            self.loading_items_for = Some(list_id);
+        }
         let api = self.api.clone();
         self.spawn_load(async move {
             let span = crate::telemetry::TraceSpan::child("tui.load", "items");
@@ -2650,12 +3201,25 @@ impl App {
         if self.items_generations.get(&list_id) != Some(&generation) {
             return;
         }
+        self.refreshing_items.remove(&list_id);
+        match &result {
+            Ok(_) => {
+                self.item_load_errors.remove(&list_id);
+            }
+            Err(error) => {
+                self.item_load_errors.insert(list_id, error.clone());
+            }
+        }
         if self.selected_list_id() != Some(list_id) {
             if let Ok(mut items) = result {
                 apply_item_depths(&mut items);
+                self.apply_pending_toggle_states(list_id, &mut items);
+                self.update_list_counts(list_id, &items);
                 self.items_cache.insert(list_id, items);
                 self.mark_cache_dirty();
+                self.reindex_cached_list(list_id);
             }
+            self.prefetch_uncached_list_items();
             return;
         }
 
@@ -2667,22 +3231,18 @@ impl App {
                     .take()
                     .or_else(|| self.selected_item().map(|item| item.id));
                 apply_item_depths(&mut items);
+                self.apply_pending_toggle_states(list_id, &mut items);
+                self.update_list_counts(list_id, &items);
                 self.items = items;
                 self.items_cache.insert(list_id, self.items.clone());
                 self.mark_cache_dirty();
+                self.reindex_cached_list(list_id);
                 self.apply_item_selection(previous_item_id);
-                if self.status_set_at.elapsed() >= Duration::from_secs(2) {
-                    self.status = Some(format!(
-                        "{} | {} {}",
-                        self.selected_list_display_name(),
-                        self.items.len(),
-                        tr("label-items")
-                    ));
-                }
+                self.refresh_status_item_count();
                 self.refresh_selected_image_background();
                 self.load_comments_for_selected_item();
                 self.load_link_previews_for_selected_item();
-                self.ensure_calendar_range(false);
+                self.prefetch_uncached_list_items();
             }
             Err(error) => {
                 if self.items.is_empty() {
@@ -2710,34 +3270,41 @@ impl App {
             self.items_cache.remove(&list_id);
             self.load_items_for_selected_list(true);
         }
-        if self.mode == ViewMode::Calendar {
+        if matches!(self.mode, ViewMode::Calendar | ViewMode::UnifiedCalendar) {
             self.ensure_calendar_range(true);
         }
     }
 
     fn refresh_lists_force_background(&mut self) {
-        self.items_cache.clear();
         self.comments_cache.clear();
-        self.note_detail_cache.clear();
         self.invalidate_all_link_previews();
         self.calendar_view.range_cache.clear();
-        self.reload_lists_background();
+        self.refresh_notes_from_lists();
         self.ensure_calendar_range(true);
     }
 
-    fn load_comments_for_selected_item(&mut self) {
+    pub(crate) fn invalidate_comment_requests(&mut self, item_id: i64) {
+        let generation = self
+            .comment_generations
+            .get(&item_id)
+            .copied()
+            .unwrap_or(0)
+            .wrapping_add(1);
+        self.comment_generations.insert(item_id, generation);
+    }
+
+    pub(crate) fn load_comments_for_selected_item(&mut self) {
         let Some(item_id) = self.selected_item().map(|item| item.id) else {
             return;
         };
-        if self.comments_cache.contains_key(&item_id) {
-            return;
-        }
+        let generation = self.comment_generations.get(&item_id).copied().unwrap_or(0);
         let api = self.api.clone();
         self.spawn_load(async move {
             let span = crate::telemetry::TraceSpan::child("tui.load", "comments");
             span.set_tag("operation", "comments");
             LoadMessage::Comments {
                 item_id,
+                generation,
                 result: {
                     let result = api
                         .get::<Vec<ItemComment>>(&format!("/items/{item_id}/comments"))
@@ -2753,9 +3320,18 @@ impl App {
         });
     }
 
-    fn apply_comments_result(&mut self, item_id: i64, result: Result<Vec<ItemComment>, String>) {
+    fn apply_comments_result(
+        &mut self,
+        item_id: i64,
+        generation: u64,
+        result: Result<Vec<ItemComment>, String>,
+    ) {
+        if self.comment_generations.get(&item_id).copied().unwrap_or(0) != generation {
+            return;
+        }
         if let Ok(comments) = result {
             self.comments_cache.insert(item_id, comments);
+            self.reconcile_comment_count(item_id);
             self.invalidate_item_link_previews(item_id);
             if self.selected_item().is_some_and(|item| item.id == item_id) {
                 self.load_link_previews_for_selected_item();
@@ -2764,31 +3340,35 @@ impl App {
     }
 
     fn reload_note_detail_background(&mut self, list_id: i64) {
-        let api = self.api.clone();
-        self.spawn_load(async move {
-            LoadMessage::NoteDetail {
-                list_id,
-                result: api.get(&format!("/lists/{list_id}")).await,
-            }
-        });
+        self.load_note_detail_background(list_id);
     }
 
     fn load_note_detail_background(&mut self, list_id: i64) {
+        if self.refreshing_notes.insert(list_id) {
+            let api = self.api.clone();
+            self.spawn_load(async move {
+                LoadMessage::NoteDetail {
+                    list_id,
+                    result: api.get(&format!("/lists/{list_id}")).await,
+                }
+            });
+        }
         if self.note_detail_cache.contains_key(&list_id) {
             self.loading_items_for = None;
             self.load_link_previews_for_note(list_id);
-            return;
         }
-        let api = self.api.clone();
-        self.spawn_load(async move {
-            LoadMessage::NoteDetail {
-                list_id,
-                result: api.get(&format!("/lists/{list_id}")).await,
-            }
-        });
     }
 
     fn apply_note_detail_result(&mut self, list_id: i64, result: Result<Value, String>) {
+        self.refreshing_notes.remove(&list_id);
+        match &result {
+            Ok(_) => {
+                self.note_load_errors.remove(&list_id);
+            }
+            Err(error) => {
+                self.note_load_errors.insert(list_id, error.clone());
+            }
+        }
         if self.selected_list_id() == Some(list_id) {
             self.loading_items_for = None;
         }
@@ -2804,6 +3384,10 @@ impl App {
                     return;
                 }
                 self.note_detail_cache.insert(list_id, value.clone());
+                self.reconcile_note_embed_images(list_id);
+                if self.selected_list_id() == Some(list_id) {
+                    self.refresh_note_embed_images();
+                }
                 if let Some(editor) = self
                     .note_editor
                     .as_mut()
@@ -2851,8 +3435,6 @@ impl App {
         if self.pending_link_previews.get(&owner) == Some(&identity) {
             return;
         }
-        self.link_previews.remove(&owner);
-        self.link_preview_fingerprints.remove(&owner);
         self.pending_link_previews.insert(owner.clone(), identity);
         let api = self.api.clone();
         self.spawn_load(async move {
@@ -3020,6 +3602,7 @@ impl App {
         if let Some(index) = self.lists.iter().position(|list| list.id == list_id) {
             self.selected_list = index;
             self.focus = FocusPane::Items;
+            self.sync_mode_to_selected_list();
             self.load_items_for_selected_list(false);
             self.send_auto_handoff_viewing_background();
         } else {
@@ -3075,6 +3658,7 @@ impl App {
     fn clamp_scrolls(&mut self) {
         self.selected_list = self.selected_list.min(self.lists.len().saturating_sub(1));
         self.selected_item = self.selected_item.min(self.items.len().saturating_sub(1));
+        self.list_title_marquee.reset();
         let rows = list_panel_rows(&self.lists);
         let selected_row = selected_list_panel_row(&rows, self.selected_list);
         self.list_scroll = self
@@ -3088,7 +3672,23 @@ impl App {
     }
 
     fn reload_items(&mut self) {
+        self.sync_mode_to_selected_list();
         self.load_items_for_selected_list(false);
+    }
+
+    fn sync_mode_to_selected_list(&mut self) {
+        let Some(mode) = self
+            .selected_list()
+            .map(|list| ViewMode::from_api(list.view_mode.as_deref()))
+        else {
+            return;
+        };
+        self.content_mode = mode;
+        if self.mode != ViewMode::Lists {
+            self.mode = mode;
+        }
+        self.calendar_view.scope = calendar_view::CalendarScope::SelectedList;
+        self.calendar_return_scope = None;
     }
 
     fn scroll_active(&mut self, delta: isize) {
@@ -3099,10 +3699,10 @@ impl App {
                 }
                 self.selected_list = shifted_index(self.selected_list, delta, self.lists.len());
                 self.subscribe_to_selected_list();
+                self.reload_items();
                 let rows = list_panel_rows(&self.lists);
                 let selected_row = selected_list_panel_row(&rows, self.selected_list);
                 self.list_scroll = scroll_to_visible(self.list_scroll, selected_row, 8);
-                self.load_items_for_selected_list(false);
             }
             FocusPane::Items => {
                 if self.is_note_view() {
@@ -3130,7 +3730,7 @@ impl App {
                 };
                 self.selected_item = visible[next_pos];
                 self.item_scroll = scroll_to_visible(self.item_scroll, next_pos, 12);
-                if self.mode == ViewMode::List {
+                if matches!(self.mode, ViewMode::List) {
                     self.refresh_selected_image_background();
                     self.load_comments_for_selected_item();
                 }
@@ -3154,6 +3754,38 @@ impl App {
             self.detail_image_note = Some("—".to_string());
             return;
         };
+        self.image_cache.insert(source.clone(), bytes);
+        self.mark_cache_dirty();
+        self.pending_decoded_image = None;
+        #[cfg(test)]
+        self.decoded_image_cache
+            .insert(source.clone(), image.clone());
+        let protocol = self.picker.new_resize_protocol(image);
+        self.detail_image = Some(DetailImageState { source, protocol });
+        self.detail_image_note = None;
+    }
+
+    fn apply_decoded_image_result(&mut self, source: String, result: Result<DynamicImage, String>) {
+        if self.pending_decoded_image.as_deref() != Some(source.as_str()) {
+            return;
+        }
+        self.pending_decoded_image = None;
+        let Some(item) = self.selected_item() else {
+            return;
+        };
+        if Self::selected_image_source(item).as_deref() != Some(source.as_str()) {
+            return;
+        }
+        let Ok(image) = result else {
+            self.image_cache.remove(&source);
+            self.mark_cache_dirty();
+            self.detail_image = None;
+            self.detail_image_note = Some("—".to_string());
+            return;
+        };
+        #[cfg(test)]
+        self.decoded_image_cache
+            .insert(source.clone(), image.clone());
         let protocol = self.picker.new_resize_protocol(image);
         self.detail_image = Some(DetailImageState { source, protocol });
         self.detail_image_note = None;
@@ -3177,7 +3809,15 @@ impl App {
         self.profile_image = Some(DetailImageState { source, protocol });
     }
 
-    fn apply_list_icon_result(&mut self, icon: String, result: Result<DynamicImage, String>) {
+    fn apply_list_icon_result(
+        &mut self,
+        icon: String,
+        color: String,
+        result: Result<DynamicImage, String>,
+    ) {
+        if self.pending_list_icons.get(&icon) != Some(&color) || color != self.theme_icon_color {
+            return;
+        }
         self.pending_list_icons.remove(&icon);
         let Ok(image) = result else {
             self.failed_list_icons.insert(icon);
@@ -3199,6 +3839,38 @@ impl App {
             _ => {
                 self.failed_list_icons.insert(icon);
             }
+        }
+    }
+
+    fn rebuild_local_search_index(&mut self) {
+        self.local_search_index
+            .rebuild(&self.lists, &self.items_cache);
+    }
+
+    fn reindex_cached_list(&mut self, list_id: i64) {
+        let Some(list) = self.lists.iter().find(|list| list.id == list_id) else {
+            return;
+        };
+        let items = self
+            .items_cache
+            .get(&list_id)
+            .map_or(&[] as &[ListItem], Vec::as_slice);
+        self.local_search_index.replace_list(list, items);
+    }
+
+    fn refresh_status_item_count(&mut self) {
+        let should_update = self
+            .status
+            .as_deref()
+            .is_some_and(|status| status.contains(" | ") || status.contains(" Einträge"))
+            || self.status_set_at.elapsed() >= Duration::from_secs(2);
+        if should_update {
+            self.status = Some(format!(
+                "{} | {} {}",
+                self.selected_list_display_name(),
+                self.items.len(),
+                tr("label-items")
+            ));
         }
     }
 
@@ -3228,12 +3900,41 @@ impl App {
             .detail_image
             .as_ref()
             .is_some_and(|state| state.source == source)
-            || self.pending_detail_image.as_deref() == Some(source.as_str())
         {
+            return;
+        }
+        #[cfg(test)]
+        if let Some(image) = self.decoded_image_cache.get(&source).cloned() {
+            self.pending_detail_image = None;
+            self.detail_image = Some(DetailImageState {
+                source,
+                protocol: self.picker.new_resize_protocol(image),
+            });
+            self.detail_image_note = None;
+            return;
+        }
+        if let Some(bytes) = self.image_cache.get(&source).cloned() {
+            self.pending_detail_image = None;
+            self.detail_image = None;
+            self.detail_image_note = Some(format!("{}...", tr("label-image")));
+            if self.pending_decoded_image.as_deref() == Some(source.as_str()) {
+                return;
+            }
+            self.pending_decoded_image = Some(source.clone());
+            self.spawn_load(async move {
+                LoadMessage::DecodedImage {
+                    source,
+                    result: load_oriented_image(&bytes).map_err(|error| error.to_string()),
+                }
+            });
+            return;
+        }
+        if self.pending_detail_image.as_deref() == Some(source.as_str()) {
             return;
         }
 
         self.detail_image = None;
+        self.pending_decoded_image = None;
         self.detail_image_note = Some(format!("{}...", tr("label-image")));
         self.pending_detail_image = Some(source.clone());
         let api = self.api.clone();
@@ -3291,18 +3992,21 @@ impl App {
     fn ensure_list_icon_background(&mut self, icon: &str) {
         if !self.inline_images_enabled
             || self.list_icon_images.contains_key(icon)
-            || self.pending_list_icons.contains(icon)
+            || self.pending_list_icons.contains_key(icon)
             || self.failed_list_icons.contains(icon)
         {
             return;
         }
 
         let icon_name = icon.to_string();
-        self.pending_list_icons.insert(icon_name.clone());
+        let color = self.theme_icon_color.clone();
+        self.pending_list_icons
+            .insert(icon_name.clone(), color.clone());
         self.spawn_load(async move {
-            let result = fetch_bootstrap_icon_image(&icon_name).await;
+            let result = fetch_bootstrap_icon_image_with_color(&icon_name, &color).await;
             LoadMessage::ListIcon {
                 icon: icon_name,
+                color,
                 result,
             }
         });
@@ -3519,22 +4223,31 @@ impl App {
     }
 
     fn handle_note_editor_key(&mut self, key: KeyEvent) {
-        let Some(action) = self
-            .note_editor
-            .as_mut()
-            .map(|editor| editor.handle_key(key))
-        else {
+        let mention_prefix = matches!(key.code, KeyCode::Char('@') | KeyCode::Backspace)
+            || self
+                .note_editor
+                .as_ref()
+                .is_some_and(|editor| editor.has_mention_prefix());
+        if mention_prefix {
+            self.ensure_mention_members();
+        }
+        let candidates = self.mention_candidates();
+        let Some(action) = self.note_editor.as_mut().map(|editor| {
+            editor.set_mention_members(candidates);
+            editor.handle_key(key)
+        }) else {
             return;
         };
         self.apply_note_editor_action(action);
     }
 
     fn handle_note_editor_mouse(&mut self, mouse: MouseEvent, area: Rect) {
-        let Some(action) = self
-            .note_editor
-            .as_mut()
-            .map(|editor| editor.handle_mouse(mouse, area))
-        else {
+        self.ensure_mention_members();
+        let candidates = self.mention_candidates();
+        let Some(action) = self.note_editor.as_mut().map(|editor| {
+            editor.set_mention_members(candidates);
+            editor.handle_mouse(mouse, area)
+        }) else {
             return;
         };
         self.apply_note_editor_action(action);
@@ -3558,7 +4271,7 @@ impl App {
             self.status = Some(tr("output-no-lists"));
             return Ok(());
         }
-        let planned_date = if self.mode == ViewMode::Calendar {
+        let planned_date = if matches!(self.mode, ViewMode::Calendar | ViewMode::UnifiedCalendar) {
             format_iso_date(self.calendar_selected_or_today())
         } else {
             String::default()
@@ -3595,14 +4308,19 @@ impl App {
         Ok(())
     }
 
+    #[cfg(test)]
     fn open_comment_editor(&mut self) -> Result<(), String> {
-        if !self.task_mutation_allowed() {
-            return Ok(());
-        }
         let Some(item_id) = self.selected_item().map(|item| item.id) else {
             self.status = Some(tr("output-no-items"));
             return Ok(());
         };
+        self.open_comment_editor_for_item(item_id)
+    }
+
+    fn open_comment_editor_for_item(&mut self, item_id: i64) -> Result<(), String> {
+        if !self.task_mutation_allowed() {
+            return Ok(());
+        }
         self.editor = Some(EditorState {
             mode: EditorMode::Comment,
             item_id: Some(item_id),
@@ -3624,7 +4342,7 @@ impl App {
             health_workout_type: String::default(),
             notes: String::default(),
             active_field: EditorField::Text,
-            ..EditorState::blank(EditorMode::Comment, Some(1))
+            ..EditorState::blank(EditorMode::Comment, Some(item_id))
         });
         Ok(())
     }
@@ -3784,9 +4502,19 @@ impl App {
             }
             FooterAction::OpenImage => self.open_selected_image_background(),
             FooterAction::Attach => self.open_attachment_editor(),
-            FooterAction::Comment => self.open_comment_editor(),
+            FooterAction::Comment => self.open_comment_browser(),
             FooterAction::Undo => {
                 self.start_undo();
+                Ok(())
+            }
+            FooterAction::LeaveList => {
+                let Some(list) = self.selected_list() else {
+                    return Ok(());
+                };
+                self.confirmation = Some(interaction::ConfirmationKind::LeaveList {
+                    list_id: list.id,
+                    name: list.name.clone(),
+                });
                 Ok(())
             }
             FooterAction::Members => {
@@ -3799,6 +4527,10 @@ impl App {
             }
             FooterAction::ListSettings => {
                 self.open_list_settings();
+                Ok(())
+            }
+            FooterAction::GlobalCalendar => {
+                self.switch_mode(ViewMode::UnifiedCalendar);
                 Ok(())
             }
             FooterAction::Help => {
@@ -3820,6 +4552,10 @@ impl App {
             return Ok(());
         }
         if self.handle_help_key(key) {
+            return Ok(());
+        }
+        if key.code == KeyCode::Char('f') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.open_local_search();
             return Ok(());
         }
 
@@ -3851,12 +4587,29 @@ impl App {
             }
         }
 
+        if matches!(self.mode, ViewMode::Calendar | ViewMode::UnifiedCalendar)
+            && self.focus == FocusPane::Items
+            && matches!(key.code, KeyCode::Char('e') | KeyCode::Char('d'))
+            && self
+                .selected_calendar_event()
+                .is_some_and(|event| event.kind == "focus")
+        {
+            if key.code == KeyCode::Char('e') {
+                self.open_calendar_event()?;
+            } else {
+                self.request_delete_focus_session();
+            }
+            return Ok(());
+        }
+
         if let Some(action) = self.key_bindings.action_for_key(key) {
             self.trigger_footer_action(action).await?;
             return Ok(());
         }
 
-        if self.mode == ViewMode::Calendar {
+        if matches!(self.mode, ViewMode::Calendar | ViewMode::UnifiedCalendar)
+            && self.focus == FocusPane::Items
+        {
             match key.code {
                 KeyCode::Char('v') => {
                     self.cycle_calendar_view();
@@ -3881,30 +4634,6 @@ impl App {
                 KeyCode::Enter => {
                     return self.open_calendar_event();
                 }
-                KeyCode::Left | KeyCode::Right => {
-                    self.set_calendar_date(
-                        shifted_date(
-                            self.calendar_selected_or_today(),
-                            if key.code == KeyCode::Left { -1 } else { 1 },
-                        ),
-                        true,
-                    );
-                    return Ok(());
-                }
-                KeyCode::Up | KeyCode::Down => {
-                    self.move_calendar_period(if key.code == KeyCode::Up { -1 } else { 1 });
-                    return Ok(());
-                }
-                KeyCode::PageUp | KeyCode::PageDown | KeyCode::Char('[') | KeyCode::Char(']') => {
-                    self.move_calendar_period(
-                        if matches!(key.code, KeyCode::PageUp | KeyCode::Char('[')) {
-                            -1
-                        } else {
-                            1
-                        },
-                    );
-                    return Ok(());
-                }
                 _ => {}
             }
         }
@@ -3912,6 +4641,64 @@ impl App {
         let (list_changed, item_changed) = self.handle_navigation_key(key).await?;
         self.apply_key_change_effects(list_changed, item_changed);
         Ok(())
+    }
+
+    fn open_local_search(&mut self) {
+        self.rebuild_local_search_index();
+        self.local_search_matches.clear();
+        self.local_search_selected = 0;
+        self.local_search_return = Some((self.selected_list, self.mode));
+        self.editor = Some(EditorState {
+            text: String::new(),
+            ..EditorState::blank(EditorMode::Filter, None)
+        });
+    }
+
+    fn handle_local_search_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => self.close_local_search(),
+            KeyCode::Up => {
+                self.local_search_selected = self.local_search_selected.saturating_sub(1);
+            }
+            KeyCode::Down => {
+                self.local_search_selected = (self.local_search_selected + 1)
+                    .min(self.local_search_matches.len().saturating_sub(1));
+            }
+            KeyCode::Enter => self.activate_local_search_match(),
+            _ => {
+                if let Some(editor) = self.editor.as_mut() {
+                    let mut buffer = interaction::TextBuffer::new(editor.text.clone());
+                    buffer.cursor = editor.cursor.min(buffer.value.len());
+                    if buffer.apply_key(key) {
+                        editor.text = buffer.value;
+                        editor.cursor = buffer.cursor;
+                        self.local_search_matches = self.local_search_index.search(&editor.text);
+                        self.local_search_selected = 0;
+                    }
+                }
+            }
+        }
+    }
+
+    fn close_local_search(&mut self) {
+        self.local_search_return = None;
+        self.local_search_matches.clear();
+        self.editor = None;
+    }
+
+    fn activate_local_search_match(&mut self) {
+        let Some((list_id, item_id)) = self
+            .local_search_matches
+            .get(self.local_search_selected)
+            .copied()
+        else {
+            return;
+        };
+        self.pending_open_list_id = Some(list_id);
+        self.pending_open_item_id = Some(item_id);
+        self.close_local_search();
+        self.open_list_from_preview(list_id, Some(item_id));
+        self.focus = FocusPane::Items;
     }
 
     fn handle_help_key(&mut self, key: KeyEvent) -> bool {
@@ -3941,6 +4728,9 @@ impl App {
             }
             NavigationAction::PreviousMode if shows_list_mode_tabs(self) => {
                 self.switch_mode(self.mode.prev())
+            }
+            NavigationAction::SwitchMode(ViewMode::UnifiedCalendar) => {
+                self.switch_mode(ViewMode::UnifiedCalendar)
             }
             NavigationAction::SwitchMode(mode) if shows_list_mode_tabs(self) => {
                 self.switch_mode(mode)
@@ -3973,25 +4763,35 @@ impl App {
     }
 
     fn switch_mode(&mut self, mode: ViewMode) {
-        let was_calendar = self.mode == ViewMode::Calendar;
+        let was_calendar = matches!(self.mode, ViewMode::Calendar | ViewMode::UnifiedCalendar);
         if mode == ViewMode::Lists {
             self.mode = ViewMode::Lists;
             self.focus = FocusPane::Lists;
             return;
         }
+        if mode == ViewMode::UnifiedCalendar {
+            if self.mode != ViewMode::UnifiedCalendar {
+                self.calendar_return_scope = Some(self.calendar_view.scope);
+                self.calendar_view.scope = calendar_view::CalendarScope::Unified;
+            }
+        } else if let Some(scope) = self.calendar_return_scope.take() {
+            self.calendar_view.scope = scope;
+        }
         self.content_mode = mode;
         self.mode = mode;
         self.focus = FocusPane::Items;
-        if self.selected_list().is_some_and(|list| {
-            list.view_mode.as_deref() != Some(mode.api_value()) && !list.is_note()
-        }) {
+        if mode != ViewMode::UnifiedCalendar
+            && self.selected_list().is_some_and(|list| {
+                list.view_mode.as_deref() != Some(mode.api_value()) && !list.is_note()
+            })
+        {
             if let Some(list_id) = self.selected_list_id() {
                 self.start_view_mode(list_id, mode.api_value().to_string());
             }
         }
         self.clear_kanban_drag_state();
         self.clear_calendar_drag_state();
-        if self.mode == ViewMode::Calendar {
+        if matches!(self.mode, ViewMode::Calendar | ViewMode::UnifiedCalendar) {
             self.sync_calendar_date_to_selected_item();
             if !was_calendar {
                 self.calendar_view.time_scroll = calendar_view::WORKDAY_SCROLL;
@@ -4002,13 +4802,17 @@ impl App {
     }
 
     fn move_month_if_calendar_items(&mut self, delta: i32) {
-        if self.mode == ViewMode::Calendar && self.focus == FocusPane::Items {
+        if matches!(self.mode, ViewMode::Calendar | ViewMode::UnifiedCalendar)
+            && self.focus == FocusPane::Items
+        {
             self.move_calendar_month_selection(delta);
         }
     }
 
     fn move_horizontal_or_focus(&mut self, delta: i64, fallback: FocusPane) {
-        if self.mode == ViewMode::Calendar && self.focus == FocusPane::Items {
+        if matches!(self.mode, ViewMode::Calendar | ViewMode::UnifiedCalendar)
+            && self.focus == FocusPane::Items
+        {
             if self.calendar_view.view == calendar_view::CalendarViewKind::Day {
                 self.move_calendar_period(delta.signum() as i32);
             } else {
@@ -4052,7 +4856,7 @@ impl App {
         key: KeyEvent,
         delta: isize,
     ) -> Result<bool, String> {
-        if self.mode == ViewMode::Calendar {
+        if matches!(self.mode, ViewMode::Calendar | ViewMode::UnifiedCalendar) {
             return self.move_calendar_selection_by_key(key, delta).await;
         }
         if self.mode == ViewMode::Kanban {
@@ -4110,8 +4914,12 @@ impl App {
             }
             return Ok(true);
         }
-        if self.mode == ViewMode::Calendar {
-            if key.modifiers.contains(KeyModifiers::CONTROL) {
+        if matches!(self.mode, ViewMode::Calendar | ViewMode::UnifiedCalendar) {
+            if key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER)
+                || self.selected_calendar_event().is_some()
+            {
                 return self.open_calendar_event().map(|_| false);
             }
             self.open_add_editor()?;
@@ -4122,7 +4930,7 @@ impl App {
     }
 
     fn handle_escape_key(&mut self) {
-        if self.mode == ViewMode::Calendar {
+        if matches!(self.mode, ViewMode::Calendar | ViewMode::UnifiedCalendar) {
             self.calendar_view.selected_event_id = None;
             self.clear_calendar_drag_state();
         }
@@ -4149,14 +4957,13 @@ impl App {
         if list_changed {
             self.subscribe_to_selected_list();
             self.reload_items();
-            self.ensure_calendar_range(false);
             self.send_auto_handoff_viewing_background();
         } else if item_changed {
             self.detail_scroll = 0;
-            if self.mode == ViewMode::List {
+            if matches!(self.mode, ViewMode::List) {
                 self.refresh_selected_image_background();
             }
-            if self.mode == ViewMode::Calendar {
+            if matches!(self.mode, ViewMode::Calendar | ViewMode::UnifiedCalendar) {
                 self.sync_calendar_date_to_selected_item();
             }
             self.load_comments_for_selected_item();
@@ -4219,12 +5026,12 @@ impl App {
             .await?;
 
         if buttons.left_up {
-            self.clear_drag_state();
+            self.clear_kanban_drag_state();
         }
 
         if self.selected_item != previous_item {
             self.detail_scroll = 0;
-            if self.mode == ViewMode::List {
+            if matches!(self.mode, ViewMode::List) {
                 self.refresh_selected_image_background();
             }
             self.load_comments_for_selected_item();
@@ -4250,7 +5057,7 @@ impl App {
             MouseEventKind::ScrollDown => 1,
             _ => return Ok(false),
         };
-        if self.mode == ViewMode::Calendar
+        if matches!(self.mode, ViewMode::Calendar | ViewMode::UnifiedCalendar)
             && self.focus == FocusPane::Items
             && rect_contains(
                 ui_layout(area, shows_list_mode_tabs(self)).content,
@@ -4258,7 +5065,10 @@ impl App {
                 mouse.row,
             )
         {
-            self.calendar_mouse(mouse, ui_layout(area, shows_list_mode_tabs(self)).content)?;
+            self.calendar_mouse(
+                mouse,
+                selected_detail_layout(ui_layout(area, shows_list_mode_tabs(self)).content)[0],
+            )?;
             return Ok(true);
         }
         self.apply_mouse_scroll(delta, mouse.modifiers);
@@ -4286,6 +5096,7 @@ impl App {
             (header.list, ViewMode::List),
             (header.kanban, ViewMode::Kanban),
             (header.calendar, ViewMode::Calendar),
+            (header.all_calendars, ViewMode::UnifiedCalendar),
         ]
         .into_iter()
         .find_map(|(rect, mode)| rect_contains(rect, mouse.column, mouse.row).then_some(mode)) else {
@@ -4324,7 +5135,7 @@ impl App {
     }
 
     fn handle_list_panel_mouse(&mut self, mouse: MouseEvent, lists: Rect, left_down: bool) -> bool {
-        let list_rows_area = item_rows_area(list_panel_rows_area(lists));
+        let list_rows_area = list_panel_rows_area(lists);
         if left_down && rect_contains(list_rows_area, mouse.column, mouse.row) {
             self.select_list_panel_row(mouse, list_rows_area);
             self.clear_drag_state();
@@ -4343,7 +5154,6 @@ impl App {
 
         self.selected_list = list_index;
         self.reload_items();
-        self.ensure_calendar_range(false);
         self.send_auto_handoff_viewing_background();
         if self.mode == ViewMode::Lists || self.last_terminal_width < 88 {
             self.switch_mode(self.content_mode);
@@ -4370,7 +5180,10 @@ impl App {
     }
 
     fn handle_empty_items_mouse(&mut self, left_up: bool) -> bool {
-        if !self.items.is_empty() || self.is_note_view() || self.mode == ViewMode::Calendar {
+        if !self.items.is_empty()
+            || self.is_note_view()
+            || matches!(self.mode, ViewMode::Calendar | ViewMode::UnifiedCalendar)
+        {
             return false;
         }
         if left_up {
@@ -4405,7 +5218,10 @@ impl App {
                 )
                 .await
             }
-            ViewMode::Calendar => self.calendar_mouse(mouse, content),
+            ViewMode::Calendar | ViewMode::UnifiedCalendar => {
+                let content = selected_detail_layout(content)[0];
+                self.calendar_mouse(mouse, content)
+            }
         }
     }
 
@@ -4422,19 +5238,68 @@ impl App {
             vertical: 1,
             horizontal: 1,
         });
-        let logical_row = self.detail_scroll as usize + mouse.row.saturating_sub(inner.y) as usize;
-        let lines = note_mode_lines(self);
-        if logical_row >= lines.len() {
-            return Ok(());
-        }
-        let Some(index) = note_link_preview_index_at_line(&lines, logical_row) else {
+        let Some(list_id) = self.selected_list_id() else {
             return Ok(());
         };
-        if index >= self.current_link_previews().len() {
+        let Some(payload) = self.note_detail_cache.get(&list_id).cloned() else {
+            return Ok(());
+        };
+        let (lines, embed_lines) = note_mode_lines_with_embeds(self);
+        let quill_lines = crate::note::NoteDocument::from_payload(&payload)
+            .map(|document| document.quill_lines())
+            .unwrap_or_default();
+        let layout = note_embeds::note_layout_for_lines(
+            lines.clone(),
+            embed_lines,
+            note_embeds::document_embeds(&payload),
+            quill_lines,
+            inner.width,
+            self.inline_images_enabled,
+        );
+        self.detail_scroll = self
+            .detail_scroll
+            .min(layout.total_height().saturating_sub(inner.height as usize) as u16);
+        let visual_row = self.detail_scroll as usize + mouse.row.saturating_sub(inner.y) as usize;
+        if visual_row >= layout.total_height() {
             return Ok(());
         }
-        self.selected_link_preview = index;
-        self.activate_link_preview().await
+        let media = self.note_media_previews(list_id);
+        if let Some(source) =
+            note_embeds::note_media_source_at_visual_row(&layout, &media, visual_row)
+        {
+            open_url(&source).await?;
+            self.status = Some(tr("link-preview-open"));
+            return Ok(());
+        }
+        if let Some(index) =
+            note_embeds::note_preview_index_at_visual_row(&lines, &layout, visual_row)
+        {
+            self.last_note_click = None;
+            if index < self.current_link_previews().len() {
+                self.selected_link_preview = index;
+                self.activate_link_preview().await?;
+                return Ok(());
+            }
+            let media_index = index - self.current_link_previews().len();
+            if let Some(source) = media
+                .get(media_index)
+                .map(|preview| preview.display_url.clone())
+            {
+                open_url(&source).await?;
+                self.status = Some(tr("link-preview-open"));
+            }
+            return Ok(());
+        }
+        let double_click = self
+            .last_note_click
+            .is_some_and(|(id, at)| id == list_id && at.elapsed() < Duration::from_millis(450));
+        if double_click {
+            self.last_note_click = None;
+            self.open_note_editor()?;
+        } else {
+            self.last_note_click = Some((list_id, Instant::now()));
+        }
+        Ok(())
     }
 
     fn handle_list_mode_mouse(
@@ -5002,7 +5867,7 @@ impl App {
         }
         self.invalidate_item_link_previews(item.id);
         self.status = Some(tr("cli-item-updated"));
-        if self.mode == ViewMode::List {
+        if matches!(self.mode, ViewMode::List) {
             self.refresh_selected_image_background();
             self.load_comments_for_selected_item();
         }
@@ -5493,7 +6358,7 @@ fn ui_layout(area: Rect, show_mode_tabs: bool) -> UiLayout {
 }
 
 fn ui_layout_for_width(area: Rect, show_mode_tabs: bool, width: u16) -> UiLayout {
-    let tab_height = if show_mode_tabs { 3 } else { 0 };
+    let tab_height = 1 + if show_mode_tabs { 3 } else { 0 };
     let vertical = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -5593,7 +6458,7 @@ fn footer_buttons(area: Rect, key_bindings: &KeyBindings) -> Vec<(FooterAction, 
     let mut out = Vec::new();
     let mut row: u16 = 0;
     let mut x = content.x;
-    let button_rows = content.height.saturating_sub(1);
+    let button_rows = content.height;
     let action_width = content.width.saturating_sub(palette_width);
     for action in actions {
         let chip = action_chip_text(action, key_bindings);
@@ -5722,6 +6587,11 @@ fn centered_popup(
 }
 
 fn draw_ui(frame: &mut Frame<'_>, app: &mut App) {
+    if app.focus_session_editor.is_some() {
+        focus_session::draw_focus_session_editor(frame, app);
+        draw_dialog_overlays(frame, app);
+        return;
+    }
     if app.note_editor.is_some() {
         let title = app.selected_list_display_name();
         if let Some(editor) = app.note_editor.as_mut() {
@@ -5746,6 +6616,7 @@ fn draw_ui(frame: &mut Frame<'_>, app: &mut App) {
     let show_mode_tabs = shows_list_mode_tabs(app) && app.mode != ViewMode::Lists;
     let layout = ui_layout(frame.area(), show_mode_tabs);
 
+    draw_status_banner(frame, app);
     if show_mode_tabs {
         draw_mode_tabs(frame, app, &layout);
     }
@@ -5774,7 +6645,7 @@ fn draw_ui(frame: &mut Frame<'_>, app: &mut App) {
                 draw_kanban_mode(frame, app, areas[0]);
                 draw_item_detail(frame, app, areas[1]);
             }
-            ViewMode::Calendar => {
+            ViewMode::Calendar | ViewMode::UnifiedCalendar => {
                 let areas = selected_detail_layout(layout.content);
                 app.draw_calendar(frame, areas[0]);
                 draw_item_detail(frame, app, areas[1]);
@@ -5805,6 +6676,8 @@ fn draw_dialog_overlays(frame: &mut Frame<'_>, app: &mut App) {
         workspace::draw_workspace_editor(frame, app);
     }
 
+    mention_ui::draw_editor_mentions(frame, app);
+
     if app.invite_confirmation.is_some() {
         draw_invite_confirmation_overlay(frame, app);
     }
@@ -5816,6 +6689,7 @@ fn draw_dialog_overlays(frame: &mut Frame<'_>, app: &mut App) {
     if app.show_help {
         draw_help_overlay(frame, app.help_scroll);
     }
+    comments::draw_comment_browser(frame, app);
     app.draw_calendar_series_move(frame);
 }
 
@@ -5845,48 +6719,93 @@ fn preview_content_fingerprint(texts: &[String]) -> u64 {
     hasher.finish()
 }
 
+#[cfg(test)]
 fn note_mode_lines(app: &App) -> Vec<Line<'static>> {
+    note_mode_lines_with_embeds(app).0
+}
+
+fn note_mode_lines_with_embeds(
+    app: &App,
+) -> (Vec<Line<'static>>, Vec<markdown_preview::NoteLineEmbed>) {
     let list_id = app.selected_list_id();
-    let mut lines = Vec::new();
-    if let Some(content) = list_id
-        .and_then(|id| app.note_detail_cache.get(&id))
-        .and_then(note_content)
-    {
-        lines.extend(content.lines().map(|line| Line::from(line.to_string())));
-    } else {
-        lines.push(Line::from(tr("tui-note-loading")));
-    }
-    if let Some(previews) = list_id
+    let (mut lines, embed_lines) =
+        if let Some(payload) = list_id.and_then(|id| app.note_detail_cache.get(&id)) {
+            markdown_preview::note_lines_with_embeds(payload)
+        } else {
+            (vec![Line::from(tr("tui-note-loading"))], Vec::new())
+        };
+    let media = list_id.map_or_else(Vec::new, |list_id| app.note_media_previews(list_id));
+    let previews = list_id
         .map(note_preview_owner)
         .as_deref()
         .and_then(|owner| app.link_previews.get(owner))
-    {
-        if !previews.is_empty() {
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if !previews.is_empty() || !media.is_empty() {
+        {
             lines.push(Line::from(""));
             lines.push(Line::styled(
                 tr("link-preview-section"),
                 Style::default().add_modifier(Modifier::BOLD),
             ));
             lines.extend(link_preview_lines(previews, app.selected_link_preview));
+            lines.extend(link_preview_lines(
+                &media,
+                app.selected_link_preview.saturating_sub(previews.len()),
+            ));
         }
     }
-    lines
+    (lines, embed_lines)
 }
 
-fn note_link_preview_index_at_line(lines: &[Line<'_>], line_index: usize) -> Option<usize> {
-    let section = tr("link-preview-section");
-    let header_idx = lines.iter().position(|line| {
-        line.spans
-            .iter()
-            .any(|span| span.content.as_ref() == section)
-    })?;
-    if line_index <= header_idx {
-        return None;
+#[cfg(test)]
+fn note_preview_index_at_visual_row(
+    lines: &[Line<'_>],
+    width: u16,
+    visual_row: usize,
+) -> Option<usize> {
+    let preview_start = lines.len().checked_sub(note_preview_line_count(lines)?)?;
+    let mut row = 0_usize;
+    for (line_index, line) in lines.iter().enumerate() {
+        let height = note_visual_line_height(line, width);
+        if line_index >= preview_start && visual_row >= row && visual_row < row + height {
+            let offset = line_index - preview_start;
+            return (offset % 3 != 0).then_some(offset / 3);
+        }
+        row += height;
+        if row > visual_row {
+            return None;
+        }
     }
-    let offset = line_index - header_idx - 1;
-    let preview_count = lines.len().saturating_sub(header_idx + 1) / 3;
-    let index = offset / 3;
-    (index < preview_count).then_some(index)
+    None
+}
+
+fn note_preview_line_count(lines: &[Line<'_>]) -> Option<usize> {
+    let section = tr("link-preview-section");
+    lines
+        .iter()
+        .rposition(|line| line.spans.len() == 1 && line.spans[0].content.as_ref() == section)
+        .map(|header| lines.len() - header)
+}
+
+fn note_visual_line_height(line: &Line<'_>, width: u16) -> usize {
+    Paragraph::new(line.clone())
+        .wrap(Wrap { trim: false })
+        .line_count(width.max(1))
+        .max(1)
+}
+
+#[cfg(test)]
+fn note_visual_height(lines: &[Line<'_>], width: u16) -> usize {
+    lines
+        .iter()
+        .map(|line| note_visual_line_height(line, width))
+        .sum()
+}
+
+#[cfg(test)]
+fn clamp_note_scroll(lines: &[Line<'_>], width: u16, height: u16, scroll: u16) -> u16 {
+    scroll.min(note_visual_height(lines, width).saturating_sub(height as usize) as u16)
 }
 
 fn link_preview_lines(previews: &[LinkPreview], selected: usize) -> Vec<Line<'static>> {
@@ -5902,7 +6821,7 @@ fn link_preview_lines(previews: &[LinkPreview], selected: usize) -> Vec<Line<'st
         lines.push(Line::styled(
             format!("{marker} ┌─ {title}"),
             if index == selected {
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+                Style::default().fg(ACCENT()).add_modifier(Modifier::BOLD)
             } else {
                 Style::default()
             },
@@ -5918,18 +6837,69 @@ fn link_preview_lines(previews: &[LinkPreview], selected: usize) -> Vec<Line<'st
     lines
 }
 
-fn draw_note_mode(frame: &mut Frame<'_>, app: &App, area: Rect) {
-    let lines = note_mode_lines(app);
+fn draw_note_mode(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
+    note_embeds::draw_note_mode_with_embeds(frame, app, area);
+}
+
+fn draw_local_search(frame: &mut Frame<'_>, app: &App) {
+    let (outer, inner) = centered_popup(frame.area(), 48, 88, 14, 26);
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+    frame.render_widget(Clear, outer);
     frame.render_widget(
-        Paragraph::new(lines)
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(app.selected_list_display_name()),
-            )
-            .wrap(Wrap { trim: false })
-            .scroll((app.detail_scroll, 0)),
-        area,
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(ACCENT()))
+            .title(tr("tui-local-search-title")),
+        outer,
+    );
+    let query = app
+        .editor
+        .as_ref()
+        .map(|editor| editor.text.as_str())
+        .unwrap_or_default();
+    frame.render_widget(
+        Paragraph::new(format!("> {query}▏")),
+        Rect::new(chunks[0].x, chunks[0].y, chunks[0].width, 1),
+    );
+    let visible = chunks[1].height as usize;
+    let start = app
+        .local_search_selected
+        .saturating_sub(visible.saturating_sub(1));
+    let lines = app.local_search_matches[start..]
+        .iter()
+        .take(visible)
+        .enumerate()
+        .filter_map(|(offset, (list_id, item_id))| {
+            let index = start + offset;
+            let item = app
+                .items_cache
+                .get(list_id)?
+                .iter()
+                .find(|item| item.id == *item_id)?;
+            let list = app.lists.iter().find(|list| list.id == *list_id)?;
+            let selected = index == app.local_search_selected;
+            let label = format!("{} · {}", list.name, item.text);
+            Some(Line::styled(
+                interaction::fit_display_cell(&label, chunks[1].width as usize),
+                if selected {
+                    Style::default().fg(SELECTED_FG()).bg(SELECTED_BG())
+                } else {
+                    Style::default()
+                },
+            ))
+        })
+        .collect::<Vec<_>>();
+    frame.render_widget(Paragraph::new(lines), chunks[1]);
+    frame.render_widget(
+        Paragraph::new(tr("tui-local-search-hint")).style(Style::default().fg(MUTED_TEXT())),
+        chunks[2],
     );
 }
 
@@ -5967,44 +6937,90 @@ fn workspace_header_layout(area: Rect, sidebar_width: u16) -> WorkspaceHeaderLay
         .direction(Direction::Horizontal)
         .constraints([Constraint::Length(sidebar_width), Constraint::Min(48)])
         .split(area);
-    let tabs = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Length(15),
-            Constraint::Length(15),
-            Constraint::Length(15),
-            Constraint::Min(1),
-        ])
-        .split(columns[1]);
+    let tab_width = |label: &str| {
+        (UnicodeWidthStr::width(label) as u16)
+            .saturating_add(4)
+            .max(11)
+    };
+    let list_width = tab_width(&tr("view-list"));
+    let kanban_width = tab_width(&tr("view-board"));
+    let calendar_width = tab_width(&tr("view-calendar"));
+    let all_calendars_width = tab_width(&tr("view-all-calendars"));
+    let controls_width = list_width
+        .saturating_add(kanban_width)
+        .saturating_add(calendar_width)
+        .saturating_add(all_calendars_width);
+    let status_width = columns[1].width.saturating_sub(controls_width);
+    let x = columns[1].x;
+    let y = columns[1].y;
+    let height = columns[1].height;
+    let list = Rect::new(x, y, list_width, height);
+    let kanban = Rect::new(list.right(), y, kanban_width, height);
+    let calendar = Rect::new(kanban.right(), y, calendar_width, height);
+    let all_calendars = Rect::new(calendar.right(), y, all_calendars_width, height);
+    let status = Rect::new(all_calendars.right(), y, status_width, height);
     WorkspaceHeaderLayout {
         brand: columns[0],
-        list: tabs[0],
-        kanban: tabs[1],
-        calendar: tabs[2],
-        status: tabs[3],
+        list,
+        kanban,
+        calendar,
+        all_calendars,
+        status,
     }
 }
 
+fn draw_status_banner(frame: &mut Frame<'_>, app: &mut App) {
+    let loading = app.loading_indicator();
+    let Some(status) = loading.as_ref().or(app.status.as_ref()) else {
+        return;
+    };
+    let area = Rect::new(
+        frame.area().x + 1,
+        frame.area().y,
+        frame.area().width.saturating_sub(2),
+        1,
+    );
+    let style = Style::default()
+        .fg(if app.status_is_error {
+            Color::Rgb(255, 133, 126)
+        } else if loading.is_some() {
+            Color::Yellow
+        } else {
+            STATUS_COLOR
+        })
+        .add_modifier(Modifier::BOLD);
+    frame.render_widget(
+        Paragraph::new(interaction::fit_display_cell(status, area.width as usize))
+            .style(style)
+            .alignment(Alignment::Right),
+        area,
+    );
+}
+
 fn draw_mode_tabs(frame: &mut Frame<'_>, app: &App, layout: &UiLayout) {
-    let header = workspace_header_layout(frame.area(), layout.lists.width);
+    let header = workspace_header_layout(
+        Rect::new(frame.area().x, frame.area().y + 1, frame.area().width, 2),
+        layout.lists.width,
+    );
     let brand = header.brand;
     frame.render_widget(
-        Paragraph::new(vec![
-            Line::from(vec![Span::styled(
+        Paragraph::new(Line::from(vec![
+            Span::styled(
                 "kramli",
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-            )]),
-            Line::from(Span::styled(
+                Style::default().fg(ACCENT()).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" "),
+            Span::styled(
                 interaction::fit_display_cell(
                     &app.profile_name
                         .clone()
                         .filter(|name| !name.trim().is_empty())
                         .unwrap_or_else(|| tr("common-unknown")),
-                    brand.width.saturating_sub(1) as usize,
+                    brand.width.saturating_sub(8) as usize,
                 ),
-                Style::default().fg(MUTED_TEXT),
-            )),
-        ]),
+                Style::default().fg(MUTED_TEXT()),
+            ),
+        ])),
         brand,
     );
     for (index, mode) in [ViewMode::List, ViewMode::Kanban, ViewMode::Calendar]
@@ -6015,7 +7031,7 @@ fn draw_mode_tabs(frame: &mut Frame<'_>, app: &App, layout: &UiLayout) {
         let title = match mode {
             ViewMode::List => tr("view-list"),
             ViewMode::Kanban => tr("view-board"),
-            ViewMode::Calendar => tr("view-calendar"),
+            ViewMode::Calendar | ViewMode::UnifiedCalendar => tr("view-calendar"),
             ViewMode::Lists => tr("label-lists"),
         };
         let selected = app.mode == mode;
@@ -6029,20 +7045,57 @@ fn draw_mode_tabs(frame: &mut Frame<'_>, app: &App, layout: &UiLayout) {
                 .alignment(Alignment::Center)
                 .style(if selected {
                     Style::default()
-                        .fg(Color::White)
-                        .bg(SELECTED_BG)
+                        .fg(SELECTED_FG())
+                        .bg(SELECTED_BG())
                         .add_modifier(Modifier::BOLD)
                 } else {
-                    Style::default().fg(MUTED_TEXT)
+                    Style::default().fg(MUTED_TEXT())
                 }),
             Rect::new(rect.x, rect.y, rect.width, 1),
         );
         if selected {
             frame.render_widget(
-                Paragraph::new("─".repeat(rect.width as usize)).style(Style::default().fg(ACCENT)),
+                Paragraph::new("─".repeat(rect.width as usize))
+                    .style(Style::default().fg(ACCENT())),
                 Rect::new(rect.x, rect.y + 1, rect.width, 1),
             );
         }
+    }
+    let global_selected = app.mode == ViewMode::UnifiedCalendar;
+    let global_text = if global_selected {
+        format!("▸ {}", tr("view-all-calendars"))
+    } else {
+        format!("  {}", tr("view-all-calendars"))
+    };
+    frame.render_widget(
+        Paragraph::new(global_text)
+            .alignment(Alignment::Center)
+            .style(if global_selected {
+                Style::default()
+                    .fg(SELECTED_FG())
+                    .bg(SELECTED_BG())
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(MUTED_TEXT())
+            }),
+        Rect::new(
+            header.all_calendars.x,
+            header.all_calendars.y,
+            header.all_calendars.width,
+            1,
+        ),
+    );
+    if global_selected {
+        frame.render_widget(
+            Paragraph::new("─".repeat(header.all_calendars.width as usize))
+                .style(Style::default().fg(ACCENT())),
+            Rect::new(
+                header.all_calendars.x,
+                header.all_calendars.y + 1,
+                header.all_calendars.width,
+                1,
+            ),
+        );
     }
     if header.status.width > 0 {
         let right = Rect::new(header.status.x, header.status.y, header.status.width, 1);
@@ -6050,7 +7103,7 @@ fn draw_mode_tabs(frame: &mut Frame<'_>, app: &App, layout: &UiLayout) {
             frame.render_widget(
                 Paragraph::new(Line::from(vec![Span::styled(
                     format!("{}", app.lists.len()),
-                    Style::default().fg(MUTED_TEXT),
+                    Style::default().fg(MUTED_TEXT()),
                 )]))
                 .alignment(Alignment::Right),
                 right,
@@ -6059,7 +7112,39 @@ fn draw_mode_tabs(frame: &mut Frame<'_>, app: &App, layout: &UiLayout) {
     }
 }
 
+fn fit_panel_text(value: &str, width: usize) -> String {
+    interaction::fit_display_cell(value, width)
+        .trim_end()
+        .to_string()
+}
+
+fn sidebar_title_width(
+    area_width: u16,
+    depth: usize,
+    icon: &str,
+    counts: &str,
+    archived: bool,
+) -> usize {
+    let prefix_width = 6usize
+        .saturating_add(depth * 2)
+        .saturating_add(UnicodeWidthStr::width(icon));
+    let trailing_width = 2usize
+        .saturating_add(UnicodeWidthStr::width(counts))
+        .saturating_add(if archived { 3 } else { 0 });
+    (area_width as usize).saturating_sub(prefix_width + trailing_width)
+}
+
+fn push_icon_target(targets: &mut Vec<(String, Rect)>, icon: &str, rect: Rect, bounds: Rect) {
+    let clipped = rect.intersection(bounds);
+    if clipped.width > 0 && clipped.height > 0 {
+        targets.push((icon.to_string(), clipped));
+    }
+}
+
 fn draw_lists_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
+    app.last_terminal_width = frame.area().width;
+    app.last_terminal_height = frame.area().height;
+    app.last_sidebar_width = area.width;
     let (profile_area, list_area) = if area.height >= 9 {
         let split = list_panel_layout(area);
         (Some(split[0]), split[1])
@@ -6069,30 +7154,21 @@ fn draw_lists_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
 
     if let Some(profile_area) = profile_area {
         let selected = app.selected_list_name();
-        let selected_label = if app.selected_list().is_some_and(ShoppingList::is_note) {
-            tr("view-note")
-        } else {
-            tr("view-list")
-        };
-        let info = vec![
-            Line::from(vec![
-                Span::styled(
-                    format!("{}  ", tr("label-lists")),
-                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        let heading = format!("{}  ", tr("label-lists"));
+        let info = vec![Line::from(vec![
+            Span::styled(
+                heading.clone(),
+                Style::default().fg(ACCENT()).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                interaction::fit_display_cell(
+                    &selected,
+                    (area.width as usize)
+                        .saturating_sub(UnicodeWidthStr::width(heading.as_str()) + 2),
                 ),
-                Span::styled(
-                    interaction::fit_display_cell(
-                        &selected,
-                        area.width.saturating_sub(11) as usize,
-                    ),
-                    Style::default().fg(MUTED_TEXT),
-                ),
-            ]),
-            Line::from(Span::styled(
-                format!("{selected_label} · {}", app.lists.len()),
-                Style::default().fg(MUTED_TEXT),
-            )),
-        ];
+                Style::default().fg(MUTED_TEXT()),
+            ),
+        ])];
         let inner = profile_area.inner(Margin {
             vertical: 0,
             horizontal: 1,
@@ -6144,36 +7220,47 @@ fn draw_lists_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                 app.picker.protocol_type(),
                 Some(folder_asset),
             );
+            let row = list_area.y.saturating_add((row_idx - start) as u16);
+            let label = fit_panel_text(
+                &panel_row.label,
+                list_area
+                    .width
+                    .saturating_sub(7 + (panel_row.depth * 2) as u16) as usize,
+            );
             if use_image_icon {
                 app.ensure_list_icon_background(folder_asset);
-                icon_targets.push((
-                    folder_asset.to_string(),
+                push_icon_target(
+                    &mut icon_targets,
+                    folder_asset,
                     Rect::new(
                         list_area
                             .x
                             .saturating_add(3)
                             .saturating_add((panel_row.depth * 2) as u16),
-                        list_area.y.saturating_add((row_idx - start) as u16),
+                        row,
                         2,
                         1,
                     ),
-                ));
+                    list_area,
+                );
             }
+            let folder_icon = if use_image_icon { "  " } else { "▾" };
             list_items.push(TuiListItem::new(Line::styled(
-                format!("  {indent}▾ {}", panel_row.label),
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                format!("  {indent}{folder_icon} {label}"),
+                Style::default().fg(ACCENT()).add_modifier(Modifier::BOLD),
             )));
             continue;
         }
 
         let idx = panel_row.list_index.unwrap_or(0);
         let list = &app.lists[idx];
+        let list_id = list.id;
         let raw_icon = list.icon.clone();
         let name = panel_row.label.clone();
         let total = list.item_count.unwrap_or(0);
         let done = list.done_count.unwrap_or(0);
         let is_archived = list.archived.unwrap_or(false);
-        let row = list_area.y.saturating_add(1 + (row_idx - start) as u16);
+        let row = list_area.y.saturating_add((row_idx - start) as u16);
 
         let icon_asset = list_icon_asset_name(raw_icon.as_deref())
             .filter(|asset| crate::bundled_icons::bootstrap_svg(asset).is_some());
@@ -6185,8 +7272,9 @@ fn draw_lists_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         if let Some(asset) = icon_asset.as_deref() {
             if use_image_icon {
                 app.ensure_list_icon_background(asset);
-                icon_targets.push((
-                    asset.to_string(),
+                push_icon_target(
+                    &mut icon_targets,
+                    asset,
                     Rect::new(
                         list_area
                             .x
@@ -6196,7 +7284,8 @@ fn draw_lists_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                         2,
                         1,
                     ),
-                ));
+                    list_area,
+                );
             }
         }
 
@@ -6205,17 +7294,38 @@ fn draw_lists_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         } else {
             list_icon_for_tui(raw_icon.as_deref())
         };
+        let open = (total - done).max(0);
         let icon = if icon.is_empty() {
             "·".to_string()
         } else {
             icon
         };
         let indent = "  ".repeat(panel_row.depth);
+        let counts = if total == 0 {
+            "–".to_string()
+        } else {
+            format!("{open}/{total}")
+        };
+        let name_width = sidebar_title_width(
+            list_area.width,
+            panel_row.depth,
+            &icon,
+            &counts,
+            is_archived,
+        );
+        let name = if idx == app.selected_list {
+            app.list_title_marquee
+                .text(list_id, &name, name_width, app.marquee_time())
+        } else {
+            interaction::fit_display_cell(&name, name_width)
+        };
         let trailing_base_x = list_area
             .x
-            .saturating_add(7)
+            .saturating_add(5)
             .saturating_add(indent.chars().count() as u16)
-            .saturating_add(name.chars().count() as u16);
+            .saturating_add(UnicodeWidthStr::width(icon.as_str()) as u16)
+            .saturating_add(1)
+            .saturating_add(name_width as u16);
         let mut trailing_cells = 0;
         let archive_marker = if is_archived {
             trailing_list_icon_marker(
@@ -6229,22 +7339,11 @@ fn draw_lists_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         } else {
             String::default()
         };
-        let open = (total - done).max(0);
         let marker = if idx == app.selected_list { "›" } else { " " };
-        let icon = if icon.is_empty() {
-            "·".to_string()
-        } else {
-            icon
-        };
-        let counts = if total == 0 {
-            "–".to_string()
-        } else {
-            format!("{open}/{total}")
-        };
         list_items.push(TuiListItem::new(Line::from(vec![
             Span::styled(
                 format!("{marker} "),
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                Style::default().fg(ACCENT()).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 format!("{indent}{icon} {name}{archive_marker}"),
@@ -6256,7 +7355,7 @@ fn draw_lists_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                     Style::default().fg(Color::Rgb(218, 226, 235))
                 },
             ),
-            Span::styled(format!("  {counts}"), Style::default().fg(MUTED_TEXT)),
+            Span::styled(format!("  {counts}"), Style::default().fg(MUTED_TEXT())),
         ])));
     }
 
@@ -6266,9 +7365,9 @@ fn draw_lists_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     }
 
     let border_style = if app.focus == FocusPane::Lists {
-        Style::default().fg(ACCENT)
+        Style::default().fg(ACCENT())
     } else {
-        Style::default().fg(PANEL_BORDER)
+        Style::default().fg(PANEL_BORDER())
     };
 
     let widget = TuiList::new(list_items)
@@ -6279,16 +7378,19 @@ fn draw_lists_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         )
         .highlight_style(
             Style::default()
-                .bg(SELECTED_BG)
-                .fg(Color::White)
+                .bg(SELECTED_BG())
+                .fg(SELECTED_FG())
                 .add_modifier(Modifier::BOLD),
         )
         .highlight_symbol("");
 
     frame.render_stateful_widget(widget, list_area, &mut state);
     for (icon, rect) in icon_targets {
-        if let Some(protocol) = app.list_icon_images.get(&icon) {
-            frame.render_widget(TuiImage::new(protocol).allow_clipping(true), rect);
+        let clipped = rect.intersection(list_area);
+        if clipped.width > 0 && clipped.height > 0 {
+            if let Some(protocol) = app.list_icon_images.get(&icon) {
+                frame.render_widget(TuiImage::new(protocol).allow_clipping(true), clipped);
+            }
         }
     }
 }
@@ -6304,7 +7406,7 @@ fn list_panel_layout(area: Rect) -> std::rc::Rc<[Rect]> {
 }
 
 fn profile_panel_height() -> u16 {
-    5
+    3
 }
 
 fn list_panel_rows_area(area: Rect) -> Rect {
@@ -6322,20 +7424,59 @@ fn item_rows_area(area: Rect) -> Rect {
     })
 }
 
+const TOGGLE_SPINNER_FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+const TOGGLE_SPINNER_FRAME_DURATION: Duration = Duration::from_millis(80);
+
+fn toggle_status_symbol(app: &App, item: &ListItem, done: bool) -> char {
+    if !app.toggle_generations.contains_key(&item.id) {
+        return if done { '✓' } else { ' ' };
+    }
+    let started = app
+        .toggle_started_at
+        .get(&item.id)
+        .copied()
+        .unwrap_or_else(Instant::now);
+    let frame =
+        (started.elapsed().as_millis() / TOGGLE_SPINNER_FRAME_DURATION.as_millis()) as usize;
+    TOGGLE_SPINNER_FRAMES[frame % TOGGLE_SPINNER_FRAMES.len()]
+}
+
+fn toggle_spinner_deadline(app: &App) -> Option<Instant> {
+    app.toggle_generations
+        .keys()
+        .filter_map(|item_id| {
+            app.toggle_started_at.get(item_id).map(|started| {
+                let elapsed = started.elapsed();
+                let frame = elapsed.as_millis() / TOGGLE_SPINNER_FRAME_DURATION.as_millis();
+                *started + TOGGLE_SPINNER_FRAME_DURATION.saturating_mul((frame + 1) as u32)
+            })
+        })
+        .min()
+}
+
 fn draw_list_mode(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     let open = app
         .selected_list()
         .map(|list| list.item_count.unwrap_or(0) - list.done_count.unwrap_or(0));
-    let heading = Line::from(vec![
+    let mut heading_spans = vec![
         Span::styled(
             app.selected_list_name(),
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            Style::default().fg(ACCENT()).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             format!("  {} · {}", tr("label-items"), open.unwrap_or(0)),
-            Style::default().fg(MUTED_TEXT),
+            Style::default().fg(MUTED_TEXT()),
         ),
-    ]);
+    ];
+    if app.loading_items_for == app.selected_list_id() {
+        heading_spans.push(Span::styled(
+            format!("  ⟳ {}", tr("tui-loading-short")),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    let heading = Line::from(heading_spans);
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(2), Constraint::Min(1)])
@@ -6368,21 +7509,21 @@ fn draw_list_mode(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         let item = &app.items[item_idx];
         let selected = item_idx == app.selected_item;
         let done = item.is_done.unwrap_or(false);
-        let status = if done { "✓" } else { " " };
+        let status = toggle_status_symbol(app, item, done);
         let marker = if selected { "›" } else { " " };
         let mut spans = vec![
             Span::styled(
                 format!("{marker} "),
-                Style::default().fg(if selected { ACCENT } else { PANEL_BORDER }),
+                Style::default().fg(if selected { ACCENT() } else { PANEL_BORDER() }),
             ),
             Span::styled(
                 format!("[{status}] "),
-                Style::default().fg(if done { STATUS_COLOR } else { MUTED_TEXT }),
+                Style::default().fg(if done { STATUS_COLOR } else { MUTED_TEXT() }),
             ),
             Span::styled(
                 item.text.clone(),
                 Style::default().fg(if done {
-                    MUTED_TEXT
+                    MUTED_TEXT()
                 } else if selected {
                     Color::White
                 } else {
@@ -6402,7 +7543,7 @@ fn draw_list_mode(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                 Style::default().fg(if item.priority.as_deref() == Some("high") {
                     Color::Rgb(255, 186, 126)
                 } else {
-                    MUTED_TEXT
+                    MUTED_TEXT()
                 }),
             ));
         }
@@ -6425,9 +7566,9 @@ fn draw_list_mode(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     }
 
     let border_style = if app.focus == FocusPane::Items {
-        Style::default().fg(ACCENT)
+        Style::default().fg(ACCENT())
     } else {
-        Style::default().fg(PANEL_BORDER)
+        Style::default().fg(PANEL_BORDER())
     };
 
     let list_widget = TuiList::new(rows)
@@ -6438,8 +7579,8 @@ fn draw_list_mode(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         )
         .highlight_style(
             Style::default()
-                .bg(SELECTED_BG)
-                .fg(Color::White)
+                .bg(SELECTED_BG())
+                .fg(SELECTED_FG())
                 .add_modifier(Modifier::BOLD),
         )
         .highlight_symbol("");
@@ -6865,7 +8006,7 @@ fn draw_item_detail(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             .filter(|v| !v.is_empty())
         {
             lines.push(Line::from(tr("label-notes")));
-            lines.push(Line::from(notes));
+            lines.extend(markdown_preview::markdown_lines(&notes));
         }
         let comments = app.comments_cache.get(&item.id);
         let comment_count =
@@ -7007,18 +8148,32 @@ fn draw_kanban_mode(frame: &mut Frame<'_>, app: &App, area: Rect) {
         }
         for item_index in buckets[col_idx].iter().skip(start).take(item_count) {
             let item = &app.items[*item_index];
+            let card = if app.toggle_generations.contains_key(&item.id) {
+                let status = toggle_status_symbol(app, item, item.is_done.unwrap_or(false));
+                kanban_card_text(item).replacen(
+                    if item.is_done.unwrap_or(false) {
+                        "[x]"
+                    } else {
+                        "[ ]"
+                    },
+                    &format!("[{status}]"),
+                    1,
+                )
+            } else {
+                kanban_card_text(item)
+            };
             if *item_index == app.selected_item {
                 lines.push(Line::styled(
-                    format!(">> {}", kanban_card_text(item)),
+                    format!(">> {card}"),
                     Style::default()
-                        .fg(Color::White)
-                        .bg(SELECTED_BG)
+                        .fg(SELECTED_FG())
+                        .bg(SELECTED_BG())
                         .add_modifier(Modifier::BOLD),
                 ));
             } else {
                 lines.push(Line::styled(
-                    format!("   {}", kanban_card_text(item)),
-                    Style::default().fg(MUTED_TEXT),
+                    format!("   {card}"),
+                    Style::default().fg(MUTED_TEXT()),
                 ));
             }
         }
@@ -7035,7 +8190,7 @@ fn draw_kanban_mode(frame: &mut Frame<'_>, app: &App, area: Rect) {
                     .fg(DRAG_TARGET_COLOR)
                     .add_modifier(Modifier::BOLD)
             } else if selected_in_column {
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+                Style::default().fg(ACCENT()).add_modifier(Modifier::BOLD)
             } else {
                 Style::default()
             };
@@ -7080,8 +8235,21 @@ fn item_placeholder(app: &App) -> String {
 }
 
 fn draw_item_placeholder(frame: &mut Frame<'_>, app: &App, area: Rect, title: String) {
-    let widget = Paragraph::new(item_placeholder(app))
+    let loading = app.loading_items_for == app.selected_list_id();
+    let text = if loading {
+        format!("⟳ {}", item_placeholder(app))
+    } else {
+        item_placeholder(app)
+    };
+    let widget = Paragraph::new(text)
         .alignment(Alignment::Center)
+        .style(if loading {
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(MUTED_TEXT())
+        })
         .block(Block::default().borders(Borders::ALL).title(title));
     frame.render_widget(widget, area);
 }
@@ -7102,13 +8270,13 @@ fn palette_button_rect(area: Rect) -> Rect {
     )
 }
 
-fn draw_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
+fn draw_footer(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     let inner = area.inner(Margin {
         vertical: 0,
         horizontal: 1,
     });
     frame.render_widget(
-        Paragraph::new("─".repeat(inner.width as usize)).style(Style::default().fg(PANEL_BORDER)),
+        Paragraph::new("─".repeat(inner.width as usize)).style(Style::default().fg(PANEL_BORDER())),
         inner,
     );
     frame.render_widget(
@@ -7117,37 +8285,18 @@ fn draw_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
             platform_control_label(),
             tr("tui-palette-title")
         ))
-        .style(Style::default().fg(Color::White).bg(SURFACE_BG)),
+        .style(Style::default().fg(Color::White).bg(SURFACE_BG())),
         palette_button_rect(area),
     );
 
     for (action, rect) in footer_buttons(area, &app.key_bindings) {
         let widget = Paragraph::new(format!(" {} ", action_chip_text(action, &app.key_bindings)))
             .style(if action == FooterAction::Add {
-                Style::default().fg(Color::White).bg(SELECTED_BG)
+                Style::default().fg(SELECTED_FG()).bg(SELECTED_BG())
             } else {
-                Style::default().fg(ACCENT).bg(SURFACE_BG)
+                Style::default().fg(ACCENT()).bg(SURFACE_BG())
             });
         frame.render_widget(widget, rect);
-    }
-
-    if let Some(status) = app.status.as_ref() {
-        let status_widget = Paragraph::new(status.clone()).style(
-            Style::default()
-                .fg(STATUS_COLOR)
-                .add_modifier(Modifier::BOLD),
-        );
-        let inner = area.inner(Margin {
-            vertical: 1,
-            horizontal: 1,
-        });
-        let status_area = Rect::new(
-            inner.x,
-            inner.y.saturating_add(inner.height.saturating_sub(1)),
-            inner.width,
-            1,
-        );
-        frame.render_widget(status_widget, status_area);
     }
 }
 
@@ -7166,7 +8315,7 @@ fn draw_beta_consent_overlay(frame: &mut Frame<'_>, app: &mut App) {
         Block::default()
             .borders(Borders::ALL)
             .title(tr("tui-beta-consent-title"))
-            .border_style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+            .border_style(Style::default().fg(ACCENT()).add_modifier(Modifier::BOLD)),
         layout.outer,
     );
 
@@ -7230,7 +8379,7 @@ fn draw_beta_consent_overlay(frame: &mut Frame<'_>, app: &mut App) {
     frame.render_widget(
         Paragraph::new(accept_label)
             .alignment(Alignment::Center)
-            .style(Style::default().fg(Color::White).bg(SAVE_BG)),
+            .style(Style::default().fg(theme::readable_on_save()).bg(SAVE_BG())),
         layout.accept,
     );
     frame.render_widget(
@@ -7248,7 +8397,7 @@ fn draw_legal_consent_overlay(frame: &mut Frame<'_>, app: &App) {
         Block::default()
             .borders(Borders::ALL)
             .title(tr("tui-legal-consent-title"))
-            .border_style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+            .border_style(Style::default().fg(ACCENT()).add_modifier(Modifier::BOLD)),
         layout.outer,
     );
 
@@ -7287,12 +8436,12 @@ fn draw_legal_consent_overlay(frame: &mut Frame<'_>, app: &App) {
     let accept_label = format!("[Enter] {}", tr("tui-legal-consent-accept"));
     let decline_label = format!("[Esc] {}", tr("tui-legal-consent-decline"));
     let accept_style = if app.legal_accepting {
-        Style::default().fg(Color::White).bg(MUTED_TEXT)
+        Style::default().fg(Color::White).bg(MUTED_TEXT())
     } else {
-        Style::default().fg(Color::White).bg(SAVE_BG)
+        Style::default().fg(theme::readable_on_save()).bg(SAVE_BG())
     };
     let decline_style = if app.legal_accepting {
-        Style::default().fg(MUTED_TEXT)
+        Style::default().fg(MUTED_TEXT())
     } else {
         Style::default().fg(Color::White).bg(CANCEL_BG)
     };
@@ -7360,7 +8509,7 @@ fn draw_editor(frame: &mut Frame<'_>, editor: &EditorState) {
     );
     frame.render_widget(
         Paragraph::new(progress_text)
-            .style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))
+            .style(Style::default().fg(ACCENT()).add_modifier(Modifier::BOLD))
             .alignment(Alignment::Center),
         layout.progress,
     );
@@ -7374,13 +8523,13 @@ fn draw_editor(frame: &mut Frame<'_>, editor: &EditorState) {
         )
     };
     frame.render_widget(
-        Paragraph::new(hint).style(Style::default().fg(MUTED_TEXT)),
+        Paragraph::new(hint).style(Style::default().fg(MUTED_TEXT())),
         layout.hint,
     );
 
-    let save_style = Style::default().fg(Color::White).bg(SAVE_BG);
+    let save_style = Style::default().fg(theme::readable_on_save()).bg(SAVE_BG());
     let cancel_style = Style::default().fg(Color::White).bg(CANCEL_BG);
-    let nav_style = Style::default().fg(Color::White).bg(SELECTED_BG);
+    let nav_style = Style::default().fg(SELECTED_FG()).bg(SELECTED_BG());
     frame.render_widget(Paragraph::new(" [←] ").style(nav_style), layout.prev);
     frame.render_widget(Paragraph::new(" [→] ").style(nav_style), layout.next);
     frame.render_widget(Paragraph::new(" [✓] ").style(save_style), layout.save);
@@ -7396,7 +8545,7 @@ fn draw_help_overlay(frame: &mut Frame<'_>, scroll: u16) {
         Block::default()
             .borders(Borders::ALL)
             .title(tr("tui-help-title"))
-            .border_style(Style::default().fg(ACCENT)),
+            .border_style(Style::default().fg(ACCENT())),
         popup,
     );
 
@@ -7447,7 +8596,7 @@ fn draw_help_overlay(frame: &mut Frame<'_>, scroll: u16) {
         Paragraph::new(text)
             .wrap(Wrap { trim: true })
             .scroll((scroll, 0))
-            .style(Style::default().fg(MUTED_TEXT)),
+            .style(Style::default().fg(MUTED_TEXT())),
         inner,
     );
 }
@@ -7464,12 +8613,12 @@ fn render_editor_field(
     let label = field.label();
     let active = field == editor.active_field;
     let border_style = if active {
-        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+        Style::default().fg(ACCENT()).add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(MUTED_TEXT)
+        Style::default().fg(MUTED_TEXT())
     };
     let text_style = if active {
-        Style::default().fg(Color::White).bg(SELECTED_BG)
+        Style::default().fg(SELECTED_FG()).bg(SELECTED_BG())
     } else {
         Style::default()
     };
@@ -8221,9 +9370,13 @@ fn reminder_offsets_display(offsets: &[i64]) -> String {
 fn item_matches_filter(item: &ListItem, query: &str) -> bool {
     item.text.to_ascii_lowercase().contains(query)
         || item.notes.as_deref().is_some_and(|value| {
-            note_text_for_display(value)
-                .to_ascii_lowercase()
-                .contains(query)
+            if value.to_ascii_lowercase().contains(query) {
+                return true;
+            }
+            value.contains(['<', '&'])
+                && note_text_for_display(value)
+                    .to_ascii_lowercase()
+                    .contains(query)
         })
         || item
             .priority
@@ -8694,11 +9847,19 @@ pub(crate) async fn fetch_bootstrap_icon_image(icon: &str) -> Result<DynamicImag
     };
     let bytes = crate::bundled_icons::bootstrap_svg(&icon)
         .ok_or_else(|| format!("bootstrap icon is not bundled: {icon}"))?;
-    render_bootstrap_svg_icon(bytes)
+    render_bootstrap_svg_icon_with_color(bytes, &theme::hex_color_for_icon())
 }
 
-fn render_bootstrap_svg_icon(svg: &[u8]) -> Result<DynamicImage, String> {
-    render_bootstrap_svg_icon_with_color(svg, &icon_svg_color())
+async fn fetch_bootstrap_icon_image_with_color(
+    icon: &str,
+    color: &str,
+) -> Result<DynamicImage, String> {
+    let Some(icon) = bootstrap_icon_asset_name(Some(icon)) else {
+        return Err("invalid bootstrap icon".to_string());
+    };
+    let bytes = crate::bundled_icons::bootstrap_svg(&icon)
+        .ok_or_else(|| format!("bootstrap icon is not bundled: {icon}"))?;
+    render_bootstrap_svg_icon_with_color(bytes, color)
 }
 
 fn load_oriented_image(bytes: &[u8]) -> image::ImageResult<DynamicImage> {
@@ -8732,58 +9893,6 @@ fn render_bootstrap_svg_icon_with_color(svg: &[u8], color: &str) -> Result<Dynam
     );
     let png = pixmap.encode_png().map_err(stringify_error)?;
     load_from_memory(&png).map_err(stringify_error)
-}
-
-fn icon_svg_color() -> String {
-    icon_svg_color_from_values(
-        std::env::var(KRAMLI_TUI_THEME_ENV).ok().as_deref(),
-        std::env::var(COLORFGBG_ENV).ok().as_deref(),
-        std::env::var(KRAMLI_TUI_ICON_COLOR_ENV).ok().as_deref(),
-    )
-}
-
-fn icon_svg_color_from_values(
-    theme: Option<&str>,
-    colorfgbg: Option<&str>,
-    explicit_color: Option<&str>,
-) -> String {
-    if let Some(color) = explicit_color.and_then(normalize_hex_color) {
-        return color;
-    }
-
-    match theme.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
-        Some("light") => return "#1f4f8f".to_string(),
-        Some("dark") => return "#7ec8ff".to_string(),
-        _ => {}
-    }
-
-    if let Some(bg) = colorfgbg.and_then(colorfgbg_background_code) {
-        return if terminal_color_code_is_light(bg) {
-            "#1f4f8f".to_string()
-        } else {
-            "#7ec8ff".to_string()
-        };
-    }
-
-    "#4f7db8".to_string()
-}
-
-fn normalize_hex_color(value: &str) -> Option<String> {
-    let value = value.trim();
-    let hex = value.strip_prefix('#').unwrap_or(value);
-    (hex.len() == 6 && hex.chars().all(|ch| ch.is_ascii_hexdigit()))
-        .then(|| format!("#{}", hex.to_ascii_lowercase()))
-}
-
-fn colorfgbg_background_code(value: &str) -> Option<u16> {
-    value
-        .split(';')
-        .next_back()
-        .and_then(|part| part.trim().parse::<u16>().ok())
-}
-
-fn terminal_color_code_is_light(code: u16) -> bool {
-    matches!(code, 7 | 15) || (8..=15).contains(&code)
 }
 
 fn has_image(item: &ListItem) -> bool {
@@ -9059,6 +10168,8 @@ async fn open_url(url: &str) -> Result<(), String> {
 #[path = "tui/tests.rs"]
 mod tests;
 
+#[cfg(test)]
+mod comments_tests;
 #[cfg(test)]
 mod existing_tests {
     use super::*;
@@ -9746,22 +10857,37 @@ mod existing_tests {
 
     #[kramli_test_macros::test]
     fn note_lists_hide_view_mode_toolbar() {
+        crate::i18n::set_locale("en");
         let mut app = test_app();
         app.beta_consent_pending = false;
+        app.mode = ViewMode::List;
+        app.content_mode = ViewMode::List;
         let mut note = test_list();
         note.list_type = Some("note".to_string());
+        note.name = "Note".to_string();
         app.lists = vec![note];
         assert!(!shows_list_mode_tabs(&app));
+        assert_eq!(app.lists.len(), 1);
+        assert!(app.lists[0].is_note());
+        assert_eq!(app.lists[0].name, "Note");
 
         app.note_detail_cache
             .insert(1, json!({"note_content": "Plain note"}));
 
-        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 20)).unwrap();
+        let mut sidebar = Terminal::new(ratatui::backend::TestBackend::new(80, 20)).unwrap();
+        sidebar
+            .draw(|frame| draw_lists_panel(frame, &mut app, Rect::new(0, 0, 30, 20)))
+            .unwrap();
+        let sidebar_text = terminal_text(&sidebar);
+        assert!(!sidebar_text.contains(&format!("{} ·", tr("view-note"))));
+
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 20)).unwrap();
         terminal.draw(|frame| draw_ui(frame, &mut app)).unwrap();
         let text = terminal_text(&terminal);
         assert!(!text.contains(&tr("view-board")));
         assert!(!text.contains(&tr("view-calendar")));
-        assert!(text.contains(&tr("view-note")));
+        assert!(text.contains("Note"), "rendered sidebar:\n{text}");
+        assert!(text.contains("Plain note"), "rendered note:\n{text}");
     }
 
     #[kramli_test_macros::tokio_test]
@@ -9825,7 +10951,7 @@ mod existing_tests {
     }
 
     #[kramli_test_macros::test]
-    fn note_view_allows_content_mouse_and_auto_focuses_items() {
+    fn note_view_preserves_list_focus_until_explicit_activation() {
         let mut app = test_app();
         app.beta_consent_pending = false;
         let mut note = test_list();
@@ -9842,7 +10968,8 @@ mod existing_tests {
             .insert(owner, preview_content_fingerprint(&texts));
         app.focus = FocusPane::Lists;
         app.load_items_for_selected_list(false);
-        assert_eq!(app.focus, FocusPane::Items);
+        assert_eq!(app.focus, FocusPane::Lists);
+        app.focus = FocusPane::Items;
         assert!(!app.handle_empty_items_mouse(false));
     }
 
@@ -9917,6 +11044,7 @@ mod existing_tests {
         );
         app.apply_comments_result(
             1,
+            0,
             Ok(vec![ItemComment {
                 id: 2,
                 text: Some("See https://kramli.de/lists/42".to_string()),
@@ -9990,6 +11118,8 @@ mod existing_tests {
         let owner = item_preview_owner(1);
         let texts = vec!["https://kramli.de/lists/42".to_string()];
         let fingerprint = preview_content_fingerprint(&texts);
+        let mut failed_preview = test_link_preview("https://kramli.de/lists/42", None, None);
+        failed_preview.resolved = false;
         let identity = PreviewRequestIdentity {
             generation: app.preview_generation,
             fingerprint,
@@ -9999,11 +11129,7 @@ mod existing_tests {
             .send(LoadMessage::LinkPreviews {
                 owner: owner.clone(),
                 identity,
-                previews: vec![test_link_preview(
-                    "https://kramli.de/lists/42",
-                    None,
-                    Some(42),
-                )],
+                previews: vec![failed_preview],
             })
             .unwrap();
         app.drain_load_messages();
@@ -11917,6 +13043,50 @@ mod existing_tests {
 
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
         terminal.draw(|frame| draw_ui(frame, &mut app)).unwrap();
+        let area = Rect::new(0, 0, 42, 24);
+        app.lists = vec![test_shopping_list(
+            1,
+            "A very long archived list title that must not escape",
+            Some("bi-cart-fill"),
+            Some(6),
+            Some("Home / Weekly"),
+            true,
+        )];
+        terminal = Terminal::new(ratatui::backend::TestBackend::new(42, 24)).unwrap();
+        terminal
+            .draw(|frame| draw_lists_panel(frame, &mut app, area))
+            .unwrap();
+        let rows = list_panel_rows(&app.lists);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].list_index, None);
+        assert_eq!(rows[1].list_index, None);
+        assert_eq!(rows[2].list_index, Some(0));
+        assert!(!terminal.backend().buffer().content().is_empty());
+        assert!(
+            app.pending_list_icons.contains_key("folder2")
+                || app.failed_list_icons.contains("folder2")
+        );
+    }
+
+    #[kramli_test_macros::test]
+    fn list_icons_and_titles_use_the_same_rows_and_stay_in_bounds() {
+        let mut targets = Vec::new();
+        push_icon_target(
+            &mut targets,
+            "cart-fill",
+            Rect::new(3, 2, 2, 1),
+            Rect::new(0, 0, 20, 4),
+        );
+        push_icon_target(
+            &mut targets,
+            "archive",
+            Rect::new(30, 2, 2, 1),
+            Rect::new(0, 0, 20, 4),
+        );
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].1, Rect::new(3, 2, 2, 1));
+        assert_eq!(fit_panel_text("Berufsschule", 20), "Berufsschule");
+        assert!(UnicodeWidthStr::width(fit_panel_text("界面界面界面", 4).as_str()) <= 4);
     }
 
     #[kramli_test_macros::tokio_test]
@@ -11924,17 +13094,17 @@ mod existing_tests {
         let mut app = test_app();
         app.set_inline_images_enabled(true);
         app.ensure_list_icon_background("bad..icon");
-        assert!(app.pending_list_icons.contains("bad..icon"));
+        assert!(app.pending_list_icons.contains_key("bad..icon"));
 
         for _ in 0..80 {
             let _ = app.drain_load_messages();
-            if !app.pending_list_icons.contains("bad..icon") {
+            if !app.pending_list_icons.contains_key("bad..icon") {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
 
-        assert!(!app.pending_list_icons.contains("bad..icon"));
+        assert!(!app.pending_list_icons.contains_key("bad..icon"));
         assert!(app.failed_list_icons.contains("bad..icon"));
     }
 
@@ -12037,7 +13207,7 @@ mod existing_tests {
                 &editor,
             );
             let link_lines = link_preview_lines(&[], 0);
-            assert_eq!(note_link_preview_index_at_line(&link_lines, 0), None);
+            assert_eq!(note_preview_index_at_visual_row(&link_lines, 20, 0), None);
             ..EditorState::blank(EditorMode::Edit, Some(1))
         });
     }
@@ -12092,7 +13262,7 @@ mod existing_tests {
         );
     }
 
-    fn test_shopping_list(
+    pub(crate) fn test_shopping_list(
         id: i64,
         name: &str,
         icon: Option<&str>,
@@ -12112,6 +13282,9 @@ mod existing_tests {
             view_mode: None,
             role: None,
             list_type: Some("tasks".to_string()),
+            note_content: None,
+            note_delta: None,
+            note_version: None,
             item_count: None,
             done_count: None,
             state_config: None,
@@ -12169,8 +13342,11 @@ mod existing_tests {
                 item.list_id = Some(2);
                 crate::tui_cache::TuiCache::new(
                     Some("Ada".to_string()),
+                    crate::tui::theme::ThemePreferences::default(),
                     vec![requested, first],
                     BTreeMap::from([(2, vec![item])]),
+                    BTreeMap::new(),
+                    BTreeMap::new(),
                     BTreeMap::new(),
                 )
                 .save()
@@ -12601,6 +13777,8 @@ mod existing_tests {
                 display_name: Some("Ada".to_string()),
                 email: Some("ada@example.test".to_string()),
                 photo_url: Some(" https://example.test/ada.png ".to_string()),
+                theme_preference: Some("dark".to_string()),
+                accent_color: Some("3b82f6".to_string()),
                 lang: Some("en".to_string()),
                 is_anonymous: Some(false),
                 created_at: None,
@@ -12627,6 +13805,8 @@ mod existing_tests {
                 display_name: None,
                 email: Some("grace@example.test".to_string()),
                 photo_url: None,
+                theme_preference: None,
+                accent_color: None,
                 lang: None,
                 is_anonymous: Some(false),
                 created_at: None,
@@ -12738,6 +13918,7 @@ mod existing_tests {
 
         app.apply_comments_result(
             1,
+            0,
             Ok(vec![ItemComment {
                 id: 7,
                 text: Some("Nice".to_string()),
@@ -12789,15 +13970,30 @@ mod existing_tests {
         app.refresh_profile_image_background();
         assert!(app.pending_profile_image.is_none());
 
-        app.pending_list_icons.insert("cart".to_string());
-        app.apply_list_icon_result("cart".to_string(), Err("missing".to_string()));
+        app.pending_list_icons
+            .insert("cart".to_string(), app.theme_icon_color.clone());
+        app.apply_list_icon_result(
+            "cart".to_string(),
+            app.theme_icon_color.clone(),
+            Err("missing".to_string()),
+        );
         assert!(app.failed_list_icons.contains("cart"));
-        app.pending_list_icons.insert("empty".to_string());
-        app.apply_list_icon_result("empty".to_string(), Ok(DynamicImage::new_rgba8(0, 0)));
+        app.pending_list_icons
+            .insert("empty".to_string(), app.theme_icon_color.clone());
+        app.apply_list_icon_result(
+            "empty".to_string(),
+            app.theme_icon_color.clone(),
+            Ok(DynamicImage::new_rgba8(0, 0)),
+        );
         assert!(app.failed_list_icons.contains("empty"));
-        app.pending_list_icons.insert("tag".to_string());
-        app.apply_list_icon_result("tag".to_string(), Ok(DynamicImage::new_rgba8(2, 2)));
-        assert!(!app.pending_list_icons.contains("tag"));
+        app.pending_list_icons
+            .insert("tag".to_string(), app.theme_icon_color.clone());
+        app.apply_list_icon_result(
+            "tag".to_string(),
+            app.theme_icon_color.clone(),
+            Ok(DynamicImage::new_rgba8(2, 2)),
+        );
+        assert!(!app.pending_list_icons.contains_key("tag"));
 
         app.pending_open_image = Some("expected.png".to_string());
         app.status = Some("unchanged".to_string());
@@ -12817,6 +14013,7 @@ mod existing_tests {
         app.tx
             .send(LoadMessage::Comments {
                 item_id: 2,
+                generation: 0,
                 result: Ok(Vec::new()),
             })
             .expect("load message should send");
@@ -13726,7 +14923,7 @@ mod existing_tests {
         assert!(app.show_help);
         app.show_help = false;
 
-        let list_rows = item_rows_area(list_panel_rows_area(layout.lists));
+        let list_rows = list_panel_rows_area(layout.lists);
         assert!(app.handle_list_panel_mouse(
             mouse(
                 MouseEventKind::Down(MouseButton::Left),
@@ -13965,34 +15162,6 @@ mod existing_tests {
         assert!(bootstrap_sprite_contains_icon(sprite, "0-circle"));
         assert!(!bootstrap_sprite_contains_icon(sprite, "missing-icon"));
         assert!(!bootstrap_sprite_contains_icon(sprite, "../secret"));
-    }
-
-    #[kramli_test_macros::test]
-    fn bootstrap_icon_color_follows_theme_and_env_hints() {
-        assert_eq!(
-            icon_svg_color_from_values(Some("light"), None, None),
-            "#1f4f8f"
-        );
-        assert_eq!(
-            icon_svg_color_from_values(Some("dark"), None, None),
-            "#7ec8ff"
-        );
-        assert_eq!(
-            icon_svg_color_from_values(None, Some("15;0"), None),
-            "#7ec8ff"
-        );
-        assert_eq!(
-            icon_svg_color_from_values(None, Some("0;15"), None),
-            "#1f4f8f"
-        );
-        assert_eq!(
-            icon_svg_color_from_values(Some("dark"), None, Some("ABCDEF")),
-            "#abcdef"
-        );
-        assert_eq!(
-            icon_svg_color_from_values(Some("dark"), None, Some("not-a-color")),
-            "#7ec8ff"
-        );
     }
 
     #[kramli_test_macros::test]
@@ -14805,17 +15974,22 @@ mod existing_tests {
         let strg = parse_key_binding("strg+s").expect("German Strg alias");
         assert!(strg.matches(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)));
 
+        let modifier = if cfg!(target_os = "macos") {
+            KeyModifiers::SUPER
+        } else {
+            KeyModifiers::CONTROL
+        };
         let cmd = parse_key_binding("cmd+s").expect("macOS Cmd alias");
-        assert!(cmd.matches(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)));
+        assert!(cmd.matches(KeyEvent::new(KeyCode::Char('s'), modifier)));
 
         let command = parse_key_binding("command+p").expect("Command alias");
-        assert!(command.matches(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL)));
+        assert!(command.matches(KeyEvent::new(KeyCode::Char('p'), modifier)));
 
         let super_key = parse_key_binding("super+x").expect("Super alias");
-        assert!(super_key.matches(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL)));
+        assert!(super_key.matches(KeyEvent::new(KeyCode::Char('x'), modifier)));
 
         let win = parse_key_binding("win+r").expect("Win alias");
-        assert!(win.matches(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)));
+        assert!(win.matches(KeyEvent::new(KeyCode::Char('r'), modifier)));
 
         let opt = parse_key_binding("opt+up").expect("Opt alias");
         assert!(opt.matches(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT)));
@@ -14869,6 +16043,8 @@ mod existing_tests {
             display_name: None,
             email: None,
             photo_url: None,
+            theme_preference: None,
+            accent_color: None,
             lang: None,
             is_anonymous: Some(false),
             created_at: None,
@@ -14989,7 +16165,7 @@ mod existing_tests {
                     .any(|span| span.content.as_ref() == section)
             })
             .expect("preview section should render");
-        let action_line = header_idx + 3;
+        let action_line = header_idx + 2;
         app.handle_mouse(
             mouse(
                 MouseEventKind::Down(MouseButton::Left),
@@ -15390,8 +16566,11 @@ mod existing_tests {
 
     #[kramli_test_macros::tokio_test]
     async fn footer_refresh_filter_image_attach_and_comment_actions_are_covered() {
-        let (api, requests) =
-            api_with_responses(vec![json!([{"id": 1, "name": "Groceries"}]).to_string()]).await;
+        let (api, requests) = api_with_responses(vec![
+            json!([{"id": 1, "name": "Groceries"}]).to_string(),
+            json!([]).to_string(),
+        ])
+        .await;
         let mut app = App::new(api);
         app.beta_consent_pending = false;
         app.lists = vec![test_list()];
@@ -15420,10 +16599,14 @@ mod existing_tests {
         app.trigger_footer_action(FooterAction::Comment)
             .await
             .unwrap();
+        assert!(app.comment_browser.is_some());
+        app.handle_comment_browser_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::empty()));
         assert!(app.editor.is_some());
 
         let requests = requests.await.expect("test server should finish");
-        assert_eq!(requests, vec!["GET /api/lists HTTP/1.1"]);
+        assert_eq!(requests.len(), 2);
+        assert!(requests.contains(&"GET /api/lists HTTP/1.1".to_string()));
+        assert!(requests.contains(&"GET /api/items/1/comments HTTP/1.1".to_string()));
     }
 
     #[kramli_test_macros::tokio_test]
@@ -16475,6 +17658,7 @@ mod existing_tests {
                 app.picker.set_protocol_type(ProtocolType::Kitty);
                 app.apply_list_icon_result(
                     "folder2".to_string(),
+                    app.theme_icon_color.clone(),
                     Ok(DynamicImage::new_rgba8(2, 2)),
                 );
                 app.lists = vec![test_shopping_list(
@@ -16850,7 +18034,11 @@ mod existing_tests {
             test_shopping_list(1, "Root", Some("folder2"), None, None, false),
             test_shopping_list(2, "Child", Some("cart-fill"), Some(1), Some("Root"), false),
         ];
-        app.apply_list_icon_result("folder2".to_string(), Ok(DynamicImage::new_rgba8(2, 2)));
+        app.apply_list_icon_result(
+            "folder2".to_string(),
+            app.theme_icon_color.clone(),
+            Ok(DynamicImage::new_rgba8(2, 2)),
+        );
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
         terminal.draw(|frame| draw_ui(frame, &mut app)).unwrap();
         assert!(terminal_text(&terminal).contains("Root"));
@@ -17950,7 +19138,7 @@ mod existing_tests {
         );
         app.editor = None;
         app.focus = FocusPane::Lists;
-        let list_rows = item_rows_area(list_panel_rows_area(layout.lists));
+        let list_rows = list_panel_rows_area(layout.lists);
         let panel_rows = list_panel_rows(&app.lists);
         let row = panel_rows
             .iter()
@@ -18299,6 +19487,7 @@ mod existing_tests {
             editor: None,
             list_id: Some(1),
             before_items: None,
+            toggle: None,
         };
         app.pending_operations.insert(1, pending);
 

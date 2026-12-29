@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::calendar_events::CalendarRange;
 use crate::config::Config;
@@ -32,12 +33,18 @@ static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 pub(crate) struct TuiCache {
     /// Display name returned with the cached account profile, if available.
     pub(crate) profile_name: Option<String>,
+    /// Account appearance choices shared with web and mobile.
+    pub(crate) theme_preferences: crate::tui::theme::ThemePreferences,
     /// Most recently fetched list overview.
     pub(crate) lists: Vec<ShoppingList>,
     /// Item snapshots keyed by the API list id.
     pub(crate) items_by_list: BTreeMap<i64, Vec<ListItem>>,
+    /// Complete note payloads keyed by the API list id.
+    pub(crate) note_details: BTreeMap<i64, Value>,
     /// Last fetched calendar ranges, keyed by scope, list, dates and filter.
     pub(crate) calendar_ranges: BTreeMap<String, CalendarRange>,
+    /// Downloaded image bytes keyed by their canonical URL.
+    pub(crate) images: BTreeMap<String, Vec<u8>>,
     /// Snapshot creation time in seconds since the Unix epoch; zero for legacy data.
     pub(crate) saved_at: u64,
 }
@@ -47,15 +54,21 @@ impl TuiCache {
     /// Construct a freshly fetched snapshot and stamp it with the current time.
     pub(crate) fn new(
         profile_name: Option<String>,
+        theme_preferences: crate::tui::theme::ThemePreferences,
         lists: Vec<ShoppingList>,
         items_by_list: BTreeMap<i64, Vec<ListItem>>,
+        note_details: BTreeMap<i64, Value>,
         calendar_ranges: BTreeMap<String, CalendarRange>,
+        images: BTreeMap<String, Vec<u8>>,
     ) -> Self {
         let mut cache = Self {
             profile_name,
+            theme_preferences,
             lists,
             items_by_list,
+            note_details,
             calendar_ranges,
+            images,
             saved_at: 0,
         };
         cache.touch();
@@ -268,16 +281,27 @@ mod tests {
                 BTreeMap::from([(7, vec![sample_item(70, 7, "Oat milk")]), (8, Vec::new())]);
             let cache = TuiCache::new(
                 Some("Ada".to_string()),
+                crate::tui::theme::ThemePreferences {
+                    theme_preference: Some("dark".into()),
+                    accent_color: Some("3b82f6".into()),
+                },
                 vec![sample_list(7, "Groceries"), sample_list(8, "Empty")],
                 items,
+                BTreeMap::from([(
+                    8,
+                    serde_json::json!({"list_type": "note", "note_version": 1, "note_content": "Cached"}),
+                )]),
                 BTreeMap::new(),
+                BTreeMap::from([("https://example.test/image.png".into(), vec![1, 2, 3])]),
             );
             cache.save().expect("cache snapshot should save");
 
             assert_eq!(TuiCache::path(), directory.0.join(CACHE_FILE_NAME));
             let loaded = TuiCache::load();
             assert_eq!(loaded.profile_name.as_deref(), Some("Ada"));
+            assert_eq!(loaded.theme_preferences, cache.theme_preferences);
             assert!(loaded.calendar_ranges.is_empty());
+            assert_eq!(loaded.images["https://example.test/image.png"], [1, 2, 3]);
             assert_eq!(loaded.saved_at, cache.saved_at);
             assert_eq!(loaded.lists.len(), 2);
             assert_eq!(loaded.lists[0].name, "Groceries");
@@ -292,6 +316,10 @@ mod tests {
             assert!(loaded.items_for_selected_list(None).is_none());
             assert!(loaded.items_for_list(999).is_none());
             assert_eq!(loaded.all_list_items().len(), 2);
+            assert_eq!(
+                loaded.note_details[&8]["note_content"].as_str(),
+                Some("Cached")
+            );
 
             #[cfg(unix)]
             {
