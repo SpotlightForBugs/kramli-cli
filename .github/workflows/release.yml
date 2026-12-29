@@ -62,11 +62,13 @@ jobs:
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         continue-on-error: true
         with:
+          submodules: false
           fetch-depth: 0
           persist-credentials: false
-      - if: steps.checkout.outcome == 'failure'
+      - if: steps.checkout.outcome != 'success'
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
+          submodules: false
           fetch-depth: 0
           persist-credentials: false
       - name: Verify tagged commit is on main
@@ -97,14 +99,15 @@ jobs:
         with:
           egress-policy: audit
 
-      # BEGIN CUSTOM — no submodules in this repository; retry one transient
-      # checkout failure without changing fetch depth or persisted credentials.
+      # BEGIN CUSTOM — retry a checkout that did not complete successfully.
+      # `outcome` is the pre-continue-on-error result; `conclusion` would retry
+      # successful checkouts because continue-on-error forces it to "success".
       - id: checkout
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         continue-on-error: true
         with:
           persist-credentials: false
-      - if: steps.checkout.outcome == 'failure'
+      - if: steps.checkout.outcome != 'success'
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           persist-credentials: false
@@ -179,14 +182,15 @@ jobs:
       - name: enable windows longpaths
         run: |
           git config --global core.longpaths true
-      # BEGIN CUSTOM — no submodules in this repository; retry one transient
-      # checkout failure without changing fetch depth or persisted credentials.
+      # BEGIN CUSTOM — retry a checkout that did not complete successfully.
+      # `outcome` is the pre-continue-on-error result; `conclusion` would retry
+      # successful checkouts because continue-on-error forces it to "success".
       - id: checkout
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         continue-on-error: true
         with:
           persist-credentials: false
-      - if: steps.checkout.outcome == 'failure'
+      - if: steps.checkout.outcome != 'success'
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           persist-credentials: false
@@ -274,14 +278,15 @@ jobs:
         with:
           egress-policy: audit
 
-      # BEGIN CUSTOM — no submodules in this repository; retry one transient
-      # checkout failure without changing fetch depth or persisted credentials.
+      # BEGIN CUSTOM — retry a checkout that did not complete successfully.
+      # `outcome` is the pre-continue-on-error result; `conclusion` would retry
+      # successful checkouts because continue-on-error forces it to "success".
       - id: checkout
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         continue-on-error: true
         with:
           persist-credentials: false
-      - if: steps.checkout.outcome == 'failure'
+      - if: steps.checkout.outcome != 'success'
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           persist-credentials: false
@@ -338,6 +343,7 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     runs-on: "ubuntu-22.04"
+    timeout-minutes: 20
     outputs:
       val: ${{ steps.host.outputs.manifest }}
     steps:
@@ -346,14 +352,15 @@ jobs:
         with:
           egress-policy: audit
 
-      # BEGIN CUSTOM — no submodules in this repository; retry one transient
-      # checkout failure without changing fetch depth or persisted credentials.
+      # BEGIN CUSTOM — retry a checkout that did not complete successfully.
+      # `outcome` is the pre-continue-on-error result; `conclusion` would retry
+      # successful checkouts because continue-on-error forces it to "success".
       - id: checkout
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         continue-on-error: true
         with:
           persist-credentials: false
-      - if: steps.checkout.outcome == 'failure'
+      - if: steps.checkout.outcome != 'success'
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           persist-credentials: false
@@ -521,14 +528,15 @@ jobs:
         with:
           egress-policy: audit
 
-      # BEGIN CUSTOM — no submodules in this repository; retry one transient
-      # checkout failure without changing fetch depth or persisted credentials.
+      # BEGIN CUSTOM — retry a checkout that did not complete successfully.
+      # `outcome` is the pre-continue-on-error result; `conclusion` would retry
+      # successful checkouts because continue-on-error forces it to "success".
       - id: checkout
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         continue-on-error: true
         with:
           persist-credentials: false
-      - if: steps.checkout.outcome == 'failure'
+      - if: steps.checkout.outcome != 'success'
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           persist-credentials: false
